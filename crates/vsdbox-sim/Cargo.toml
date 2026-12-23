@@ -1,0 +1,12 @@
+[package]
+name = "vsdbox-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vsdbox-abi = { workspace = true }
+vsdbox-geom = { workspace = true }
+vsdbox-dsl = { workspace = true }
+vsdbox-vm = { workspace = true }
+rapier3d = { workspace = true }

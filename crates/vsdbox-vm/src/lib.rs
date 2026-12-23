@@ -1,0 +1,398 @@
+use std::collections::BTreeMap;
+use vsdbox_abi::{mem_layout, InputFrame, TelemetryValue, Vec3};
+use vsdbox_dsl::ir::{CompiledGame, StateSlotType};
+use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, Trap, TypedFunc};
+
+/// Host-side simulation interface exposed deterministically to sandboxed WASM mods.
+pub trait HostWorld: Send + 'static {
+    fn pos(&self, entity_id: u32) -> Vec3;
+    fn vel(&self, entity_id: u32) -> Vec3;
+    fn set_pos(&mut self, entity_id: u32, pos: Vec3);
+    fn set_vel(&mut self, entity_id: u32, vel: Vec3);
+    fn apply_force(&mut self, entity_id: u32, force: Vec3);
+    fn apply_impulse(&mut self, entity_id: u32, impulse: Vec3);
+    fn set_gravity(&mut self, g: Vec3);
+    fn set_wheel_drive(&mut self, joint_id: u32, torque: f32, steer_deg: f32);
+    fn spawn(&mut self, prefab_id: u32, pos: Vec3, rot_deg: Vec3) -> u32;
+    fn despawn(&mut self, entity_id: u32);
+    fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool;
+    fn rand_f32(&mut self) -> f32;
+}
+
+#[derive(Debug, Clone)]
+pub struct ContractFailure {
+    pub code: i32,
+    pub contract_id: i32,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum VmError {
+    Compile(String),
+    OutOfFuel { budget: u64 },
+    Contract(ContractFailure),
+    Trap(String),
+}
+
+struct VmState<H: HostWorld> {
+    host: H,
+    last_failure: Option<ContractFailure>,
+}
+
+/// Deterministic, fuel-metered Wasmtime sandbox running a compiled `.vsd` WASM module.
+pub struct SandboxVm<H: HostWorld> {
+    store: Store<VmState<H>>,
+    memory: Memory,
+    fuel_budget: u64,
+    fn_init: TypedFunc<(), i32>,
+    fn_tick: TypedFunc<f32, i32>,
+    fn_input: TypedFunc<(), i32>,
+    fn_collide: TypedFunc<(i32, i32, f32), i32>,
+    fn_trigger: TypedFunc<(i32, i32), i32>,
+    fn_invariants: TypedFunc<(), i32>,
+    fn_eval_expect: TypedFunc<i32, i32>,
+}
+
+impl<H: HostWorld> SandboxVm<H> {
+    pub fn new(wasm_bytes: &[u8], fuel_budget: u64, host: H) -> Result<Self, VmError> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        config.cranelift_nan_canonicalization(true);
+        let engine = Engine::new(&config).map_err(|e| VmError::Compile(e.to_string()))?;
+        let module = Module::new(&engine, wasm_bytes).map_err(|e| VmError::Compile(e.to_string()))?;
+
+        let mut linker: Linker<VmState<H>> = Linker::new(&engine);
+
+        linker
+            .func_wrap(
+                "env",
+                "host_fail",
+                |mut caller: Caller<'_, VmState<H>>, code: i32, cid: i32, line: i32| {
+                    caller.data_mut().last_failure = Some(ContractFailure {
+                        code,
+                        contract_id: cid,
+                        line: line.max(0) as usize,
+                    });
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_pos", |mut caller: Caller<'_, VmState<H>>, eid: i32| {
+                let v = caller.data().host.pos(eid.max(0) as u32);
+                write_scratch_vec3(&mut caller, v);
+            })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_vel", |mut caller: Caller<'_, VmState<H>>, eid: i32| {
+                let v = caller.data().host.vel(eid.max(0) as u32);
+                write_scratch_vec3(&mut caller, v);
+            })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_pos",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, x: f32, y: f32, z: f32| {
+                    caller.data_mut().host.set_pos(eid.max(0) as u32, Vec3::new(x, y, z));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_vel",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, x: f32, y: f32, z: f32| {
+                    caller.data_mut().host.set_vel(eid.max(0) as u32, Vec3::new(x, y, z));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_apply_force",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, x: f32, y: f32, z: f32| {
+                    caller.data_mut().host.apply_force(eid.max(0) as u32, Vec3::new(x, y, z));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_apply_impulse",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, x: f32, y: f32, z: f32| {
+                    caller.data_mut().host.apply_impulse(eid.max(0) as u32, Vec3::new(x, y, z));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_gravity",
+                |mut caller: Caller<'_, VmState<H>>, x: f32, y: f32, z: f32| {
+                    caller.data_mut().host.set_gravity(Vec3::new(x, y, z));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_wheel_drive",
+                |mut caller: Caller<'_, VmState<H>>, jid: i32, torque: f32, steer: f32| {
+                    caller.data_mut().host.set_wheel_drive(jid.max(0) as u32, torque, steer);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_spawn",
+                |mut caller: Caller<'_, VmState<H>>, pid: i32, px: f32, py: f32, pz: f32, rx: f32, ry: f32, rz: f32| -> i32 {
+                    caller.data_mut().host.spawn(
+                        pid.max(0) as u32,
+                        Vec3::new(px, py, pz),
+                        Vec3::new(rx, ry, rz),
+                    ) as i32
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_despawn",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32| {
+                    caller.data_mut().host.despawn(eid.max(0) as u32);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_has_tag",
+                |caller: Caller<'_, VmState<H>>, eid: i32, tag_id: i32| -> i32 {
+                    if caller.data().host.has_tag(eid.max(0) as u32, tag_id) {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_rand_f32", |mut caller: Caller<'_, VmState<H>>| -> f32 {
+                caller.data_mut().host.rand_f32()
+            })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        let mut store = Store::new(
+            &engine,
+            VmState {
+                host,
+                last_failure: None,
+            },
+        );
+        store
+            .set_fuel(fuel_budget)
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        let instance: Instance = linker
+            .instantiate(&mut store, &module)
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| VmError::Compile("WASM module missing exported memory".to_string()))?;
+
+        let fn_init = instance
+            .get_typed_func(&mut store, "vsd_init")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_tick = instance
+            .get_typed_func(&mut store, "vsd_tick")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_input = instance
+            .get_typed_func(&mut store, "vsd_input")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_collide = instance
+            .get_typed_func(&mut store, "vsd_collide")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_trigger = instance
+            .get_typed_func(&mut store, "vsd_trigger")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_invariants = instance
+            .get_typed_func(&mut store, "vsd_check_invariants")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+        let fn_eval_expect = instance
+            .get_typed_func(&mut store, "vsd_eval_expect")
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        Ok(Self {
+            store,
+            memory,
+            fuel_budget,
+            fn_init,
+            fn_tick,
+            fn_input,
+            fn_collide,
+            fn_trigger,
+            fn_invariants,
+            fn_eval_expect,
+        })
+    }
+
+    pub fn host(&self) -> &H {
+        &self.store.data().host
+    }
+
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.store.data_mut().host
+    }
+
+    fn run_metered<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, wasmtime::Error>) -> Result<(T, u64), VmError> {
+        self.store.data_mut().last_failure = None;
+        let _ = self.store.set_fuel(self.fuel_budget);
+        match f(self) {
+            Ok(v) => {
+                let rem = self.store.get_fuel().unwrap_or(0);
+                let used = self.fuel_budget.saturating_sub(rem);
+                Ok((v, used))
+            }
+            Err(err) => {
+                if let Some(cf) = self.store.data_mut().last_failure.take() {
+                    return Err(VmError::Contract(cf));
+                }
+                if err.downcast_ref::<Trap>() == Some(&Trap::OutOfFuel) {
+                    return Err(VmError::OutOfFuel { budget: self.fuel_budget });
+                }
+                Err(VmError::Trap(err.to_string()))
+            }
+        }
+    }
+
+    pub fn init(&mut self) -> Result<u64, VmError> {
+        let (_, fuel) = self.run_metered(|vm| vm.fn_init.call(&mut vm.store, ()))?;
+        Ok(fuel)
+    }
+
+    pub fn input(&mut self, frame: &InputFrame) -> Result<u64, VmError> {
+        let base = mem_layout::INPUT_BASE as usize;
+        let mut buf = [0u8; 36];
+        buf[0..4].copy_from_slice(&frame.move_x.to_le_bytes());
+        buf[4..8].copy_from_slice(&frame.move_y.to_le_bytes());
+        buf[8..12].copy_from_slice(&frame.move_z.to_le_bytes());
+        buf[12..16].copy_from_slice(&frame.look_yaw.to_le_bytes());
+        buf[16..20].copy_from_slice(&frame.look_pitch.to_le_bytes());
+        buf[20..24].copy_from_slice(&(if frame.jump { 1i32 } else { 0 }).to_le_bytes());
+        buf[24..28].copy_from_slice(&(if frame.fire { 1i32 } else { 0 }).to_le_bytes());
+        buf[28..32].copy_from_slice(&(if frame.use_btn { 1i32 } else { 0 }).to_le_bytes());
+        buf[32..36].copy_from_slice(&(if frame.alt { 1i32 } else { 0 }).to_le_bytes());
+        let _ = self.memory.write(&mut self.store, base, &buf);
+
+        let (_, fuel) = self.run_metered(|vm| vm.fn_input.call(&mut vm.store, ()))?;
+        Ok(fuel)
+    }
+
+    pub fn tick(&mut self, dt: f32) -> Result<u64, VmError> {
+        let (_, fuel) = self.run_metered(|vm| vm.fn_tick.call(&mut vm.store, dt))?;
+        Ok(fuel)
+    }
+
+    pub fn collide(&mut self, a: u32, b: u32, impulse: f32) -> Result<u64, VmError> {
+        let (_, fuel) = self.run_metered(|vm| vm.fn_collide.call(&mut vm.store, (a as i32, b as i32, impulse)))?;
+        Ok(fuel)
+    }
+
+    pub fn trigger(&mut self, zone: u32, other: u32) -> Result<u64, VmError> {
+        let (_, fuel) = self.run_metered(|vm| vm.fn_trigger.call(&mut vm.store, (zone as i32, other as i32)))?;
+        Ok(fuel)
+    }
+
+    pub fn check_invariants(&mut self) -> Result<u64, VmError> {
+        let (_, fuel) = self.run_metered(|vm| vm.fn_invariants.call(&mut vm.store, ()))?;
+        Ok(fuel)
+    }
+
+    pub fn eval_expect(&mut self, expect_id: i32) -> Result<bool, VmError> {
+        let (v, _) = self.run_metered(|vm| vm.fn_eval_expect.call(&mut vm.store, expect_id))?;
+        Ok(v != 0)
+    }
+
+    /// Read all `@hud` state fields directly from WASM linear memory.
+    pub fn read_hud(&self, game: &CompiledGame) -> BTreeMap<String, TelemetryValue> {
+        let mut out = BTreeMap::new();
+        let data = self.memory.data(&self.store);
+        for slot in &game.state_slots {
+            if !slot.hud {
+                continue;
+            }
+            let off = slot.offset as usize;
+            if off + 4 > data.len() {
+                continue;
+            }
+            let val = match slot.ty {
+                StateSlotType::I32 => {
+                    TelemetryValue::I32(i32::from_le_bytes(data[off..off + 4].try_into().unwrap()))
+                }
+                StateSlotType::F32 => {
+                    let v = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    TelemetryValue::F32((v * 1000.0).round() / 1000.0)
+                }
+                StateSlotType::Bool => {
+                    TelemetryValue::Bool(i32::from_le_bytes(data[off..off + 4].try_into().unwrap()) != 0)
+                }
+                StateSlotType::Str => {
+                    let sid = i32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    TelemetryValue::Str(game.string_by_id(sid).to_string())
+                }
+                StateSlotType::Entity => {
+                    TelemetryValue::I32(i32::from_le_bytes(data[off..off + 4].try_into().unwrap()))
+                }
+                StateSlotType::Vec3 => {
+                    if off + 12 <= data.len() {
+                        let x = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                        let y = f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                        let z = f32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
+                        TelemetryValue::Vec3([x, y, z])
+                    } else {
+                        TelemetryValue::Vec3([0.0; 3])
+                    }
+                }
+            };
+            out.insert(slot.name.clone(), val);
+        }
+        out
+    }
+
+    /// Deterministic FNV-1a 64-bit hash of the state region in WASM memory.
+    pub fn state_hash(&self, state_bytes: usize) -> u64 {
+        let data = self.memory.data(&self.store);
+        let start = mem_layout::STATE_BASE as usize;
+        let end = (start + state_bytes).min(data.len());
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in &data[start..end] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+}
+
+fn write_scratch_vec3<H: HostWorld>(caller: &mut Caller<'_, VmState<H>>, v: Vec3) {
+    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&v.x.to_le_bytes());
+        buf[4..8].copy_from_slice(&v.y.to_le_bytes());
+        buf[8..12].copy_from_slice(&v.z.to_le_bytes());
+        let _ = mem.write(caller, mem_layout::SCRATCH_BASE as usize, &buf);
+    }
+}

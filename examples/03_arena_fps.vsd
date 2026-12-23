@@ -79,7 +79,7 @@ on_input(inp) {
   if inp.fire && state.fire_cd <= 0.0 && state.status == "playing" {
     let origin = pos(shooter) + (0.0, 0.5, -0.9)
     if let b = spawn(bolt_p, origin, (0, 0, 0)) {
-      set_vel(b, (0.0, 1.2, -32.0))
+      set_vel(b, (0.0, 3.0, -32.0))
       state.fire_cd = 0.25
     }
   }
