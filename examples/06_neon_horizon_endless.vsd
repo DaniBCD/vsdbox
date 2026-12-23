@@ -1,0 +1,400 @@
+// Micro-game 06: NEON HORIZON — Endless Cyberpunk Multi-Sector Runner
+// Built via the standard AI agent workflow (`vsdbox spec` -> `check` -> `verify` -> `render` -> `pack`).
+// Features: multi-part stylized sci-fi skyline, neon highway gantries, 3-lane endless obstacle recycling,
+// sector/level progression, combo multiplier, shield + i-frames, EMP overdrive pulse, and full contracts.
+
+world {
+  title: "NEON HORIZON: Endless Cyber Runner"
+  gravity: (0, -22.0, 0)
+  tick_hz: 60
+  bounds: [-120..120, -10..120, -180..40]
+  sky: "night"
+  seed: 2077
+  fuel_per_tick: 80000
+}
+
+// ============================================================================
+// 1. ARCHITECTURAL & HERO 3D GEOMETRY (Pipe-DSL)
+// ============================================================================
+
+// Main obsidian cyber-highway deck with raised side curbs
+part highway_deck = box(14.0, 0.6, 170.0)
+  | add(box(0.7, 0.9, 170.0) | at(-7.1, 0.35, 0))
+  | add(box(0.7, 0.9, 170.0) | at( 7.1, 0.35, 0))
+  | mat("#0f172a", metallic=0.65, roughness=0.35)
+
+// Glowing cyan lane guide rails & side strips (2 outer rails + 2 lane dividers)
+part neon_rails = box(0.16, 0.08, 170.0) | at(-6.5, 0.34, 0)
+  | add(box(0.16, 0.08, 170.0) | at( 6.5, 0.34, 0))
+  | add(box(0.08, 0.04, 170.0) | at(-2.2, 0.32, 0))
+  | add(box(0.08, 0.04, 170.0) | at( 2.2, 0.32, 0))
+  | mat("#06b6d4", emissive=0.95, roughness=0.2)
+
+// Repeating overhead cyberpunk structural gantry arches (dark titanium frame)
+part gantry_frame = box(0.9, 10.5, 1.1) | at(-7.8, 5.2, 0)
+  | add(box(0.9, 10.5, 1.1) | at( 7.8, 5.2, 0))
+  | add(box(17.2, 1.0, 1.3) | at( 0.0, 10.4, 0))
+  | add(box(2.2, 0.6, 1.2) | rot(0, 0, -35) | at(-6.6, 9.2, 0))
+  | add(box(2.2, 0.6, 1.2) | rot(0, 0,  35) | at( 6.6, 9.2, 0))
+  | array(8, step=(0, 0, -20.0))
+  | mat("#1e293b", metallic=0.85, roughness=0.3)
+
+// Glowing magenta neon accents along every overhead gantry
+part gantry_neon = box(14.8, 0.22, 0.35) | at(0.0, 9.85, 0.55)
+  | add(box(0.22, 8.8, 0.35) | at(-7.25, 4.8, 0.55))
+  | add(box(0.22, 8.8, 0.35) | at( 7.25, 4.8, 0.55))
+  | array(8, step=(0, 0, -20.0))
+  | mat("#ec4899", emissive=1.0, roughness=0.15)
+
+// Brutalist sci-fi megastructure skyline towers flanking the highway
+part skyline_left = box(12.0, 42.0, 14.0) | at(-22.0, 18.0, -15.0)
+  | add(box(9.0, 56.0, 12.0)  | at(-25.0, 25.0, -45.0))
+  | add(box(14.0, 34.0, 16.0) | at(-23.0, 14.0, -78.0))
+  | add(box(10.0, 68.0, 12.0) | at(-26.0, 31.0, -112.0))
+  | add(cone(2.5, 14.0, segs=8) | at(-26.0, 72.0, -112.0))
+  | mat("#111827", metallic=0.7, roughness=0.45)
+
+part skyline_right = box(13.0, 48.0, 14.0) | at(23.0, 21.0, -22.0)
+  | add(box(10.0, 62.0, 13.0) | at(25.0, 28.0, -56.0))
+  | add(box(14.0, 38.0, 15.0) | at(22.0, 16.0, -90.0))
+  | add(box(11.0, 72.0, 13.0) | at(26.0, 33.0, -124.0))
+  | add(cone(2.8, 16.0, segs=8) | at(26.0, 77.0, -124.0))
+  | mat("#111827", metallic=0.7, roughness=0.45)
+
+// Glowing skyscraper window strips & skyline beacons
+part skyline_lights = box(0.4, 28.0, 0.8) | at(-15.9, 20.0, -12.0)
+  | add(box(0.4, 38.0, 0.8) | at(-20.4, 28.0, -42.0))
+  | add(box(0.4, 44.0, 0.8) | at(-20.9, 34.0, -108.0))
+  | add(box(0.4, 34.0, 0.8) | at( 16.4, 24.0, -19.0))
+  | add(box(0.4, 42.0, 0.8) | at( 19.9, 31.0, -53.0))
+  | add(box(0.4, 48.0, 0.8) | at( 20.4, 36.0, -120.0))
+  | mat("#38bdf8", emissive=0.95, roughness=0.2)
+
+// Horizon citadel monolith (focal landmark in the distance)
+part horizon_citadel = box(28.0, 82.0, 18.0) | at(0, 38.0, -155.0)
+  | add(box(16.0, 105.0, 14.0) | at(0, 50.0, -158.0))
+  | add(cone(6.0, 24.0, segs=8) | at(0, 114.0, -158.0))
+  | mat("#0b1120", metallic=0.8, roughness=0.35)
+
+part citadel_core = box(3.2, 76.0, 1.0) | at(0, 42.0, -145.5)
+  | add(box(18.0, 1.8, 1.0) | at(0, 62.0, -145.5))
+  | mat("#f43f5e", emissive=1.0, roughness=0.15)
+
+// Sculpted multi-part player Cyber-Hovercraft (visual craft tracking runner)
+part ship_hull = box(1.3, 0.42, 2.8) | bevel(all, 0.08, segs=3)
+  | add(box(2.5, 0.16, 1.2) | at(0, -0.05, 0.35))
+  | add(box(0.65, 0.32, 1.1) | at(0, 0.30, 0.15))
+  | add(cyl(0.24, 0.7, segs=12) | rot(90, 0, 0) | at(-0.75, 0.0, 1.35))
+  | add(cyl(0.24, 0.7, segs=12) | rot(90, 0, 0) | at( 0.75, 0.0, 1.35))
+  | mat("#e2e8f0", metallic=0.85, roughness=0.22)
+
+// Sculpted crimson laser barrier hazard (pylons + plasma beam)
+part laser_barrier = box(3.6, 1.4, 0.55) | bevel(all, 0.06, segs=3)
+  | add(box(0.45, 2.1, 0.85) | at(-1.85, 0.3, 0))
+  | add(box(0.45, 2.1, 0.85) | at( 1.85, 0.3, 0))
+  | mat("#ef4444", metallic=0.3, roughness=0.25, emissive=0.85)
+
+// Heavy armored monolith obstacle (taller, must dodge laterally)
+part cyber_pillar = box(3.2, 3.6, 2.4) | bevel(vertical, 0.18, segs=4)
+  | add(box(3.5, 0.35, 2.6) | at(0, 1.7, 0))
+  | mat("#f97316", metallic=0.6, roughness=0.3, emissive=0.45)
+
+// Collectible Energy Core crystal (golden-cyan glowing beacon)
+part energy_core = sphere(0.65, segs=16)
+  | add(cyl(0.95, 0.14, segs=20))
+  | mat("#facc15", metallic=0.7, roughness=0.2, emissive=0.95)
+
+// Breakable Security Drone (can be destroyed with `fire` plasma bolt!)
+part security_drone = sphere(0.85, segs=18)
+  | add(box(2.2, 0.22, 0.35))
+  | add(box(0.35, 0.22, 2.2))
+  | mat("#a855f7", metallic=0.75, roughness=0.25, emissive=0.75)
+
+// Player plasma bolt projectile
+part plasma_bolt = cyl(0.16, 1.6, segs=10) | rot(90, 0, 0)
+  | mat("#22d3ee", emissive=1.0, roughness=0.1)
+
+// ============================================================================
+// 2. PREFABS & SCENE ENTITIES
+// ============================================================================
+
+prefab deck_p      { mesh: highway_deck,    body: static,    collider: box, friction: 0.4 }
+prefab deco_rail_p { mesh: neon_rails,      body: static,    collider: box, trigger: true }
+prefab gantry_p    { mesh: gantry_frame,    body: static,    collider: trimesh }
+prefab g_neon_p    { mesh: gantry_neon,     body: static,    collider: trimesh }
+prefab sky_l_p     { mesh: skyline_left,    body: static,    collider: box }
+prefab sky_r_p     { mesh: skyline_right,   body: static,    collider: box }
+prefab sky_lit_p   { mesh: skyline_lights,  body: static,    collider: trimesh }
+prefab citadel_p   { mesh: horizon_citadel, body: static,    collider: box }
+prefab cit_core_p  { mesh: citadel_core,    body: static,    collider: box }
+
+prefab ship_p      { mesh: ship_hull,       body: kinematic, collider: box, trigger: true }
+prefab barrier_p   { mesh: laser_barrier,   body: kinematic, collider: box, trigger: true, tags: ["hazard"] }
+prefab pillar_p    { mesh: cyber_pillar,    body: kinematic, collider: box, trigger: true, tags: ["hazard"] }
+prefab core_p      { mesh: energy_core,     body: kinematic, collider: sphere, trigger: true, tags: ["core"] }
+prefab drone_p     { mesh: security_drone,  body: kinematic, collider: sphere, tags: ["drone"] }
+prefab bolt_p      { mesh: plasma_bolt,     body: dynamic(mass=0.4), collider: sphere, tags: ["bolt"] }
+
+// Static world environment
+entity road:       deck_p      at (0, -0.3, -68.0)
+entity rails:      deco_rail_p at (0, -0.3, -68.0)
+entity gantries:   gantry_p    at (0,  0.0,  -8.0)
+entity g_lights:   g_neon_p    at (0,  0.0,  -8.0)
+entity city_l:     sky_l_p     at (0,  0.0,   0.0)
+entity city_r:     sky_r_p     at (0,  0.0,   0.0)
+entity city_glow:  sky_lit_p   at (0,  0.0,   0.0)
+entity citadel:    citadel_p   at (0,  0.0,   0.0)
+entity cit_glow:   cit_core_p  at (0,  0.0,   0.0)
+
+// Visual hover-ship synced to player runner
+entity hero_ship:  ship_p      at (0, 0.7, 0.0)
+
+// Endless recycled pool: 2 low laser barriers, 2 tall pillars, 2 energy cores, 1 breakable drone
+entity haz_1:  barrier_p at (-4.2, 0.85, -24.0)
+entity haz_2:  pillar_p  at ( 4.2, 1.80, -48.0)
+entity haz_3:  barrier_p at ( 0.0, 0.85, -72.0)
+entity haz_4:  pillar_p  at (-4.2, 1.80, -96.0)
+
+entity core_1: core_p    at ( 0.0, 1.25, -18.0)
+entity core_2: core_p    at (-4.2, 1.25, -56.0)
+
+entity drone_1: drone_p  at ( 0.0, 1.50, -38.0)
+
+player pilot {
+  mode: tps
+  spawn: (0, 1.1, 0.0)
+  speed: 11.0
+  jump: 11.0
+  height: 1.6
+  radius: 0.4
+}
+
+// Cinematic cameras for visual inspection
+camera chase_cam     { at: (0.0, 4.8, 10.5),   look: (0.0, 2.2, -32.0), fov: 62 }
+camera city_hero_cam { at: (9.5, 6.2, 11.0),   look: (0.0, 3.0, -30.0), fov: 58 }
+camera low_angle_cam { at: (-5.8, 2.4, 7.5),   look: (0.0, 3.8, -42.0), fov: 65 }
+
+// ============================================================================
+// 3. STATE, PURE CONTRACT FUNCTIONS & ENDLESS GAME LOGIC
+// ============================================================================
+
+state {
+  @hud score: i32 = 0
+  @hud level: i32 = 1
+  @hud shield: i32 = 3
+  @hud combo: i32 = 1
+  @hud energy: f32 = 60.0
+  @hud distance_m: f32 = 0.0
+  @hud cores_collected: i32 = 0
+  @hud status: str = "playing"
+  i_frames: f32 = 0.0
+  fire_cd: f32 = 0.0
+  emp_timer: f32 = 0.0
+}
+
+fn compute_speed(lvl: i32) -> f32
+  requires lvl >= 1
+  ensures result >= 22.0 && result <= 52.0
+{
+  let s = 22.0 + 4.5 * (if lvl > 7 { 6.0 } else { if lvl == 1 { 0.0 } else { if lvl == 2 { 1.0 } else { if lvl == 3 { 2.0 } else { if lvl == 4 { 3.0 } else { if lvl == 5 { 4.0 } else { 5.0 } } } } } })
+  clamp(s, 22.0, 52.0)
+}
+
+fn apply_shield_hit(cur_shield: i32, dmg: i32) -> i32
+  requires cur_shield >= 0 && dmg >= 0
+  ensures result >= 0 && result <= cur_shield
+{
+  if cur_shield - dmg < 0 { 0 } else { cur_shield - dmg }
+}
+
+fn next_combo(cur_combo: i32, inc: i32) -> i32
+  requires cur_combo >= 1 && inc >= 0
+  ensures result >= 1 && result <= 8
+{
+  let sum = cur_combo + inc
+  if sum > 8 { 8 } else { sum }
+}
+
+fn pick_lane_x(r: f32) -> f32
+  requires r >= 0.0 && r <= 1.0
+  ensures result >= -4.3 && result <= 4.3
+{
+  if r < 0.33 { -4.2 } else { if r < 0.66 { 0.0 } else { 4.2 } }
+}
+
+fn recycle_obstacle(e: entity, y_pos: f32, speed: f32, dt: f32, respawn_z: f32) {
+  let p = pos(e)
+  let nz = p.z + speed * dt
+  if nz > 12.0 {
+    let lx = pick_lane_x(rand_f32())
+    set_pos(e, (lx, y_pos, respawn_z))
+  } else {
+    set_pos(e, (p.x, y_pos, nz))
+  }
+}
+
+on_input(inp) {
+  if state.status != "playing" {
+    return
+  }
+
+  // Clamp player strictly to the highway corridor (no walking off the front/back)
+  let pp = pos(pilot)
+  let cx = clamp(pp.x, -5.4, 5.4)
+  set_pos(pilot, (cx, pp.y, 0.0))
+
+  // Plasma cannon (`fire`) to blast approaching security drones
+  if inp.fire && state.fire_cd <= 0.0 {
+    let origin = (cx, pp.y + 0.35, -1.8)
+    if let b = spawn(bolt_p, origin, (0, 0, 0)) {
+      set_vel(b, (0.0, 1.5, -55.0))
+      state.fire_cd = 0.30
+    }
+  }
+
+  // EMP Overdrive Pulse (`use`): costs 35 energy, grants 1.5s shield immunity + score burst
+  if inp.use && state.energy >= 35.0 && state.emp_timer <= 0.0 {
+    state.energy = clamp(state.energy - 35.0, 0.0, 100.0)
+    state.emp_timer = 1.5
+    state.i_frames = max(state.i_frames, 1.5)
+    state.score = state.score + 50 * state.combo
+  }
+}
+
+on_trigger(zone, other) {
+  if state.status != "playing" || other != pilot {
+    return
+  }
+
+  // Collect Energy Core: score * combo, increment combo, recharge energy, recycle core ahead
+  if has_tag(zone, "core") {
+    state.cores_collected = state.cores_collected + 1
+    state.score = state.score + 100 * state.combo
+    state.combo = next_combo(state.combo, 1)
+    state.energy = clamp(state.energy + 20.0, 0.0, 100.0)
+    let lx = pick_lane_x(rand_f32())
+    set_pos(zone, (lx, 1.25, -82.0))
+  }
+
+  // Hit Hazard: consume shield unless invincible (i_frames / EMP)
+  if has_tag(zone, "hazard") && state.i_frames <= 0.0 {
+    state.shield = apply_shield_hit(state.shield, 1)
+    state.combo = 1
+    state.i_frames = 1.2
+    if state.shield == 0 {
+      state.status = "lost"
+    }
+  }
+}
+
+on_collide(a, b, impulse) {
+  if state.status != "playing" {
+    return
+  }
+  if has_tag(a, "bolt") && has_tag(b, "drone") {
+    despawn(a)
+    state.score = state.score + 150 * state.combo
+    state.combo = next_combo(state.combo, 1)
+    // Recycle drone far ahead in endless loop
+    let lx = pick_lane_x(rand_f32())
+    set_pos(b, (lx, 1.50, -92.0))
+  }
+}
+
+on_tick(dt) {
+  if state.status != "playing" {
+    return
+  }
+
+  let speed = compute_speed(state.level)
+
+  // Timers & passive energy recharge
+  if state.i_frames > 0.0 {
+    state.i_frames = max(0.0, state.i_frames - dt)
+  }
+  if state.fire_cd > 0.0 {
+    state.fire_cd = max(0.0, state.fire_cd - dt)
+  }
+  if state.emp_timer > 0.0 {
+    state.emp_timer = max(0.0, state.emp_timer - dt)
+  }
+  state.energy = clamp(state.energy + 6.0 * dt, 0.0, 100.0)
+
+  // Distance & multi-sector level progression (every 90m advances a sector!)
+  state.distance_m = state.distance_m + speed * dt
+  if state.distance_m >= 90.0 && state.level < 2 {
+    state.level = 2
+    state.score = state.score + 200
+  }
+  if state.distance_m >= 200.0 && state.level < 3 {
+    state.level = 3
+    state.score = state.score + 300
+  }
+  if state.distance_m >= 340.0 && state.level < 4 {
+    state.level = 4
+    state.score = state.score + 400
+  }
+
+  // Keep pilot locked to Z = 0 corridor and sync sculpted hover-ship mesh to pilot
+  let pp = pos(pilot)
+  let cx = clamp(pp.x, -5.4, 5.4)
+  set_pos(pilot, (cx, pp.y, 0.0))
+  set_pos(hero_ship, (cx, max(0.55, pp.y - 0.35), 0.0))
+
+  // Advance endless obstacle, core, and drone conveyor streams
+  recycle_obstacle(haz_1, 0.85, speed, dt, -96.0)
+  recycle_obstacle(haz_2, 1.80, speed, dt, -104.0)
+  recycle_obstacle(haz_3, 0.85, speed, dt, -112.0)
+  recycle_obstacle(haz_4, 1.80, speed, dt, -120.0)
+  recycle_obstacle(core_1, 1.25, speed, dt, -76.0)
+  recycle_obstacle(core_2, 1.25, speed, dt, -88.0)
+  recycle_obstacle(drone_1, 1.50, speed * 0.9, dt, -94.0)
+}
+
+// ============================================================================
+// 4. FORMAL CONTRACTS, SCENARIOS & FUZZING
+// ============================================================================
+
+invariant valid_economy {
+  state.score >= 0
+    && state.level >= 1
+    && state.shield >= 0
+    && state.shield <= 3
+    && state.combo >= 1
+    && state.combo <= 8
+    && state.energy >= 0.0
+    && state.energy <= 100.0
+    && state.distance_m >= 0.0
+}
+
+invariant pilot_inside_highway {
+  let p = pos(pilot)
+  p.x >= -6.0 && p.x <= 6.0 && p.y >= -2.0 && p.y <= 15.0
+}
+
+scenario survive_to_sector_2 {
+  seed: 2077
+  ticks: 300
+  inputs: [
+    at 20..25  => { fire: true },               // blast approaching center drone_1
+    at 80..85  => { use: true },                // activate EMP overdrive pulse
+    at 155..170 => { jump: true }               // vault over center laser barrier haz_3
+  ]
+  expect: [
+    within 300 => state.level >= 2 && state.score >= 300 && state.cores_collected >= 1,
+    always => state.shield >= 1,
+    no_tunneling(pilot)
+  ]
+  capture: [
+    at 35  cam chase_cam     -> "neon_chase.png",
+    at 95  cam city_hero_cam -> "neon_city_hero.png",
+    at 165 cam low_angle_cam -> "neon_low_angle.png"
+  ]
+}
+
+fuzz endless_stress_test {
+  runs: 12
+  ticks: 240
+  actions: ["move", "jump", "fire", "use"]
+  expect: [ always => all_invariants_hold ]
+}

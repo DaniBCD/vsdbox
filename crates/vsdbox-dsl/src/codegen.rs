@@ -41,6 +41,7 @@ struct FnBuilder<'a> {
     contracts: &'a mut Vec<ContractMeta>,
     loop_break_depth: Option<u32>,
     cur_depth: u32,
+    returns_abi_ok: bool,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -60,6 +61,7 @@ impl<'a> FnBuilder<'a> {
             contracts,
             loop_break_depth: None,
             cur_depth: 0,
+            returns_abi_ok: false,
         }
     }
 
@@ -271,6 +273,8 @@ impl<'a> FnBuilder<'a> {
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     self.emit_expr(v)?;
+                } else if self.returns_abi_ok {
+                    self.insns.push(Instruction::I32Const(abi_codes::OK));
                 }
                 self.insns.push(Instruction::Return);
             }
@@ -1098,6 +1102,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     // Emit vsd_init: initialize all state slots in linear memory, then run on_init
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 0, &mut contracts);
+        fb.returns_abi_ok = true;
         for slot in &checked.state_slots {
             match &slot.default {
                 StateDefault::I32(v) => {
@@ -1146,6 +1151,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     // Emit vsd_tick(dt: f32)
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 1, &mut contracts);
+        fb.returns_abi_ok = true;
         for item in &checked.program.items {
             if let TopItem::Event(EventDecl { kind: EventKind::Tick(dt_name), body, .. }) = item {
                 fb.bindings.insert(dt_name.clone(), LocalBinding::Scalar(0, TypeExpr::F32));
@@ -1159,6 +1165,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     // Emit vsd_input()
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 0, &mut contracts);
+        fb.returns_abi_ok = true;
         for item in &checked.program.items {
             if let TopItem::Event(EventDecl { kind: EventKind::Input(inp_name), body, .. }) = item {
                 fb.bindings.insert(inp_name.clone(), LocalBinding::InputParam);
@@ -1172,6 +1179,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     // Emit vsd_collide(a: i32, b: i32, impulse: f32)
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 3, &mut contracts);
+        fb.returns_abi_ok = true;
         for item in &checked.program.items {
             if let TopItem::Event(EventDecl { kind: EventKind::Collide(a, b, imp), body, .. }) = item {
                 fb.bindings.insert(a.clone(), LocalBinding::Scalar(0, TypeExpr::Entity));
@@ -1187,6 +1195,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     // Emit vsd_trigger(zone: i32, other: i32)
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 2, &mut contracts);
+        fb.returns_abi_ok = true;
         for item in &checked.program.items {
             if let TopItem::Event(EventDecl { kind: EventKind::Trigger(z, o), body, .. }) = item {
                 fb.bindings.insert(z.clone(), LocalBinding::Scalar(0, TypeExpr::Entity));
