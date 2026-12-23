@@ -113,6 +113,25 @@ pub struct CameraConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListElemType {
+    I32,
+    F32,
+    Bool,
+    Str,
+    Vec3,
+    Entity,
+}
+
+impl ListElemType {
+    pub fn byte_size(self) -> u32 {
+        match self {
+            ListElemType::Vec3 => 12,
+            _ => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateSlotType {
     I32,
     F32,
@@ -120,6 +139,17 @@ pub enum StateSlotType {
     Str,
     Vec3,
     Entity,
+    List(ListElemType, usize),
+}
+
+impl StateSlotType {
+    pub fn byte_size(self) -> u32 {
+        match self {
+            StateSlotType::Vec3 => 12,
+            StateSlotType::List(elem, cap) => 4 + (cap as u32) * elem.byte_size(),
+            _ => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +160,7 @@ pub enum StateDefault {
     Str(i32),
     Vec3([f32; 3]),
     Entity(u32),
+    EmptyList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +256,14 @@ impl CompiledGame {
         let p = self.prefabs.iter().find(|p| p.id == prefab_id)?;
         self.parts.get(&p.part_name)
     }
+
+    pub fn state_byte_len(&self) -> usize {
+        self.state_slots
+            .iter()
+            .map(|s| s.ty.byte_size() as usize)
+            .sum::<usize>()
+            + 64
+    }
 }
 
 pub fn slot_type_from_ast(ty: &TypeExpr) -> Option<StateSlotType> {
@@ -235,6 +274,18 @@ pub fn slot_type_from_ast(ty: &TypeExpr) -> Option<StateSlotType> {
         TypeExpr::Str => Some(StateSlotType::Str),
         TypeExpr::Vec3 => Some(StateSlotType::Vec3),
         TypeExpr::Entity => Some(StateSlotType::Entity),
+        TypeExpr::List(inner, cap) if *cap > 0 && *cap <= 1024 => {
+            let elem = match inner.as_ref() {
+                TypeExpr::I32 => ListElemType::I32,
+                TypeExpr::F32 => ListElemType::F32,
+                TypeExpr::Bool => ListElemType::Bool,
+                TypeExpr::Str => ListElemType::Str,
+                TypeExpr::Vec3 => ListElemType::Vec3,
+                TypeExpr::Entity => ListElemType::Entity,
+                _ => return None,
+            };
+            Some(StateSlotType::List(elem, *cap))
+        }
         _ => None,
     }
 }

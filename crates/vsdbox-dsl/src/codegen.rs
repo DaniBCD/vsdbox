@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::checker::{ast_type_of_slot, CheckedProgram};
+use crate::checker::{ast_type_of_list_elem, ast_type_of_slot, CheckedProgram};
 use crate::ir::*;
 use std::collections::HashMap;
 use vsdbox_abi::{abi_codes, mem_layout, Diagnostic};
@@ -22,12 +22,28 @@ const IMP_SPAWN: u32 = 9;
 const IMP_DESPAWN: u32 = 10;
 const IMP_HAS_TAG: u32 = 11;
 const IMP_RAND_F32: u32 = 12;
-const NUM_IMPORTS: u32 = 13;
+const IMP_ROT: u32 = 13;
+const IMP_SET_ROT: u32 = 14;
+const IMP_RAYCAST: u32 = 15;
+const IMP_SIN: u32 = 16;
+const IMP_COS: u32 = 17;
+const IMP_ATAN2: u32 = 18;
+const NUM_IMPORTS: u32 = 19;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
     Scalar(u32, TypeExpr),
     Vec3(u32, u32, u32),
+    Hit {
+        entity: u32,
+        dist: u32,
+        px: u32,
+        py: u32,
+        pz: u32,
+        nx: u32,
+        ny: u32,
+        nz: u32,
+    },
     InputParam,
 }
 
@@ -210,28 +226,60 @@ impl<'a> FnBuilder<'a> {
                 self.insns.push(Instruction::End);
             }
             Stmt::IfLet { name, value, then_block, else_block, .. } => {
-                // opt<entity> is i32 where 0 == none, >0 == some(id)
                 let vt = self.emit_expr(value)?;
                 let inner_ty = match vt {
                     TypeExpr::Opt(inner) => *inner,
                     other => other,
                 };
-                let loc = self.alloc_local(ValType::I32);
-                self.insns.push(Instruction::LocalTee(loc));
-                self.insns.push(Instruction::I32Const(0));
-                self.insns.push(Instruction::I32Ne);
-                self.insns.push(Instruction::If(BlockType::Empty));
-                self.cur_depth += 1;
-                let saved = self.bindings.clone();
-                self.bindings.insert(name.clone(), LocalBinding::Scalar(loc, inner_ty));
-                self.emit_block(then_block, false)?;
-                self.bindings = saved;
-                if let Some(eb) = else_block {
-                    self.insns.push(Instruction::Else);
-                    self.emit_block(eb, false)?;
+                if inner_ty == TypeExpr::Hit {
+                    // raycast returns 1 on hit (with Hit fields staged at RAY_HIT_BASE), 0 on miss
+                    self.insns.push(Instruction::If(BlockType::Empty));
+                    self.cur_depth += 1;
+                    let base = mem_layout::RAY_HIT_BASE as i32;
+                    let entity = self.alloc_local(ValType::I32);
+                    let dist = self.alloc_local(ValType::F32);
+                    let (px, py, pz) = self.alloc_vec3_locals();
+                    let (nx, ny, nz) = self.alloc_vec3_locals();
+                    self.insns.push(Instruction::I32Const(base));
+                    self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                    self.insns.push(Instruction::LocalSet(entity));
+                    for (k, loc) in [dist, px, py, pz, nx, ny, nz].iter().enumerate() {
+                        self.insns.push(Instruction::I32Const(base + 4 + (k as i32) * 4));
+                        self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalSet(*loc));
+                    }
+                    let saved = self.bindings.clone();
+                    self.bindings.insert(
+                        name.clone(),
+                        LocalBinding::Hit { entity, dist, px, py, pz, nx, ny, nz },
+                    );
+                    self.emit_block(then_block, false)?;
+                    self.bindings = saved;
+                    if let Some(eb) = else_block {
+                        self.insns.push(Instruction::Else);
+                        self.emit_block(eb, false)?;
+                    }
+                    self.cur_depth -= 1;
+                    self.insns.push(Instruction::End);
+                } else {
+                    // opt<entity> is i32 where 0 == none, >0 == some(id)
+                    let loc = self.alloc_local(ValType::I32);
+                    self.insns.push(Instruction::LocalTee(loc));
+                    self.insns.push(Instruction::I32Const(0));
+                    self.insns.push(Instruction::I32Ne);
+                    self.insns.push(Instruction::If(BlockType::Empty));
+                    self.cur_depth += 1;
+                    let saved = self.bindings.clone();
+                    self.bindings.insert(name.clone(), LocalBinding::Scalar(loc, inner_ty));
+                    self.emit_block(then_block, false)?;
+                    self.bindings = saved;
+                    if let Some(eb) = else_block {
+                        self.insns.push(Instruction::Else);
+                        self.emit_block(eb, false)?;
+                    }
+                    self.cur_depth -= 1;
+                    self.insns.push(Instruction::End);
                 }
-                self.cur_depth -= 1;
-                self.insns.push(Instruction::End);
             }
             Stmt::ForRange { var, start, end, body, .. } => {
                 let iter_loc = self.alloc_local(ValType::I32);
@@ -269,6 +317,99 @@ impl<'a> FnBuilder<'a> {
                 self.loop_break_depth = prev_break;
                 self.cur_depth -= 1;
                 self.insns.push(Instruction::End); // end block
+            }
+            Stmt::ForEach { var, list_field, body, span } => {
+                let &slot_idx = self.checked.state_index.get(list_field).ok_or_else(|| {
+                    Diagnostic::error("E_CODEGEN_LIST", format!("unknown list '{}'", list_field), Some(span.line), Some(span.col), None)
+                })?;
+                let slot = &self.checked.state_slots[slot_idx];
+                let StateSlotType::List(elem, cap) = slot.ty else {
+                    return Err(Diagnostic::error("E_CODEGEN_LIST", format!("'{}' is not a list", list_field), Some(span.line), Some(span.col), None));
+                };
+                let base = slot.offset as i32;
+                let elem_bytes = elem.byte_size() as i32;
+
+                let idx_loc = self.alloc_local(ValType::I32);
+                let len_loc = self.alloc_local(ValType::I32);
+                let addr_loc = self.alloc_local(ValType::I32);
+
+                // len = min(mem[base], cap)
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                self.insns.push(Instruction::LocalTee(len_loc));
+                self.insns.push(Instruction::I32Const(cap as i32));
+                self.insns.push(Instruction::LocalGet(len_loc));
+                self.insns.push(Instruction::I32Const(cap as i32));
+                self.insns.push(Instruction::I32LtS);
+                self.insns.push(Instruction::Select);
+                self.insns.push(Instruction::LocalSet(len_loc));
+
+                self.insns.push(Instruction::I32Const(0));
+                self.insns.push(Instruction::LocalSet(idx_loc));
+
+                self.insns.push(Instruction::Block(BlockType::Empty));
+                self.cur_depth += 1;
+                let prev_break = self.loop_break_depth;
+                self.loop_break_depth = Some(self.cur_depth);
+
+                self.insns.push(Instruction::Loop(BlockType::Empty));
+                self.cur_depth += 1;
+
+                // Exit when idx >= len
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::LocalGet(len_loc));
+                self.insns.push(Instruction::I32GeS);
+                self.insns.push(Instruction::BrIf(1));
+
+                // addr = base + 4 + idx * elem_bytes
+                self.insns.push(Instruction::I32Const(base + 4));
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::I32Const(elem_bytes));
+                self.insns.push(Instruction::I32Mul);
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(addr_loc));
+
+                let saved = self.bindings.clone();
+                match elem {
+                    ListElemType::Vec3 => {
+                        let (lx, ly, lz) = self.alloc_vec3_locals();
+                        for (k, loc) in [lx, ly, lz].iter().enumerate() {
+                            self.insns.push(Instruction::LocalGet(addr_loc));
+                            self.insns.push(Instruction::F32Load(Self::mem_arg((k as u64) * 4)));
+                            self.insns.push(Instruction::LocalSet(*loc));
+                        }
+                        self.bindings.insert(var.clone(), LocalBinding::Vec3(lx, ly, lz));
+                    }
+                    ListElemType::F32 => {
+                        let loc = self.alloc_local(ValType::F32);
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalSet(loc));
+                        self.bindings.insert(var.clone(), LocalBinding::Scalar(loc, TypeExpr::F32));
+                    }
+                    _ => {
+                        let loc = self.alloc_local(ValType::I32);
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalSet(loc));
+                        self.bindings.insert(var.clone(), LocalBinding::Scalar(loc, ast_type_of_list_elem(elem)));
+                    }
+                }
+                self.emit_block(body, false)?;
+                self.bindings = saved;
+
+                // idx += 1
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::I32Const(1));
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(idx_loc));
+                self.insns.push(Instruction::Br(0));
+
+                self.cur_depth -= 1;
+                self.insns.push(Instruction::End);
+                self.loop_break_depth = prev_break;
+                self.cur_depth -= 1;
+                self.insns.push(Instruction::End);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
@@ -313,6 +454,13 @@ impl<'a> FnBuilder<'a> {
                 self.insns.push(Instruction::I32Const(id));
                 Ok(TypeExpr::Str)
             }
+            Expr::EmptyList(span) => Err(Diagnostic::error(
+                "E_CODEGEN_EMPTY_LIST",
+                "`[]` is only valid as a state default",
+                Some(span.line),
+                Some(span.col),
+                None,
+            )),
             Expr::Vec3(x, y, z, _) => {
                 self.emit_as_f32(x)?;
                 self.emit_as_f32(y)?;
@@ -332,6 +480,7 @@ impl<'a> FnBuilder<'a> {
                             self.insns.push(Instruction::LocalGet(lz));
                             Ok(TypeExpr::Vec3)
                         }
+                        LocalBinding::Hit { .. } => Ok(TypeExpr::Hit),
                         LocalBinding::InputParam => Ok(TypeExpr::Unit),
                     };
                 }
@@ -528,12 +677,40 @@ impl<'a> FnBuilder<'a> {
                                 self.insns.push(Instruction::I32Const(slot.offset as i32));
                                 self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
                             }
+                            StateSlotType::List(_, _) => {
+                                // Handled via Expr::MethodCall on state.<list>
+                            }
                             _ => {
                                 self.insns.push(Instruction::I32Const(slot.offset as i32));
                                 self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
                             }
                         }
                         return Ok(ast_type_of_slot(slot.ty));
+                    }
+                    if let Some(LocalBinding::Hit { entity, dist, px, py, pz, nx, ny, nz }) = self.bindings.get(obj_name).cloned() {
+                        return match field.as_str() {
+                            "entity" => {
+                                self.insns.push(Instruction::LocalGet(entity));
+                                Ok(TypeExpr::Entity)
+                            }
+                            "dist" => {
+                                self.insns.push(Instruction::LocalGet(dist));
+                                Ok(TypeExpr::F32)
+                            }
+                            "point" => {
+                                self.insns.push(Instruction::LocalGet(px));
+                                self.insns.push(Instruction::LocalGet(py));
+                                self.insns.push(Instruction::LocalGet(pz));
+                                Ok(TypeExpr::Vec3)
+                            }
+                            "normal" => {
+                                self.insns.push(Instruction::LocalGet(nx));
+                                self.insns.push(Instruction::LocalGet(ny));
+                                self.insns.push(Instruction::LocalGet(nz));
+                                Ok(TypeExpr::Vec3)
+                            }
+                            _ => Err(Diagnostic::error("E_CODEGEN_HIT", format!("unknown Hit field '{}'", field), Some(span.line), Some(span.col), None)),
+                        };
                     }
                     if matches!(self.bindings.get(obj_name), Some(LocalBinding::InputParam)) {
                         let base = mem_layout::INPUT_BASE as i32;
@@ -585,15 +762,62 @@ impl<'a> FnBuilder<'a> {
                 }
                 Err(Diagnostic::error("E_CODEGEN_FIELD", format!("unsupported field '{}'", field), Some(span.line), Some(span.col), None))
             }
-            Expr::MethodCall { object, method, .. } => {
-                let ty = self.emit_expr(object)?;
-                if ty == TypeExpr::Vec3 && method == "len" {
-                    self.emit_vec3_len_from_stack();
-                    return Ok(TypeExpr::F32);
+            Expr::MethodCall { object, method, args, span } => {
+                // Bounded state list methods: `state.<list>.len/push/get/set/remove_swap/clear`
+                if let Expr::Field { object: root, field, .. } = object.as_ref() {
+                    if let Expr::Ident(rname, _) = root.as_ref() {
+                        if rname == "state" {
+                            if let Some(&slot_idx) = self.checked.state_index.get(field) {
+                                let slot = &self.checked.state_slots[slot_idx];
+                                if let StateSlotType::List(elem, cap) = slot.ty {
+                                    let base = slot.offset as i32;
+                                    let elem_bytes = elem.byte_size() as i32;
+                                    return self.emit_list_method(base, elem, cap as i32, elem_bytes, method, args, span.line);
+                                }
+                            }
+                        }
+                    }
                 }
-                if ty == TypeExpr::Vec3 && method == "norm" {
-                    self.emit_vec3_norm_from_stack();
-                    return Ok(TypeExpr::Vec3);
+                let ty = self.emit_expr(object)?;
+                if ty == TypeExpr::Vec3 {
+                    return match method.as_str() {
+                        "len" => {
+                            self.emit_vec3_len_from_stack();
+                            Ok(TypeExpr::F32)
+                        }
+                        "norm" => {
+                            self.emit_vec3_norm_from_stack();
+                            Ok(TypeExpr::Vec3)
+                        }
+                        "dot" => {
+                            let (ax, ay, az) = self.alloc_vec3_locals();
+                            self.insns.push(Instruction::LocalSet(az));
+                            self.insns.push(Instruction::LocalSet(ay));
+                            self.insns.push(Instruction::LocalSet(ax));
+                            self.emit_expr(&args[0].value)?;
+                            self.emit_vec3_dot(ax, ay, az);
+                            Ok(TypeExpr::F32)
+                        }
+                        "cross" => {
+                            let (ax, ay, az) = self.alloc_vec3_locals();
+                            self.insns.push(Instruction::LocalSet(az));
+                            self.insns.push(Instruction::LocalSet(ay));
+                            self.insns.push(Instruction::LocalSet(ax));
+                            self.emit_expr(&args[0].value)?;
+                            self.emit_vec3_cross(ax, ay, az);
+                            Ok(TypeExpr::Vec3)
+                        }
+                        "dist" => {
+                            let (ax, ay, az) = self.alloc_vec3_locals();
+                            self.insns.push(Instruction::LocalSet(az));
+                            self.insns.push(Instruction::LocalSet(ay));
+                            self.insns.push(Instruction::LocalSet(ax));
+                            self.emit_expr(&args[0].value)?;
+                            self.emit_vec3_dist(ax, ay, az);
+                            Ok(TypeExpr::F32)
+                        }
+                        _ => Ok(ty),
+                    };
                 }
                 Ok(ty)
             }
@@ -611,10 +835,22 @@ impl<'a> FnBuilder<'a> {
                         self.load_scratch_vec3();
                         Ok(TypeExpr::Vec3)
                     }
+                    "rot" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_ROT));
+                        self.load_scratch_vec3();
+                        Ok(TypeExpr::Vec3)
+                    }
                     "set_pos" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
                         self.insns.push(Instruction::Call(IMP_SET_POS));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "set_rot" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.insns.push(Instruction::Call(IMP_SET_ROT));
                         Ok(TypeExpr::Unit)
                     }
                     "set_vel" => {
@@ -654,6 +890,13 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_SPAWN));
                         Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity)))
                     }
+                    "raycast" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_as_f32(&args[2].value)?;
+                        self.insns.push(Instruction::Call(IMP_RAYCAST));
+                        Ok(TypeExpr::Opt(Box::new(TypeExpr::Hit)))
+                    }
                     "despawn" => {
                         self.emit_expr(&args[0].value)?;
                         self.insns.push(Instruction::Call(IMP_DESPAWN));
@@ -664,6 +907,81 @@ impl<'a> FnBuilder<'a> {
                         self.emit_expr(&args[1].value)?;
                         self.insns.push(Instruction::Call(IMP_HAS_TAG));
                         Ok(TypeExpr::Bool)
+                    }
+                    "f32" => {
+                        let t = self.emit_expr(&args[0].value)?;
+                        if t == TypeExpr::I32 {
+                            self.insns.push(Instruction::F32ConvertI32S);
+                        }
+                        Ok(TypeExpr::F32)
+                    }
+                    "i32" => {
+                        let t = self.emit_expr(&args[0].value)?;
+                        if t == TypeExpr::F32 {
+                            self.insns.push(Instruction::I32TruncSatF32S);
+                        }
+                        Ok(TypeExpr::I32)
+                    }
+                    "sin" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_SIN));
+                        Ok(TypeExpr::F32)
+                    }
+                    "cos" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_COS));
+                        Ok(TypeExpr::F32)
+                    }
+                    "atan2" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.emit_as_f32(&args[1].value)?;
+                        self.insns.push(Instruction::Call(IMP_ATAN2));
+                        Ok(TypeExpr::F32)
+                    }
+                    "sqrt" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::F32Sqrt);
+                        Ok(TypeExpr::F32)
+                    }
+                    "floor" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::F32Floor);
+                        Ok(TypeExpr::F32)
+                    }
+                    "ceil" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::F32Ceil);
+                        Ok(TypeExpr::F32)
+                    }
+                    "dot" => {
+                        self.emit_expr(&args[0].value)?;
+                        let (ax, ay, az) = self.alloc_vec3_locals();
+                        self.insns.push(Instruction::LocalSet(az));
+                        self.insns.push(Instruction::LocalSet(ay));
+                        self.insns.push(Instruction::LocalSet(ax));
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_vec3_dot(ax, ay, az);
+                        Ok(TypeExpr::F32)
+                    }
+                    "cross" => {
+                        self.emit_expr(&args[0].value)?;
+                        let (ax, ay, az) = self.alloc_vec3_locals();
+                        self.insns.push(Instruction::LocalSet(az));
+                        self.insns.push(Instruction::LocalSet(ay));
+                        self.insns.push(Instruction::LocalSet(ax));
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_vec3_cross(ax, ay, az);
+                        Ok(TypeExpr::Vec3)
+                    }
+                    "dist" => {
+                        self.emit_expr(&args[0].value)?;
+                        let (ax, ay, az) = self.alloc_vec3_locals();
+                        self.insns.push(Instruction::LocalSet(az));
+                        self.insns.push(Instruction::LocalSet(ay));
+                        self.insns.push(Instruction::LocalSet(ax));
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_vec3_dist(ax, ay, az);
+                        Ok(TypeExpr::F32)
                     }
                     "len" => {
                         self.emit_expr(&args[0].value)?;
@@ -888,6 +1206,342 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn emit_vec3_dot(&mut self, ax: u32, ay: u32, az: u32) {
+        let (bx, by, bz) = self.alloc_vec3_locals();
+        self.insns.push(Instruction::LocalSet(bz));
+        self.insns.push(Instruction::LocalSet(by));
+        self.insns.push(Instruction::LocalSet(bx));
+        self.insns.push(Instruction::LocalGet(ax));
+        self.insns.push(Instruction::LocalGet(bx));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::LocalGet(ay));
+        self.insns.push(Instruction::LocalGet(by));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::F32Add);
+        self.insns.push(Instruction::LocalGet(az));
+        self.insns.push(Instruction::LocalGet(bz));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::F32Add);
+    }
+
+    fn emit_vec3_cross(&mut self, ax: u32, ay: u32, az: u32) {
+        let (bx, by, bz) = self.alloc_vec3_locals();
+        self.insns.push(Instruction::LocalSet(bz));
+        self.insns.push(Instruction::LocalSet(by));
+        self.insns.push(Instruction::LocalSet(bx));
+        // x = ay*bz - az*by
+        self.insns.push(Instruction::LocalGet(ay));
+        self.insns.push(Instruction::LocalGet(bz));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::LocalGet(az));
+        self.insns.push(Instruction::LocalGet(by));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::F32Sub);
+        // y = az*bx - ax*bz
+        self.insns.push(Instruction::LocalGet(az));
+        self.insns.push(Instruction::LocalGet(bx));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::LocalGet(ax));
+        self.insns.push(Instruction::LocalGet(bz));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::F32Sub);
+        // z = ax*by - ay*bx
+        self.insns.push(Instruction::LocalGet(ax));
+        self.insns.push(Instruction::LocalGet(by));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::LocalGet(ay));
+        self.insns.push(Instruction::LocalGet(bx));
+        self.insns.push(Instruction::F32Mul);
+        self.insns.push(Instruction::F32Sub);
+    }
+
+    fn emit_vec3_dist(&mut self, ax: u32, ay: u32, az: u32) {
+        let (bx, by, bz) = self.alloc_vec3_locals();
+        self.insns.push(Instruction::LocalSet(bz));
+        self.insns.push(Instruction::LocalSet(by));
+        self.insns.push(Instruction::LocalSet(bx));
+        for (a, b) in [(ax, bx), (ay, by), (az, bz)] {
+            self.insns.push(Instruction::LocalGet(a));
+            self.insns.push(Instruction::LocalGet(b));
+            self.insns.push(Instruction::F32Sub);
+        }
+        self.emit_vec3_len_from_stack();
+    }
+
+    fn emit_list_bounds_check(&mut self, idx_loc: u32, len_loc: u32, line: usize) {
+        // Trap with ERR_BOUNDS_EXCEEDED if idx < 0 || idx >= len
+        self.insns.push(Instruction::LocalGet(idx_loc));
+        self.insns.push(Instruction::I32Const(0));
+        self.insns.push(Instruction::I32LtS);
+        self.insns.push(Instruction::LocalGet(idx_loc));
+        self.insns.push(Instruction::LocalGet(len_loc));
+        self.insns.push(Instruction::I32GeS);
+        self.insns.push(Instruction::I32Or);
+        self.insns.push(Instruction::If(BlockType::Empty));
+        self.insns.push(Instruction::I32Const(abi_codes::ERR_BOUNDS_EXCEEDED));
+        self.insns.push(Instruction::I32Const(-1));
+        self.insns.push(Instruction::I32Const(line as i32));
+        self.insns.push(Instruction::Call(IMP_FAIL));
+        self.insns.push(Instruction::Unreachable);
+        self.insns.push(Instruction::End);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_list_method(
+        &mut self,
+        base: i32,
+        elem: ListElemType,
+        cap: i32,
+        elem_bytes: i32,
+        method: &str,
+        args: &[CallArg],
+        line: usize,
+    ) -> Result<TypeExpr, Diagnostic> {
+        match method {
+            "len" => {
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                Ok(TypeExpr::I32)
+            }
+            "clear" => {
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Const(0));
+                self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                Ok(TypeExpr::Unit)
+            }
+            "push" => {
+                let val_ty = self.emit_expr(&args[0].value)?;
+                let len_loc = self.alloc_local(ValType::I32);
+                let addr_loc = self.alloc_local(ValType::I32);
+
+                match elem {
+                    ListElemType::Vec3 => {
+                        let (vx, vy, vz) = self.alloc_vec3_locals();
+                        self.insns.push(Instruction::LocalSet(vz));
+                        self.insns.push(Instruction::LocalSet(vy));
+                        self.insns.push(Instruction::LocalSet(vx));
+
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalTee(len_loc));
+                        self.insns.push(Instruction::I32Const(cap));
+                        self.insns.push(Instruction::I32LtS);
+                        self.insns.push(Instruction::If(BlockType::Result(ValType::I32)));
+                        self.insns.push(Instruction::I32Const(base + 4));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(elem_bytes));
+                        self.insns.push(Instruction::I32Mul);
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::LocalSet(addr_loc));
+                        for (k, loc) in [vx, vy, vz].iter().enumerate() {
+                            self.insns.push(Instruction::LocalGet(addr_loc));
+                            self.insns.push(Instruction::LocalGet(*loc));
+                            self.insns.push(Instruction::F32Store(Self::mem_arg((k as u64) * 4)));
+                        }
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::Else);
+                        self.insns.push(Instruction::I32Const(0));
+                        self.insns.push(Instruction::End);
+                    }
+                    ListElemType::F32 => {
+                        let v = self.alloc_local(ValType::F32);
+                        self.insns.push(Instruction::LocalSet(v));
+
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalTee(len_loc));
+                        self.insns.push(Instruction::I32Const(cap));
+                        self.insns.push(Instruction::I32LtS);
+                        self.insns.push(Instruction::If(BlockType::Result(ValType::I32)));
+                        self.insns.push(Instruction::I32Const(base + 4));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(elem_bytes));
+                        self.insns.push(Instruction::I32Mul);
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::LocalGet(v));
+                        self.insns.push(Instruction::F32Store(Self::mem_arg(0)));
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::Else);
+                        self.insns.push(Instruction::I32Const(0));
+                        self.insns.push(Instruction::End);
+                    }
+                    _ => {
+                        let v = self.alloc_local(ValType::I32);
+                        self.insns.push(Instruction::LocalSet(v));
+
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                        self.insns.push(Instruction::LocalTee(len_loc));
+                        self.insns.push(Instruction::I32Const(cap));
+                        self.insns.push(Instruction::I32LtS);
+                        self.insns.push(Instruction::If(BlockType::Result(ValType::I32)));
+                        self.insns.push(Instruction::I32Const(base + 4));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(elem_bytes));
+                        self.insns.push(Instruction::I32Mul);
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::LocalGet(v));
+                        self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                        self.insns.push(Instruction::I32Const(base));
+                        self.insns.push(Instruction::LocalGet(len_loc));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::I32Add);
+                        self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                        self.insns.push(Instruction::I32Const(1));
+                        self.insns.push(Instruction::Else);
+                        self.insns.push(Instruction::I32Const(0));
+                        self.insns.push(Instruction::End);
+                    }
+                }
+                let _ = val_ty;
+                Ok(TypeExpr::Bool)
+            }
+            "get" => {
+                self.emit_expr(&args[0].value)?;
+                let idx_loc = self.alloc_local(ValType::I32);
+                let len_loc = self.alloc_local(ValType::I32);
+                let addr_loc = self.alloc_local(ValType::I32);
+                self.insns.push(Instruction::LocalSet(idx_loc));
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                self.insns.push(Instruction::LocalSet(len_loc));
+                self.emit_list_bounds_check(idx_loc, len_loc, line);
+
+                self.insns.push(Instruction::I32Const(base + 4));
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::I32Const(elem_bytes));
+                self.insns.push(Instruction::I32Mul);
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(addr_loc));
+
+                match elem {
+                    ListElemType::Vec3 => {
+                        for k in 0..3 {
+                            self.insns.push(Instruction::LocalGet(addr_loc));
+                            self.insns.push(Instruction::F32Load(Self::mem_arg((k as u64) * 4)));
+                        }
+                    }
+                    ListElemType::F32 => {
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
+                    }
+                    _ => {
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                    }
+                }
+                Ok(ast_type_of_list_elem(elem))
+            }
+            "set" => {
+                self.emit_expr(&args[0].value)?;
+                let idx_loc = self.alloc_local(ValType::I32);
+                let len_loc = self.alloc_local(ValType::I32);
+                let addr_loc = self.alloc_local(ValType::I32);
+                self.insns.push(Instruction::LocalSet(idx_loc));
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                self.insns.push(Instruction::LocalSet(len_loc));
+                self.emit_list_bounds_check(idx_loc, len_loc, line);
+
+                self.insns.push(Instruction::I32Const(base + 4));
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::I32Const(elem_bytes));
+                self.insns.push(Instruction::I32Mul);
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(addr_loc));
+
+                self.emit_expr(&args[1].value)?;
+                match elem {
+                    ListElemType::Vec3 => {
+                        let (vx, vy, vz) = self.alloc_vec3_locals();
+                        self.insns.push(Instruction::LocalSet(vz));
+                        self.insns.push(Instruction::LocalSet(vy));
+                        self.insns.push(Instruction::LocalSet(vx));
+                        for (k, loc) in [vx, vy, vz].iter().enumerate() {
+                            self.insns.push(Instruction::LocalGet(addr_loc));
+                            self.insns.push(Instruction::LocalGet(*loc));
+                            self.insns.push(Instruction::F32Store(Self::mem_arg((k as u64) * 4)));
+                        }
+                    }
+                    ListElemType::F32 => {
+                        let v = self.alloc_local(ValType::F32);
+                        self.insns.push(Instruction::LocalSet(v));
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::LocalGet(v));
+                        self.insns.push(Instruction::F32Store(Self::mem_arg(0)));
+                    }
+                    _ => {
+                        let v = self.alloc_local(ValType::I32);
+                        self.insns.push(Instruction::LocalSet(v));
+                        self.insns.push(Instruction::LocalGet(addr_loc));
+                        self.insns.push(Instruction::LocalGet(v));
+                        self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                    }
+                }
+                Ok(TypeExpr::Unit)
+            }
+            "remove_swap" => {
+                self.emit_expr(&args[0].value)?;
+                let idx_loc = self.alloc_local(ValType::I32);
+                let len_loc = self.alloc_local(ValType::I32);
+                let last_loc = self.alloc_local(ValType::I32);
+                let dst_addr = self.alloc_local(ValType::I32);
+                let src_addr = self.alloc_local(ValType::I32);
+                self.insns.push(Instruction::LocalSet(idx_loc));
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
+                self.insns.push(Instruction::LocalSet(len_loc));
+                self.emit_list_bounds_check(idx_loc, len_loc, line);
+
+                // last = len - 1
+                self.insns.push(Instruction::LocalGet(len_loc));
+                self.insns.push(Instruction::I32Const(1));
+                self.insns.push(Instruction::I32Sub);
+                self.insns.push(Instruction::LocalSet(last_loc));
+
+                // dst_addr = base + 4 + idx * elem_bytes
+                self.insns.push(Instruction::I32Const(base + 4));
+                self.insns.push(Instruction::LocalGet(idx_loc));
+                self.insns.push(Instruction::I32Const(elem_bytes));
+                self.insns.push(Instruction::I32Mul);
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(dst_addr));
+
+                // src_addr = base + 4 + last * elem_bytes
+                self.insns.push(Instruction::I32Const(base + 4));
+                self.insns.push(Instruction::LocalGet(last_loc));
+                self.insns.push(Instruction::I32Const(elem_bytes));
+                self.insns.push(Instruction::I32Mul);
+                self.insns.push(Instruction::I32Add);
+                self.insns.push(Instruction::LocalSet(src_addr));
+
+                let words = (elem_bytes / 4) as u64;
+                for w in 0..words {
+                    self.insns.push(Instruction::LocalGet(dst_addr));
+                    self.insns.push(Instruction::LocalGet(src_addr));
+                    self.insns.push(Instruction::I32Load(Self::mem_arg(w * 4)));
+                    self.insns.push(Instruction::I32Store(Self::mem_arg(w * 4)));
+                }
+                // mem[base] = last
+                self.insns.push(Instruction::I32Const(base));
+                self.insns.push(Instruction::LocalGet(last_loc));
+                self.insns.push(Instruction::I32Store(Self::mem_arg(0)));
+                Ok(TypeExpr::Unit)
+            }
+            _ => Err(Diagnostic::error("E_CODEGEN_LIST", format!("unknown list method '{}'", method), Some(line), None, None)),
+        }
+    }
+
     fn emit_contract_assert(&mut self, cond: &Expr, code: i32, kind: &str, name: &str, line: usize) -> Result<(), Diagnostic> {
         let cid = self.contracts.len() as i32;
         self.contracts.push(ContractMeta {
@@ -997,6 +1651,12 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_despawn", &[ValType::I32], &[]),
         ("host_has_tag", &[ValType::I32, ValType::I32], &[ValType::I32]),
         ("host_rand_f32", &[], &[ValType::F32]),
+        ("host_rot", &[ValType::I32], &[]),
+        ("host_set_rot", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32], &[]),
+        ("host_raycast", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[ValType::I32]),
+        ("host_sin", &[ValType::F32], &[ValType::F32]),
+        ("host_cos", &[ValType::F32], &[ValType::F32]),
+        ("host_atan2", &[ValType::F32, ValType::F32], &[ValType::F32]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);
@@ -1136,6 +1796,11 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
                         fb.insns.push(Instruction::F32Const(v.into()));
                         fb.insns.push(Instruction::F32Store(FnBuilder::mem_arg(0)));
                     }
+                }
+                StateDefault::EmptyList => {
+                    fb.insns.push(Instruction::I32Const(slot.offset as i32));
+                    fb.insns.push(Instruction::I32Const(0));
+                    fb.insns.push(Instruction::I32Store(FnBuilder::mem_arg(0)));
                 }
             }
         }

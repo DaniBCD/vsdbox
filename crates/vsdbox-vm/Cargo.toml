@@ -8,3 +8,4 @@ license.workspace = true
 vsdbox-abi = { workspace = true }
 vsdbox-dsl = { workspace = true }
 wasmtime = { workspace = true }
+libm = { workspace = true }

@@ -10,7 +10,7 @@ use vsdbox_dsl::ir::{
     BodyKind, CaptureConfig, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode,
     PrefabConfig, ScenarioConfig, WheelJointConfig,
 };
-use vsdbox_vm::{HostWorld, SandboxVm, VmError};
+use vsdbox_vm::{HostWorld, RayHit, SandboxVm, VmError};
 
 /// Snapshot of a single live entity transform for headless rendering or desktop display.
 #[derive(Debug, Clone)]
@@ -629,6 +629,16 @@ impl HostWorld for RapierHostWorld {
         AbiVec3::ZERO
     }
 
+    fn rot(&self, entity_id: u32) -> AbiVec3 {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                let (rx, ry, rz) = rb.position().rotation.to_euler(EulerRot::XYZ);
+                return AbiVec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
+            }
+        }
+        AbiVec3::ZERO
+    }
+
     fn set_pos(&mut self, entity_id: u32, pos: AbiVec3) {
         if let Some(meta) = self.entities.get(&entity_id) {
             if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
@@ -649,6 +659,27 @@ impl HostWorld for RapierHostWorld {
         if let Some(meta) = self.entities.get(&entity_id) {
             if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
                 rb.set_linvel(to_rapier_vec(vel), true);
+            }
+        }
+    }
+
+    fn set_rot(&mut self, entity_id: u32, rot_deg: AbiVec3) {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                let rot = Rotation::from_euler(
+                    EulerRot::XYZ,
+                    rot_deg.x.to_radians(),
+                    rot_deg.y.to_radians(),
+                    rot_deg.z.to_radians(),
+                );
+                if rb.is_kinematic() {
+                    let mut pose = *rb.position();
+                    pose.rotation = rot;
+                    rb.set_next_kinematic_position(pose);
+                    rb.set_rotation(rot, true);
+                } else {
+                    rb.set_rotation(rot, true);
+                }
             }
         }
     }
@@ -714,6 +745,35 @@ impl HostWorld for RapierHostWorld {
     fn rand_f32(&mut self) -> f32 {
         self.rng.next_f32()
     }
+
+    fn raycast(&self, origin: AbiVec3, dir: AbiVec3, max_dist: f32) -> Option<RayHit> {
+        if !max_dist.is_finite() || max_dist <= 0.0 {
+            return None;
+        }
+        let d = to_rapier_vec(dir);
+        let len_sq = d.length_squared();
+        if !len_sq.is_finite() || len_sq <= 1e-10 {
+            return None;
+        }
+        let unit_dir = d / len_sq.sqrt();
+        let ray = Ray::new(to_rapier_vec(origin), unit_dir);
+        let qp = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.rigid_body_set,
+            &self.collider_set,
+            QueryFilter::default().exclude_sensors(),
+        );
+        let (col_h, inter) = qp.cast_ray_and_get_normal(&ray, max_dist, true)?;
+        let &entity_id = self.collider_to_entity.get(&col_h)?;
+        let dist = inter.time_of_impact;
+        let pt = ray.point_at(dist);
+        Some(RayHit {
+            entity_id,
+            dist,
+            point: from_rapier_vec(pt),
+            normal: from_rapier_vec(inter.normal),
+        })
+    }
 }
 
 fn build_collider(
@@ -724,16 +784,21 @@ fn build_collider(
     let hx = he[0].max(0.02);
     let hy = he[1].max(0.02);
     let hz = he[2].max(0.02);
+    let c = mesh.aabb().center();
+    let offset = Vector::new(c[0], c[1], c[2]);
     match prefab.collider {
-        ColliderKind::Sphere => ColliderBuilder::ball(hx.max(hy).max(hz)),
-        ColliderKind::Capsule => ColliderBuilder::capsule_y((hy - hx).max(0.05), hx.max(hz)),
+        ColliderKind::Sphere => ColliderBuilder::ball(hx.max(hy).max(hz)).translation(offset),
+        ColliderKind::Capsule => {
+            ColliderBuilder::capsule_y((hy - hx).max(0.05), hx.max(hz)).translation(offset)
+        }
         ColliderKind::Convex => {
             let pts: Vec<Vector> = mesh
                 .positions
                 .iter()
                 .map(|p| Vector::new(p[0], p[1], p[2]))
                 .collect();
-            ColliderBuilder::convex_hull(&pts).unwrap_or_else(|| ColliderBuilder::cuboid(hx, hy, hz))
+            ColliderBuilder::convex_hull(&pts)
+                .unwrap_or_else(|| ColliderBuilder::cuboid(hx, hy, hz).translation(offset))
         }
         ColliderKind::Trimesh => {
             let verts: Vec<Vector> = mesh
@@ -742,9 +807,12 @@ fn build_collider(
                 .map(|p| Vector::new(p[0], p[1], p[2]))
                 .collect();
             let idx = mesh.triangles.clone();
-            ColliderBuilder::trimesh(verts, idx).unwrap_or_else(|_| ColliderBuilder::cuboid(hx, hy, hz))
+            ColliderBuilder::trimesh(verts, idx)
+                .unwrap_or_else(|_| ColliderBuilder::cuboid(hx, hy, hz).translation(offset))
         }
-        ColliderKind::Box | ColliderKind::Auto => ColliderBuilder::cuboid(hx, hy, hz),
+        ColliderKind::Box | ColliderKind::Auto => {
+            ColliderBuilder::cuboid(hx, hy, hz).translation(offset)
+        }
     }
 }
 
@@ -1022,7 +1090,7 @@ fn run_simulation_episode(
 
     let dt = 1.0 / (game.world.tick_hz.max(1) as f32);
     let mut max_fuel = 0u64;
-    let state_bytes = game.state_slots.len() * 12 + 64;
+    let state_bytes = game.state_byte_len();
 
     if let Err(e) = vm.init().map(|f| max_fuel = max_fuel.max(f)) {
         return make_fail_report(name, 0, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
@@ -1262,6 +1330,15 @@ fn vm_error_to_sim_failure(game: &CompiledGame, err: VmError) -> SimFailure {
             fix_hint: Some("Reduce loop iterations per tick or raise `world.fuel_per_tick`".to_string()),
         },
         VmError::Contract(cf) => {
+            if cf.code == abi_codes::ERR_BOUNDS_EXCEEDED {
+                return SimFailure {
+                    code: "E_BOUNDS_EXCEEDED".to_string(),
+                    details: format!("list index out of bounds at line {}", cf.line),
+                    contract: Some("list_bounds".to_string()),
+                    line: Some(cf.line),
+                    fix_hint: Some("Check `0 <= i && i < list.len()` before calling `get`, `set`, or `remove_swap`".to_string()),
+                };
+            }
             let meta = game.contracts.iter().find(|c| c.id == cf.contract_id);
             let cname = meta.map(|m| m.name.clone()).unwrap_or_else(|| format!("contract#{}", cf.contract_id));
             let code = match cf.code {

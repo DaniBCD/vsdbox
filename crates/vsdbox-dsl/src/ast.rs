@@ -129,6 +129,7 @@ pub enum TypeExpr {
     Vec3,
     Color,
     Entity,
+    Hit,
     Opt(Box<TypeExpr>),
     List(Box<TypeExpr>, usize),
     Unit,
@@ -253,6 +254,12 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    ForEach {
+        var: String,
+        list_field: String,
+        body: Block,
+        span: Span,
+    },
     Return {
         value: Option<Expr>,
         span: Span,
@@ -302,6 +309,7 @@ pub enum Expr {
     Bool(bool, Span),
     Str(String, Span),
     Ident(String, Span),
+    EmptyList(Span),
     Vec3(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     Unary {
         op: UnaryOp,
@@ -350,6 +358,7 @@ impl Expr {
             | Expr::Bool(_, s)
             | Expr::Str(_, s)
             | Expr::Ident(_, s)
+            | Expr::EmptyList(s)
             | Expr::Vec3(_, _, _, s)
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }

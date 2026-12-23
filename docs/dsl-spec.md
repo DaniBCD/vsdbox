@@ -187,20 +187,31 @@ El atributo `@hud` muestra automáticamente el valor en el HUD mínimo del clien
 - `on_collide(a, b, impulse) { ... }` — Disparado al colisionar dos entidades con impulso escalar `impulse: f32`.
 - `on_trigger(zone, other) { ... }` — Disparado cuando `other` entra/permanece en la zona sensora `zone`.
 
-### 5.3 Funciones puras y acciones físicas
+### 5.3 Funciones puras, listas acotadas y acciones físicas
 
 **Bucles acotados (obligatorio para totalidad):**
 ```vsd
 for i in 0..16 {
-  // N debe ser constante en tiempo de compilación o <= capacidad de list<T, N>
+  // rango constante en tiempo de compilación
+}
+
+for e in state.enemies {
+  // iteración acotada por la capacidad estática N de `list<T, N>`
 }
 ```
 No existe `while` sin cota; si se necesita iteración condicional se escribe `for _ in 0..MAX { if cond { break } }`.
 
+**Listas acotadas en `state` (`list<T, N>`, DSL v0.2):**
+Declaradas como `hazards: list<entity, 16> = []` (con `T` en `i32|f32|bool|str|entity|vec3` y `1 <= N <= 1024`).
+- `.len() -> i32` — longitud actual.
+- `.push(v) -> bool` — añade al final y devuelve `false` si ya alcanzó la capacidad `N`.
+- `.get(i) -> T` / `.set(i, v)` / `.remove_swap(i)` — acceso/mutación verificada en tiempo de ejecución (`E_BOUNDS_EXCEEDED` si fuera de rango).
+- `.clear()` — vacía la lista en $O(1)$.
+
 **API estándar de host (`std`):**
-- Física: `pos(e)`, `vel(e)`, `set_pos(e, v)`, `set_vel(e, v)`, `apply_force(e, f)`, `apply_impulse(e, imp)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- Escena: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>`.
-- Utilidades deterministas: `rand_f32() -> f32`, `rand_range(a, b) -> f32`, `clamp(x, lo, hi)`, `abs(x)`, `min(a, b)`, `max(a, b)`.
+- Física y transformaciones: `pos(e)`, `vel(e)`, `rot(e)` (Euler XYZ en grados), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, f)`, `apply_impulse(e, imp)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
+- Escena y raycasting: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>` (donde `Hit` expone `h.entity`, `h.dist`, `h.point`, `h.normal`).
+- Matemáticas deterministas (`libm`) y casts: `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp(x, lo, hi)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32() -> f32`, `rand_range(a, b) -> f32`.
 
 ---
 
