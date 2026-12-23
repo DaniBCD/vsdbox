@@ -1,0 +1,112 @@
+// Micro-game 04: Skyline Parkour Platformer
+// Demonstrates: 3D platforming, bounce-pad trigger impulse, fall recovery invariant & reachability proof.
+
+world {
+  title: "Skyline Parkour"
+  gravity: (0, -14.0, 0)
+  tick_hz: 60
+  bounds: [-60..60, -15..50, -80..30]
+  sky: "day"
+  seed: 19
+  fuel_per_tick: 40000
+}
+
+// --- Geometry ---
+part start_plat = box(6.0, 0.8, 6.0)  | bevel(all, 0.08, segs=3) | mat("#334155", roughness=0.75)
+part mid_plat   = box(5.0, 0.8, 5.0)  | bevel(all, 0.08, segs=3) | mat("#475569", roughness=0.7)
+part high_plat  = box(6.0, 0.8, 7.0)  | bevel(all, 0.08, segs=3) | mat("#0f766e", roughness=0.6)
+part pad_mesh   = cyl(1.3, 0.25, segs=20) | mat("#f97316", emissive=0.5, roughness=0.3)
+part goal_mesh  = box(4.0, 3.0, 4.0)  | mat("#22c55e", opacity=0.3, emissive=0.5)
+
+// --- Prefabs ---
+prefab start_p { mesh: start_plat, body: static, collider: box, friction: 0.9 }
+prefab mid_p   { mesh: mid_plat,   body: static, collider: box, friction: 0.9 }
+prefab high_p  { mesh: high_plat,  body: static, collider: box, friction: 0.9 }
+prefab pad_p   { mesh: pad_mesh,   body: static, collider: box, trigger: true }
+prefab goal_p  { mesh: goal_mesh,  body: static, collider: box, trigger: true }
+
+// --- Course Layout ---
+entity plat_1:     start_p at (0, -0.4,  0.0)
+entity plat_2:     mid_p   at (0,  0.4, -7.5)
+entity bounce_pad: pad_p   at (0,  0.95, -7.5)
+entity plat_3:     high_p  at (0,  4.2, -16.5)
+entity goal_zone:  goal_p  at (0,  6.1, -17.5)
+
+player runner {
+  mode: tps
+  spawn: (0, 1.2, 1.0)
+  speed: 8.0
+  jump: 5.8
+  height: 1.8
+  radius: 0.35
+}
+
+camera side_overview { at: (18, 10, -8), look: (0, 2.5, -9), fov: 55 }
+
+// --- State & Logic ---
+state {
+  @hud bounces: i32 = 0
+  @hud falls: i32 = 0
+  @hud status: str = "playing"
+  bounce_cd: f32 = 0.0
+}
+
+fn clamp_boost(vy: f32) -> f32
+  requires vy >= 0.0
+  ensures result >= 0.0 && result <= 18.0
+{
+  clamp(vy, 0.0, 18.0)
+}
+
+on_trigger(zone, other) {
+  if zone == bounce_pad && other == runner && state.bounce_cd <= 0.0 {
+    let v = vel(runner)
+    set_vel(runner, (v.x, clamp_boost(13.5), v.z))
+    state.bounces = state.bounces + 1
+    state.bounce_cd = 0.4
+  }
+  if zone == goal_zone && other == runner && state.status == "playing" {
+    state.status = "won"
+  }
+}
+
+on_tick(dt) {
+  if state.bounce_cd > 0.0 {
+    state.bounce_cd = max(0.0, state.bounce_cd - dt)
+  }
+  // Safe respawn if runner falls off the course
+  if pos(runner).y < -6.0 {
+    set_pos(runner, (0.0, 1.4, 1.0))
+    set_vel(runner, (0.0, 0.0, 0.0))
+    state.falls = state.falls + 1
+  }
+}
+
+// --- Contracts & Verification ---
+invariant runner_bounded {
+  pos(runner).y > -8.0 && state.bounces >= 0 && state.falls >= 0
+}
+
+scenario clear_parkour_course {
+  seed: 19
+  ticks: 240
+  inputs: [
+    at 0..220 => { move: (0, 0, 1) },
+    at 18..24 => { jump: true }
+  ]
+  expect: [
+    within 240 => state.bounces >= 1 && state.status == "won",
+    no_tunneling(runner)
+  ]
+  capture: [
+    at 80  cam side_overview -> "parkour_bounce.png",
+    at 180 cam side_overview -> "parkour_goal.png"
+  ]
+}
+
+fuzz parkour_fuzz {
+  runs: 10
+  ticks: 200
+  actions: ["move", "jump"]
+  expect: [ always => all_invariants_hold ]
+}

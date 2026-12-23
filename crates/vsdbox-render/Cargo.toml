@@ -1,0 +1,12 @@
+[package]
+name = "vsdbox-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vsdbox-abi = { workspace = true }
+vsdbox-geom = { workspace = true }
+vsdbox-dsl = { workspace = true }
+vsdbox-sim = { workspace = true }
+png = { workspace = true }

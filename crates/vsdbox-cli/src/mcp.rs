@@ -3,10 +3,11 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
 use vsdbox_abi::{CheckReport, VerifyReport};
+use vsdbox_render::{render_snapshot_to_png, resolve_camera, RenderOptions};
 
 const COMPACT_SPEC: &str = include_str!("../../../spec/SPEC.md");
 
-/// Minimal JSON-RPC 2.0 stdio MCP server exposing `vsdbox_spec`, `vsdbox_check`, and `vsdbox_verify`.
+/// Minimal JSON-RPC 2.0 stdio MCP server exposing `vsdbox_spec`, `vsdbox_check`, `vsdbox_verify`, and `vsdbox_render`.
 pub fn run_mcp_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -34,7 +35,6 @@ pub fn run_mcp_stdio() -> io::Result<()> {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
-        // Notifications have no id and expect no response
         if id.is_none() && method.starts_with("notifications/") {
             continue;
         }
@@ -77,8 +77,26 @@ pub fn run_mcp_stdio() -> io::Result<()> {
                                 "type": "object",
                                 "properties": {
                                     "path": { "type": "string", "description": "Path to a .vsd file" },
-                                    "source": { "type": "string", "description": "Inline .vsd source code (alternative to path)" }
+                                    "source": { "type": "string", "description": "Inline .vsd source code (alternative to path)" },
+                                    "capture_dir": { "type": "string", "description": "Optional directory where scenario capture PNGs will be written" }
                                 }
+                            }
+                        },
+                        {
+                            "name": "vsdbox_render",
+                            "description": "Simulate a .vsd game to a specific tick and render a headless PNG image for visual inspection.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string", "description": "Path to a .vsd file" },
+                                    "source": { "type": "string", "description": "Inline .vsd source code" },
+                                    "cam": { "type": "string", "description": "Named camera in .vsd (optional)" },
+                                    "at": { "type": "integer", "description": "Tick to simulate to (default 0)" },
+                                    "out": { "type": "string", "description": "Output PNG file path" },
+                                    "width": { "type": "integer", "description": "Width in pixels (default 800)" },
+                                    "height": { "type": "integer", "description": "Height in pixels (default 450)" }
+                                },
+                                "required": ["out"]
                             }
                         }
                     ]
@@ -162,11 +180,25 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
                 Ok(v) => v,
                 Err(msg) => return json!({ "verdict": "FAIL", "error": msg }).to_string(),
             };
+            let cap_dir = args.get("capture_dir").and_then(|s| s.as_str()).map(Path::new);
             let t0 = Instant::now();
             match vsdbox_dsl::compile_source(&src, fname.as_deref()) {
                 Ok(game) => {
                     let compile_ms = t0.elapsed().as_millis() as u64;
-                    let rep = vsdbox_sim::verify_game(&game, compile_ms);
+                    let rep = if let Some(dir) = cap_dir {
+                        vsdbox_sim::verify_game_with_captures(&game, compile_ms, |cap, snap| {
+                            let cam = resolve_camera(&game, Some(&cap.camera));
+                            let _ = render_snapshot_to_png(
+                                &game,
+                                snap,
+                                &cam,
+                                RenderOptions::default(),
+                                &dir.join(&cap.filename),
+                            );
+                        })
+                    } else {
+                        vsdbox_sim::verify_game(&game, compile_ms)
+                    };
                     serde_json::to_string_pretty(&rep).unwrap_or_default()
                 }
                 Err(diags) => {
@@ -183,6 +215,43 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
                     };
                     serde_json::to_string_pretty(&rep).unwrap_or_default()
                 }
+            }
+        }
+        "vsdbox_render" => {
+            let (src, fname) = match load_source_from_args(args) {
+                Ok(v) => v,
+                Err(msg) => return json!({ "status": "FAIL", "error": msg }).to_string(),
+            };
+            let out_str = match args.get("out").and_then(|s| s.as_str()) {
+                Some(s) => s,
+                None => return json!({ "status": "FAIL", "error": "missing required `out` path" }).to_string(),
+            };
+            let cam_name = args.get("cam").and_then(|s| s.as_str());
+            let at = args.get("at").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(450) as u32;
+
+            let game = match vsdbox_dsl::compile_source(&src, fname.as_deref()) {
+                Ok(g) => g,
+                Err(diags) => return json!({ "status": "FAIL", "diagnostics": diags }).to_string(),
+            };
+            let snap = match vsdbox_sim::simulate_to_tick(&game, at, None) {
+                Ok(s) => s,
+                Err(e) => return json!({ "status": "FAIL", "error": e }).to_string(),
+            };
+            let cam_cfg = resolve_camera(&game, cam_name);
+            match render_snapshot_to_png(&game, &snap, &cam_cfg, RenderOptions { width, height }, Path::new(out_str)) {
+                Ok(()) => json!({
+                    "status": "OK",
+                    "out": out_str,
+                    "camera": cam_cfg.name,
+                    "tick": snap.tick,
+                    "width": width,
+                    "height": height,
+                    "hud": snap.hud
+                })
+                .to_string(),
+                Err(e) => json!({ "status": "FAIL", "error": e }).to_string(),
             }
         }
         other => json!({ "verdict": "FAIL", "error": format!("unknown tool '{}'", other) }).to_string(),

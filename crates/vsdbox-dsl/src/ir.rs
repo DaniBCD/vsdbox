@@ -165,12 +165,20 @@ pub enum ExpectKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    pub tick: u32,
+    pub camera: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioConfig {
     pub name: String,
     pub seed: u64,
     pub ticks: u32,
     pub inputs: Vec<TimedInputConfig>,
     pub expects: Vec<ExpectKind>,
+    pub captures: Vec<CaptureConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
