@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
+pub mod pkg;
 
 use crate::checker::check_program;
 use crate::codegen::compile_to_wasm;

@@ -1,62 +1,79 @@
 # vsdbox
 
-**Verifiable Sandbox (`vsdbox`)** es un motor sandbox 3D con física determinista y un **DSL unificado orientado a agentes de IA** (`.vsd`) para que agentes externos creen, verifiquen, inspeccionen visualmente y desplieguen videojuegos y mods jugables por humanos.
+**Verifiable Sandbox (`vsdbox`)** es un motor sandbox 3D con física determinista y un **DSL unificado orientado a agentes de IA** (`.vsd`) para que agentes externos creen, verifiquen, inspeccionen visualmente y empaqueten videojuegos y mods jugables por humanos.
 
 Inspirado en la filosofía de verificación por contratos de **Rattle** (Anthropic) y el bucle ultrarrápido de modelado + checks geométricos de **`Bndrwe/bob`**, `vsdbox` cierra el hueco entre los agentes de código y los motores de videojuegos 3D:
 
-- **Un único DSL unificado (`.vsd`)** que cabe en ~1.300 tokens de especificación (`vsdbox spec`): describe geometría 3D procedural (estilo *pipe-DSL*), materiales PBR, colliders, física continua, entidades, reglas de juego, cámaras y contratos `requires`/`ensures`.
-- **Verificación en 2 capas + Inspección visual headless:**
-  1. *Compilación estática (`vsdbox check`):* tipado estricto, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos automáticos (sólidos cerrados `WT`, volumen, `bbox`, avisos de `gap`) y exportación GLB 2.0.
-  2. *Simulación headless determinista (`vsdbox verify`):* compila a **WebAssembly (`wasm32`)** real, ejecuta en un sandbox **Wasmtime** con *fuel metering* acoplado a **Rapier3D (`enhanced-determinism`)**, valida contratos `requires`/`ensures`/`invariant`, corre `scenario` + `fuzz` deterministas y devuelve diagnósticos JSON con hash de estado bit a bit.
-  3. *Renders headless sin GPU (`vsdbox render` / `verify --capture-dir`):* rasterizador 3D PBR determinista en CPU que genera capturas PNG desde cualquier cámara y tick para agentes multimodales (funciona en contenedores Linux y CI sin Vulkan ni GPU).
-- **Cliente Desktop nativo en Bevy (`vsdbox play --watch`):** ventana 3D PBR nativa en Windows/macOS/Linux con *hot-reload* automático al guardar `.vsd`, múltiples modos de cámara (FPS, TPS, vehículo, cámaras de escena) y HUD en vivo de las variables `@hud`.
-- **Dev/Agent-first:** CLI + servidor **MCP** integrado (`vsdbox mcp`: `vsdbox_spec`, `vsdbox_check`, `vsdbox_verify`, `vsdbox_render`) + `skills/vsdbox/SKILL.md`.
+- **Un único DSL unificado (`.vsd`)** que cabe en ~1.300 tokens (`vsdbox spec`): geometría 3D procedural (*pipe-DSL*), materiales PBR, colliders, física continua, entidades, cámaras, reglas reactivas y contratos `requires`/`ensures`.
+- **Verificación en 2 capas + Inspección visual sin GPU:**
+  1. *Compilación estática (`vsdbox check`):* `< 1 ms` — tipado estricto, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos (`WT`, `vol`, `bbox`, `gap`) y exportación GLB 2.0.
+  2. *Simulación headless determinista (`vsdbox verify`):* **235x–439x tiempo real** (hasta **26.355 ticks/s**) en **Rapier3D (`enhanced-determinism`) + Wasmtime**, validando contratos, `scenario` y `fuzz` con hash de estado bit a bit.
+  3. *Renders headless en CPU (`vsdbox render`):* PNG 800×450 en **~65 ms** sin GPU/Vulkan/X11.
+- **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + certificado de verificación e integridad en ~15–36 KB, jugables directamente sin compilador.
+- **Cliente Desktop nativo en Bevy 0.20 (`vsdbox play --watch`):** ventana PBR nativa con *hot-reload*, cámaras FPS/TPS/vehículo y HUD en vivo.
+- **Dev/Agent-first:** instalador de una línea, servidor **MCP** (`vsdbox mcp`) y `skills/vsdbox/SKILL.md`.
 
 ---
 
-## Inicio rápido
+## Instalación rápida (1 línea)
 
-Requisitos: Rust (`cargo`). En Linux para compilar el cliente Desktop (`vsdbox-client`), se necesita `libx11-dev` y `pkg-config`.
+**Linux / macOS:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/DaniBCD/vsdbox/main/tools/install.sh | sh
+```
 
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/DaniBCD/vsdbox/main/tools/install.ps1 | iex
+```
+
+El instalador descarga el binario precompilado (o compila con `cargo` como fallback), instala `skills/vsdbox/SKILL.md` para agentes externos e imprime la configuración JSON de MCP lista para copiar.
+
+---
+
+## Benchmarks reales (`--release`)
+
+Resultados reproducibles (`python3 bench/run_bench.py`, mediana de 3 corridas en `Linux x86_64`, ver [`bench/RESULTS.md`](bench/RESULTS.md)):
+
+| Micro-juego | Líneas | Partes (WT) | WASM | `.vsdpkg` | Compilación | Sim Headless | Ticks totales | Velocidad (60 Hz) | Render 800×450 PNG | Determinista |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| [`01_physics_car`](examples/01_physics_car.vsd) | 145 | 6/6 | 1001 B | 19.9 KB | <1 ms | 107 ms | 2820 | **439.3x** (26.3k t/s) | 66.7 ms | Sí |
+| [`02_gravity_puzzle`](examples/02_gravity_puzzle.vsd) | 124 | 6/6 | 1180 B | 15.0 KB | <1 ms | 16 ms | 360 | **375.0x** (22.5k t/s) | 62.4 ms | Sí |
+| [`03_arena_fps`](examples/03_arena_fps.vsd) | 131 | 4/4 | 1079 B | 36.4 KB | <1 ms | 107 ms | 1920 | **299.1x** (17.9k t/s) | 64.1 ms | Sí |
+| [`04_platformer_parkour`](examples/04_platformer_parkour.vsd) | 112 | 5/5 | 1111 B | 16.0 KB | <1 ms | 94 ms | 2240 | **397.2x** (23.8k t/s) | 62.7 ms | Sí |
+| [`05_demolition_bowling`](examples/05_demolition_bowling.vsd) | 126 | 5/5 | 1282 B | 30.5 KB | <1 ms | 119 ms | 1680 | **235.3x** (14.1k t/s) | 64.9 ms | Sí |
+
+Para evaluar entregas de agentes externos sobre las 5 tareas estandarizadas (rúbrica automática de 100 puntos), consulta [`bench/AGENT_BENCH.md`](bench/AGENT_BENCH.md) y ejecuta:
 ```bash
-# 1. Leer la especificación ultracompacta (~1.3k tokens)
-cargo run --bin vsdbox -- spec
-
-# 2. Capa 1: análisis estático, checks geométricos y compilación a WASM (+ GLB opcional)
-cargo run --bin vsdbox -- check examples/01_physics_car.vsd --json
-
-# 3. Capa 1 + Capa 2: verificación determinista headless (+ capturas PNG de los escenarios)
-cargo run --bin vsdbox -- verify examples/01_physics_car.vsd --capture-dir out/
-cargo run --bin vsdbox -- verify examples/02_gravity_puzzle.vsd --capture-dir out/
-cargo run --bin vsdbox -- verify examples/03_arena_fps.vsd --capture-dir out/
-cargo run --bin vsdbox -- verify examples/04_platformer_parkour.vsd --capture-dir out/
-cargo run --bin vsdbox -- verify examples/05_demolition_bowling.vsd --capture-dir out/
-
-# 4. Render headless bajo demanda en cualquier tick y cámara (cero GPU)
-cargo run --bin vsdbox -- render examples/05_demolition_bowling.vsd --cam demo_cam --at 60 --out out/impact.png
-
-# 5. Jugar en el cliente Desktop nativo (Bevy 0.20) con hot-reload
-cargo build --bin vsdbox-client
-cargo run --bin vsdbox -- play examples/01_physics_car.vsd --watch
-
-# 6. Ejecutar la suite completa de tests (determinismo bit a bit, contratos, fuel, totalidad)
-cargo test --workspace --exclude vsdbox-client
-
-# 7. Arrancar el servidor MCP por stdio (para agentes externos)
-cargo run --quiet --bin vsdbox -- mcp
+python3 bench/eval_agent.py path/to/agent_submission.vsd
 ```
 
 ---
 
-## 5 Micro-Juegos de Referencia Verificados (`examples/`)
+## Uso desde código fuente
 
-| # | Archivo | Género | Qué valida |
-|---|---|---|---|
-| 1 | [`01_physics_car.vsd`](examples/01_physics_car.vsd) | Vehículos / Stunts | Suspensión raycast de 4 ruedas, tracción en rampa, salto verificable + 10 runs de fuzz |
-| 2 | [`02_gravity_puzzle.vsd`](examples/02_gravity_puzzle.vsd) | Puzzle Físico 3D | Inversión dinámica de gravedad, placa de presión en el techo, puerta cinemática y prueba de resolubilidad |
-| 3 | [`03_arena_fps.vsd`](examples/03_arena_fps.vsd) | Arena FPS | Controlador en 1ª persona, *spawn* de proyectiles físicos con caída balística y colisiones contra drones |
-| 4 | [`04_platformer_parkour.vsd`](examples/04_platformer_parkour.vsd) | Plataformas 3D | Saltos sobre plataformas elevadas, *bounce pad* por trigger, respawn seguro e invariante de límites |
-| 5 | [`05_demolition_bowling.vsd`](examples/05_demolition_bowling.vsd) | Destrucción Física | Torre apilada de 7 cuerpos rígidos dinámicos, bola de cañón pesada y contrato de derrumbe (`toppled >= 4`) |
+```bash
+# 1. Leer la especificación compacta (~1.3k tokens)
+cargo run --bin vsdbox -- spec
+
+# 2. Verificar un modo y capturar PNGs headless
+cargo run --bin vsdbox -- verify examples/01_physics_car.vsd --capture-dir out/
+
+# 3. Empaquetar como cartucho verificado .vsdpkg e inspeccionarlo
+cargo run --bin vsdbox -- pack examples/01_physics_car.vsd --out out/car.vsdpkg
+cargo run --bin vsdbox -- inspect out/car.vsdpkg
+
+# 4. Jugar (.vsd con hot-reload o .vsdpkg precompilado) en el cliente Desktop Bevy
+cargo build --bin vsdbox-client
+cargo run --bin vsdbox -- play examples/01_physics_car.vsd --watch
+cargo run --bin vsdbox -- play out/car.vsdpkg
+
+# 5. Ejecutar toda la suite de tests
+cargo test --workspace --exclude vsdbox-client
+
+# 6. Arrancar el servidor MCP por stdio
+cargo run --quiet --bin vsdbox -- mcp
+```
 
 ---
 
@@ -64,22 +81,13 @@ cargo run --quiet --bin vsdbox -- mcp
 
 | Crate / Directorio | Responsabilidad |
 |---|---|
-| [`crates/vsdbox-abi`](crates/vsdbox-abi) | Tipos compartidos, layout de memoria WASM (`vsdbox-abi-v1`), códigos de contrato y reportes JSON |
-| [`crates/vsdbox-geom`](crates/vsdbox-geom) | Motor geométrico *pipe-DSL* (`box`, `cyl`, `sphere`, `cone`, `bevel`, `add`, `mirror`, `array`), checks `WT`/`vol`/`bbox`/`gap` y exportación GLB 2.0 |
-| [`crates/vsdbox-dsl`](crates/vsdbox-dsl) | Lexer, parser recursivo, typechecker + checks de totalidad/pureza y compilador nativo a **WASM (`wasm-encoder`)** |
-| [`crates/vsdbox-vm`](crates/vsdbox-vm) | Sandbox **Wasmtime** determinista con *fuel metering*, `cranelift_nan_canonicalization` y puente `HostWorld` |
-| [`crates/vsdbox-sim`](crates/vsdbox-sim) | Simulador headless **Rapier3D (`enhanced-determinism`)**, `LiveSession`, `SceneSnapshot`, suspensión de vehículos, FPS, `scenario`, `fuzz` y tests de integración |
-| [`crates/vsdbox-render`](crates/vsdbox-render) | Rasterizador 3D PBR determinista en CPU (cero GPU) con cielos procedurales, transparencias de triggers y exportación PNG |
-| [`crates/vsdbox-client`](crates/vsdbox-client) | Cliente Desktop nativo en **Bevy 0.20** con renderizado PBR, cámaras FPS/TPS/vehículo/escena, HUD en vivo y *hot-reload* (`--watch`) |
-| [`crates/vsdbox-cli`](crates/vsdbox-cli) | Binario `vsdbox` (`spec`, `check`, `verify`, `render`, `play`, `mcp`) |
-| [`skills/vsdbox/SKILL.md`](skills/vsdbox/SKILL.md) | Skill lista para agentes externos |
-| [`docs/`](docs/) & [`spec/SPEC.md`](spec/SPEC.md) | Estudio de viabilidad, arquitectura, especificación completa `.vsd` v0.1 y spec compacta |
-
----
-
-## Estado del proyecto
-
-- **Fase 0 — Especificación y arquitectura:** completada.
-- **Fase 1 — Vertical Slice Headless:** completada (compilador `.vsd → WASM`, checks geométricos, simulador Rapier3D determinista, contratos, fuzzing, CLI y MCP).
-- **Fase 2 — Cliente Desktop + Renders Headless + 5 Micro-juegos:** completada (`vsdbox-render` PNG sin GPU, `vsdbox-client` en Bevy 0.20 con *hot-reload*, herramienta MCP `vsdbox_render` y 5 géneros verificados).
-- **Fase 3 — Próximo hito (post-tracción/financiación):** multijugador autoritativo sobre el mismo `vsdbox-sim`, exportación WebGPU/WASM y hub/marketplace de `.vsdpkg`.
+| [`crates/vsdbox-abi`](crates/vsdbox-abi) | ABI determinista (`vsdbox-abi-v1`), layout de memoria WASM y reportes JSON |
+| [`crates/vsdbox-geom`](crates/vsdbox-geom) | Motor geométrico *pipe-DSL*, checks `WT`/`vol`/`bbox`/`gap` y exportación GLB 2.0 |
+| [`crates/vsdbox-dsl`](crates/vsdbox-dsl) | Lexer, parser, analizador estático, compilador **WASM** y empaquetador **`.vsdpkg`** |
+| [`crates/vsdbox-vm`](crates/vsdbox-vm) | Sandbox **Wasmtime** con *fuel metering* y `cranelift_nan_canonicalization` |
+| [`crates/vsdbox-sim`](crates/vsdbox-sim) | Simulador headless **Rapier3D (`enhanced-determinism`)**, `LiveSession`, `scenario` y `fuzz` |
+| [`crates/vsdbox-render`](crates/vsdbox-render) | Rasterizador 3D PBR determinista en CPU (cero GPU) -> PNG |
+| [`crates/vsdbox-client`](crates/vsdbox-client) | Cliente Desktop nativo en **Bevy 0.20** (`.vsd` con *hot-reload* + `.vsdpkg`) |
+| [`crates/vsdbox-cli`](crates/vsdbox-cli) | Binario `vsdbox` (`spec`, `check`, `verify`, `render`, `pack`, `inspect`, `play`, `mcp`) |
+| [`tools/`](tools/) & [`bench/`](bench/) | Instaladores `install.sh`/`install.ps1`, benchmark de motor y evaluador de agentes |
+| [`docs/`](docs/) & [`spec/SPEC.md`](spec/SPEC.md) | Estudio de viabilidad, arquitectura, especificación `.vsd` v0.1 y spec compacta |

@@ -172,25 +172,48 @@ fn reload_game(
     registry.part_meshes.clear();
 
     let fname = path.display().to_string();
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            sim.session = None;
-            sim.status_banner = format!("READ ERROR: {}", e);
-            return;
-        }
-    };
+    let is_pkg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("vsdpkg"));
 
-    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
-        Ok(g) => g,
-        Err(diags) => {
-            sim.session = None;
-            let first = diags
-                .first()
-                .map(|d| format!("[{}] L{:?}: {}", d.code, d.line, d.message))
-                .unwrap_or_else(|| "compile error".to_string());
-            sim.status_banner = format!("COMPILE ERROR: {}", first);
-            return;
+    let (game, pkg_badge) = if is_pkg {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                sim.session = None;
+                sim.status_banner = format!("READ ERROR: {}", e);
+                return;
+            }
+        };
+        match vsdbox_dsl::pkg::unpack_vsdpkg(&bytes) {
+            Ok((manifest, g, _glb)) => (g, format!("[vsdpkg {}]", manifest.verdict)),
+            Err(e) => {
+                sim.session = None;
+                sim.status_banner = format!("PKG ERROR: {}", e);
+                return;
+            }
+        }
+    } else {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                sim.session = None;
+                sim.status_banner = format!("READ ERROR: {}", e);
+                return;
+            }
+        };
+        match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+            Ok(g) => (g, String::new()),
+            Err(diags) => {
+                sim.session = None;
+                let first = diags
+                    .first()
+                    .map(|d| format!("[{}] L{:?}: {}", d.code, d.line, d.message))
+                    .unwrap_or_else(|| "compile error".to_string());
+                sim.status_banner = format!("COMPILE ERROR: {}", first);
+                return;
+            }
         }
     };
 
@@ -251,7 +274,10 @@ fn reload_game(
         registry.player_mesh = Some((mesh_h, mat_h));
     }
 
-    sim.status_banner = format!("OK — {} ({} Hz)", game.world.title, game.world.tick_hz);
+    sim.status_banner = format!(
+        "OK — {} ({} Hz) {}",
+        game.world.title, game.world.tick_hz, pkg_badge
+    );
     sim.session = Some(session);
 }
 

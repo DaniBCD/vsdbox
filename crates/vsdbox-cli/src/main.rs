@@ -72,9 +72,31 @@ enum Commands {
         #[arg(long, default_value_t = 450)]
         height: u32,
     },
-    /// Launch the native Desktop Bevy client to play a .vsd game (with optional hot-reload)
-    Play {
+    /// Package a verified .vsd game into a self-contained .vsdpkg cartridge (WASM + GLB + verification manifest)
+    Pack {
         /// Path to the .vsd source file
+        file: PathBuf,
+        /// Output .vsdpkg file path
+        #[arg(long)]
+        out: PathBuf,
+        /// Allow packing even if scenarios/fuzzing are skipped or fail
+        #[arg(long)]
+        allow_unverified: bool,
+        /// Emit JSON manifest after packing
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the manifest and verification certificate of a .vsdpkg cartridge
+    Inspect {
+        /// Path to the .vsdpkg cartridge
+        file: PathBuf,
+        /// Emit JSON manifest
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch the native Desktop Bevy client to play a .vsd or .vsdpkg game (with optional hot-reload)
+    Play {
+        /// Path to the .vsd source file or .vsdpkg cartridge
         file: PathBuf,
         /// Watch the .vsd file and hot-reload on save
         #[arg(long)]
@@ -112,6 +134,13 @@ fn main() -> ExitCode {
             width,
             height,
         } => run_render(file, cam, at, scenario, out, width, height),
+        Commands::Pack {
+            file,
+            out,
+            allow_unverified,
+            json,
+        } => run_pack(file, out, allow_unverified, json),
+        Commands::Inspect { file, json } => run_inspect(file, json),
         Commands::Play { file, watch } => run_play(file, watch),
         Commands::Mcp => match mcp::run_mcp_stdio() {
             Ok(()) => ExitCode::SUCCESS,
@@ -378,6 +407,115 @@ fn run_render(
         t0.elapsed().as_millis(),
         snap.hud
     );
+    ExitCode::SUCCESS
+}
+
+fn run_pack(file: PathBuf, out: PathBuf, allow_unverified: bool, json: bool) -> ExitCode {
+    let fname = file.display().to_string();
+    let src = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {}", fname, e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let t0 = Instant::now();
+    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+        Ok(g) => g,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("  [{}] {:?}:{:?} - {}", d.code, d.line, d.col, d.message);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let compile_ms = t0.elapsed().as_millis() as u64;
+
+    let rep = vsdbox_sim::verify_game(&game, compile_ms);
+    let verified = rep.verdict == "PASS";
+    if !verified && !allow_unverified {
+        eprintln!(
+            "error: verification failed for '{}' (pass --allow-unverified to pack anyway)",
+            fname
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let mut hashes = std::collections::BTreeMap::new();
+    for sc in &rep.scenarios {
+        hashes.insert(sc.name.clone(), sc.state_hash.clone());
+    }
+
+    let (manifest, bytes) = match vsdbox_dsl::pkg::pack_vsdpkg(&game, verified, hashes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("pack error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Err(e) = std::fs::write(&out, &bytes) {
+        eprintln!("error: failed to write '{}': {}", out.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+    } else {
+        println!(
+            "PACKED {} ({} bytes total: {} B WASM, {} B GLB, verdict={}, hash={})",
+            out.display(),
+            bytes.len(),
+            manifest.wasm_bytes,
+            manifest.glb_bytes,
+            manifest.verdict,
+            manifest.package_hash
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_inspect(file: PathBuf, json: bool) -> ExitCode {
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {}", file.display(), e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let manifest = match vsdbox_dsl::pkg::inspect_vsdpkg(&bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("inspect error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+    } else {
+        println!(
+            "vsdpkg '{}' (format v{}, abi {}, verdict={})",
+            manifest.title, manifest.format_version, manifest.abi_version, manifest.verdict
+        );
+        println!(
+            "  tick_hz={} seed={} parts={} entities={} wasm={}B glb={}B hash={}",
+            manifest.tick_hz,
+            manifest.seed,
+            manifest.parts_count,
+            manifest.entities_count,
+            manifest.wasm_bytes,
+            manifest.glb_bytes,
+            manifest.package_hash
+        );
+        for (sc, h) in &manifest.scenario_hashes {
+            println!("  scenario '{}': state_hash={}", sc, h);
+        }
+    }
     ExitCode::SUCCESS
 }
 

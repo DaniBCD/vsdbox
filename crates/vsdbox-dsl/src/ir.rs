@@ -191,7 +191,7 @@ pub struct FuzzConfig {
 }
 
 /// Complete Layer-1 compiled output ready for `vsdbox-sim` + `vsdbox-vm`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledGame {
     pub world: WorldConfig,
     pub parts: HashMap<String, GeomMesh>,
@@ -209,6 +209,7 @@ pub struct CompiledGame {
     pub contracts: Vec<ContractMeta>,
     pub scenarios: Vec<ScenarioConfig>,
     pub fuzzes: Vec<FuzzConfig>,
+    #[serde(skip)]
     pub wasm: Vec<u8>,
 }
 
