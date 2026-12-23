@@ -146,19 +146,8 @@ entity city_glow:  sky_lit_p   at (0,  0.0,   0.0)
 entity citadel:    citadel_p   at (0,  0.0,   0.0)
 entity cit_glow:   cit_core_p  at (0,  0.0,   0.0)
 
-// Visual hover-ship synced to player runner
+// Visual hover-ship synced to player runner (banks dynamically on lane changes)
 entity hero_ship:  ship_p      at (0, 0.7, 0.0)
-
-// Endless recycled pool: 2 low laser barriers, 2 tall pillars, 2 energy cores, 1 breakable drone
-entity haz_1:  barrier_p at (-4.2, 0.85, -24.0)
-entity haz_2:  pillar_p  at ( 4.2, 1.80, -48.0)
-entity haz_3:  barrier_p at ( 0.0, 0.85, -72.0)
-entity haz_4:  pillar_p  at (-4.2, 1.80, -96.0)
-
-entity core_1: core_p    at ( 0.0, 1.25, -18.0)
-entity core_2: core_p    at (-4.2, 1.25, -56.0)
-
-entity drone_1: drone_p  at ( 0.0, 1.50, -38.0)
 
 player pilot {
   mode: tps
@@ -175,7 +164,7 @@ camera city_hero_cam { at: (9.5, 6.2, 11.0),   look: (0.0, 3.0, -30.0), fov: 58 
 camera low_angle_cam { at: (-5.8, 2.4, 7.5),   look: (0.0, 3.8, -42.0), fov: 65 }
 
 // ============================================================================
-// 3. STATE, PURE CONTRACT FUNCTIONS & ENDLESS GAME LOGIC
+// 3. STATE, PURE CONTRACT FUNCTIONS & ENDLESS GAME LOGIC (DSL v0.2)
 // ============================================================================
 
 state {
@@ -186,18 +175,24 @@ state {
   @hud energy: f32 = 60.0
   @hud distance_m: f32 = 0.0
   @hud cores_collected: i32 = 0
+  @hud lock_dist: f32 = 99.0
+  @hud target_locked: bool = false
   @hud status: str = "playing"
+  elapsed: f32 = 0.0
   i_frames: f32 = 0.0
   fire_cd: f32 = 0.0
   emp_timer: f32 = 0.0
+  barriers: list<entity, 8> = []
+  pillars: list<entity, 8> = []
+  cores: list<entity, 8> = []
+  drones: list<entity, 4> = []
 }
 
 fn compute_speed(lvl: i32) -> f32
   requires lvl >= 1
   ensures result >= 22.0 && result <= 52.0
 {
-  let s = 22.0 + 4.5 * (if lvl > 7 { 6.0 } else { if lvl == 1 { 0.0 } else { if lvl == 2 { 1.0 } else { if lvl == 3 { 2.0 } else { if lvl == 4 { 3.0 } else { if lvl == 5 { 4.0 } else { 5.0 } } } } } })
-  clamp(s, 22.0, 52.0)
+  clamp(22.0 + 4.5 * f32(lvl - 1), 22.0, 52.0)
 }
 
 fn apply_shield_hit(cur_shield: i32, dmg: i32) -> i32
@@ -230,6 +225,34 @@ fn recycle_obstacle(e: entity, y_pos: f32, speed: f32, dt: f32, respawn_z: f32) 
     set_pos(e, (lx, y_pos, respawn_z))
   } else {
     set_pos(e, (p.x, y_pos, nz))
+  }
+}
+
+on_init {
+  // Dynamically spawn bounded endless obstacle, core, and drone pools
+  if let b1 = spawn(barrier_p, (-4.2, 0.85, -24.0), (0, 0, 0)) {
+    let _ok = state.barriers.push(b1)
+  }
+  if let b2 = spawn(barrier_p, (0.0, 0.85, -72.0), (0, 0, 0)) {
+    let _ok = state.barriers.push(b2)
+  }
+
+  if let p1 = spawn(pillar_p, (4.2, 1.80, -48.0), (0, 0, 0)) {
+    let _ok = state.pillars.push(p1)
+  }
+  if let p2 = spawn(pillar_p, (-4.2, 1.80, -96.0), (0, 0, 0)) {
+    let _ok = state.pillars.push(p2)
+  }
+
+  if let c1 = spawn(core_p, (0.0, 1.25, -18.0), (0, 0, 0)) {
+    let _ok = state.cores.push(c1)
+  }
+  if let c2 = spawn(core_p, (-4.2, 1.25, -56.0), (0, 0, 0)) {
+    let _ok = state.cores.push(c2)
+  }
+
+  if let d1 = spawn(drone_p, (0.0, 1.50, -38.0), (0, 0, 0)) {
+    let _ok = state.drones.push(d1)
   }
 }
 
@@ -306,6 +329,7 @@ on_tick(dt) {
     return
   }
 
+  state.elapsed = state.elapsed + dt
   let speed = compute_speed(state.level)
 
   // Timers & passive energy recharge
@@ -322,33 +346,48 @@ on_tick(dt) {
 
   // Distance & multi-sector level progression (every 90m advances a sector!)
   state.distance_m = state.distance_m + speed * dt
-  if state.distance_m >= 90.0 && state.level < 2 {
-    state.level = 2
-    state.score = state.score + 200
-  }
-  if state.distance_m >= 200.0 && state.level < 3 {
-    state.level = 3
-    state.score = state.score + 300
-  }
-  if state.distance_m >= 340.0 && state.level < 4 {
-    state.level = 4
-    state.score = state.score + 400
+  let target_lvl = 1 + i32(floor(state.distance_m / 90.0))
+  if target_lvl > state.level {
+    state.level = target_lvl
+    state.score = state.score + 100 * state.level
   }
 
-  // Keep pilot locked to Z = 0 corridor and sync sculpted hover-ship mesh to pilot
+  // Keep pilot locked to Z = 0 corridor and sync sculpted hover-ship with dynamic banking
   let pp = pos(pilot)
+  let pv = vel(pilot)
   let cx = clamp(pp.x, -5.4, 5.4)
   set_pos(pilot, (cx, pp.y, 0.0))
-  set_pos(hero_ship, (cx, max(0.55, pp.y - 0.35), 0.0))
+  let hover_y = max(0.55, pp.y - 0.35) + 0.06 * sin(state.elapsed * 5.0)
+  set_pos(hero_ship, (cx, hover_y, 0.0))
+  let bank_deg = clamp(-pv.x * 2.4, -24.0, 24.0)
+  let pitch_deg = 2.5 * cos(state.elapsed * 4.0)
+  set_rot(hero_ship, (pitch_deg, 0.0, bank_deg))
 
-  // Advance endless obstacle, core, and drone conveyor streams
-  recycle_obstacle(haz_1, 0.85, speed, dt, -96.0)
-  recycle_obstacle(haz_2, 1.80, speed, dt, -104.0)
-  recycle_obstacle(haz_3, 0.85, speed, dt, -112.0)
-  recycle_obstacle(haz_4, 1.80, speed, dt, -120.0)
-  recycle_obstacle(core_1, 1.25, speed, dt, -76.0)
-  recycle_obstacle(core_2, 1.25, speed, dt, -88.0)
-  recycle_obstacle(drone_1, 1.50, speed * 0.9, dt, -94.0)
+  // Forward tactical raycast radar (detects drones ahead for HUD target lock)
+  if let h = raycast((cx, pp.y + 0.35, -1.8), (0.0, 0.0, -1.0), 65.0) {
+    state.lock_dist = h.dist
+    state.target_locked = has_tag(h.entity, "drone")
+  } else {
+    state.lock_dist = 99.0
+    state.target_locked = false
+  }
+
+  // Advance endless obstacle, core, and drone streams via bounded entity lists
+  for b in state.barriers {
+    recycle_obstacle(b, 0.85, speed, dt, -104.0)
+  }
+  for p in state.pillars {
+    recycle_obstacle(p, 1.80, speed, dt, -116.0)
+  }
+  for c in state.cores {
+    let bob_y = 1.25 + 0.22 * sin(state.elapsed * 3.5)
+    recycle_obstacle(c, bob_y, speed, dt, -84.0)
+    set_rot(c, (15.0 * sin(state.elapsed * 2.0), state.elapsed * 150.0, 0.0))
+  }
+  for d in state.drones {
+    recycle_obstacle(d, 1.50, speed * 0.9, dt, -94.0)
+    set_rot(d, (0.0, -state.elapsed * 180.0, 12.0 * cos(state.elapsed * 3.0)))
+  }
 }
 
 // ============================================================================
@@ -365,6 +404,14 @@ invariant valid_economy {
     && state.energy >= 0.0
     && state.energy <= 100.0
     && state.distance_m >= 0.0
+    && state.lock_dist >= 0.0
+}
+
+invariant valid_pools {
+  state.barriers.len() == 2
+    && state.pillars.len() == 2
+    && state.cores.len() == 2
+    && state.drones.len() == 1
 }
 
 invariant pilot_inside_highway {
@@ -376,11 +423,12 @@ scenario survive_to_sector_2 {
   seed: 2077
   ticks: 300
   inputs: [
-    at 20..25  => { fire: true },               // blast approaching center drone_1
-    at 80..85  => { use: true },                // activate EMP overdrive pulse
-    at 155..170 => { jump: true }               // vault over center laser barrier haz_3
+    at 20..25   => { fire: true },              // blast approaching center drone
+    at 80..85   => { use: true },               // activate EMP overdrive pulse
+    at 155..170 => { jump: true }               // vault over center laser barrier
   ]
   expect: [
+    within 60  => state.target_locked && state.lock_dist < 40.0,
     within 300 => state.level >= 2 && state.score >= 300 && state.cores_collected >= 1,
     always => state.shield >= 1,
     no_tunneling(pilot)
@@ -398,3 +446,4 @@ fuzz endless_stress_test {
   actions: ["move", "jump", "fire", "use"]
   expect: [ always => all_invariants_hold ]
 }
+

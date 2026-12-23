@@ -983,15 +983,27 @@ impl Parser {
         let span = self.expect_kw("for")?;
         let (var, _) = self.expect_ident("loop variable")?;
         self.expect_kw("in")?;
+        if self.check_kw("state") {
+            self.advance();
+            self.expect(&TokenKind::Dot, "'.'")?;
+            let (list_field, _) = self.expect_ident("state list field")?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::ForEach {
+                var,
+                list_field,
+                body,
+                span,
+            });
+        }
         let start = match self.advance() {
             Token { kind: TokenKind::Int(v), .. } => v,
             tok => {
                 return Err(Diagnostic::error(
                     "E_LOOP_BOUND",
-                    "for-loop start must be a constant integer literal",
+                    "for-loop start must be a constant integer literal or `state.<list>`",
                     Some(tok.span.line),
                     Some(tok.span.col),
-                    Some("Example: `for i in 0..16 { ... }`".to_string()),
+                    Some("Example: `for i in 0..16 { ... }` or `for e in state.hazards { ... }`".to_string()),
                 ));
             }
         };
@@ -1279,6 +1291,11 @@ impl Parser {
                 } else {
                     Ok(Expr::Ident(id, tok.span))
                 }
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                self.expect(&TokenKind::RBracket, "']' for empty list literal `[]`")?;
+                Ok(Expr::EmptyList(tok.span))
             }
             TokenKind::LParen => {
                 self.advance();
