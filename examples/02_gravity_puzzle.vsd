@@ -33,9 +33,9 @@ entity ceiling:   floor_p at (0,  8.25, 0)
 entity wall_l:    wall_p  at (-8.25, 4.0, 0)
 entity wall_r:    wall_p  at ( 8.25, 4.0, 0)
 
-entity heavy_box: cube_p  at (0, 1.0, -2.0)
+entity heavy_box: cube_p  at (-3.0, 1.0, -2.0)
 // Pressure plate mounted on the CEILING: player must flip gravity so the cube rises and presses it!
-entity ceil_plate: plate_p at (0, 7.85, -2.0)
+entity ceil_plate: plate_p at (-3.0, 7.85, -2.0)
 entity exit_door:  door_p  at (0, 2.25, -8.0)
 entity exit_zone:  exit_p  at (0, 1.5, -10.5)
 

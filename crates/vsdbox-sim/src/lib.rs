@@ -1,0 +1,1074 @@
+use rapier3d::math::glamx::EulerRot;
+use rapier3d::prelude::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+use vsdbox_abi::{
+    abi_codes, FuzzReport, InputFrame, ScenarioReport, SimFailure, Vec3 as AbiVec3, VerifyReport,
+};
+use vsdbox_dsl::ir::{
+    BodyKind, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode, PrefabConfig,
+    ScenarioConfig, WheelJointConfig,
+};
+use vsdbox_vm::{HostWorld, SandboxVm, VmError};
+
+/// Deterministic xorshift64* PRNG (identical across all platforms).
+#[derive(Debug, Clone)]
+struct DetRng {
+    state: u64,
+}
+
+impl DetRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WheelDriveState {
+    torque: f32,
+    steer_deg: f32,
+}
+
+#[derive(Debug, Clone)]
+struct SimEntityMeta {
+    body_handle: RigidBodyHandle,
+    collider_handle: ColliderHandle,
+    is_trigger: bool,
+    is_dynamic: bool,
+    tags: HashSet<i32>,
+}
+
+/// Deterministic Rapier3D physics host bridged to Wasmtime via `HostWorld`.
+pub struct RapierHostWorld {
+    game: CompiledGame,
+    string_ids: HashMap<String, i32>,
+    gravity: Vector,
+    integration_parameters: IntegrationParameters,
+    physics_pipeline: PhysicsPipeline,
+    island_manager: IslandManager,
+    broad_phase: DefaultBroadPhase,
+    narrow_phase: NarrowPhase,
+    rigid_body_set: RigidBodySet,
+    collider_set: ColliderSet,
+    impulse_joint_set: ImpulseJointSet,
+    multibody_joint_set: MultibodyJointSet,
+    soft_body_set: SoftBodySet,
+    ccd_solver: CCDSolver,
+    entities: BTreeMap<u32, SimEntityMeta>,
+    collider_to_entity: HashMap<ColliderHandle, u32>,
+    next_entity_id: u32,
+    wheel_drives: HashMap<u32, WheelDriveState>,
+    pending_despawns: Vec<u32>,
+    rng: DetRng,
+}
+
+fn to_rapier_vec(v: AbiVec3) -> Vector {
+    Vector::new(v.x, v.y, v.z)
+}
+
+fn from_rapier_vec(v: Vector) -> AbiVec3 {
+    AbiVec3::new(v.x, v.y, v.z)
+}
+
+impl RapierHostWorld {
+    pub fn new(game: &CompiledGame, seed: u64) -> Self {
+        let mut string_ids = HashMap::new();
+        for (i, s) in game.strings.iter().enumerate() {
+            string_ids.insert(s.clone(), i as i32);
+        }
+
+        let mut integration_parameters = IntegrationParameters::default();
+        integration_parameters.dt = 1.0 / (game.world.tick_hz.max(1) as f32);
+
+        let wheel_entity_ids: HashSet<u32> = game.joints.iter().map(|j| j.wheel_entity_id).collect();
+
+        let mut host = Self {
+            game: game.clone(),
+            string_ids,
+            gravity: to_rapier_vec(game.world.gravity),
+            integration_parameters,
+            physics_pipeline: PhysicsPipeline::new(),
+            island_manager: IslandManager::new(),
+            broad_phase: DefaultBroadPhase::new(),
+            narrow_phase: NarrowPhase::new(),
+            rigid_body_set: RigidBodySet::new(),
+            collider_set: ColliderSet::new(),
+            impulse_joint_set: ImpulseJointSet::new(),
+            multibody_joint_set: MultibodyJointSet::new(),
+            soft_body_set: SoftBodySet::new(),
+            ccd_solver: CCDSolver::new(),
+            entities: BTreeMap::new(),
+            collider_to_entity: HashMap::new(),
+            next_entity_id: 1,
+            wheel_drives: HashMap::new(),
+            pending_despawns: Vec::new(),
+            rng: DetRng::new(seed),
+        };
+
+        let mut max_id = 0u32;
+        for ent in &game.entities {
+            max_id = max_id.max(ent.id);
+            let is_wheel = wheel_entity_ids.contains(&ent.id);
+            host.spawn_with_id(ent.id, ent.prefab_id, ent.position, ent.rotation_deg, is_wheel);
+        }
+
+        // Spawn FPS/TPS player capsule if not vehicle mode
+        if let Some(pl) = &game.player {
+            max_id = max_id.max(pl.entity_id);
+            if !matches!(pl.mode, PlayerMode::Vehicle { .. }) {
+                let half_h = ((pl.height - 2.0 * pl.radius) * 0.5).max(0.1);
+                let rb = RigidBodyBuilder::dynamic()
+                    .translation(to_rapier_vec(pl.spawn))
+                    .lock_rotations()
+                    .linear_damping(0.5)
+                    .ccd_enabled(true)
+                    .build();
+                let bh = host.rigid_body_set.insert(rb);
+                let col = ColliderBuilder::capsule_y(half_h, pl.radius)
+                    .friction(0.4)
+                    .restitution(0.0)
+                    .active_events(ActiveEvents::COLLISION_EVENTS)
+                    .build();
+                let ch = host.collider_set.insert_with_parent(col, bh, &mut host.rigid_body_set);
+                host.collider_to_entity.insert(ch, pl.entity_id);
+                host.entities.insert(
+                    pl.entity_id,
+                    SimEntityMeta {
+                        body_handle: bh,
+                        collider_handle: ch,
+                        is_trigger: false,
+                        is_dynamic: true,
+                        tags: HashSet::new(),
+                    },
+                );
+            }
+        }
+
+        host.next_entity_id = max_id + 1;
+
+        for j in &game.joints {
+            host.wheel_drives.insert(
+                j.id,
+                WheelDriveState {
+                    torque: 0.0,
+                    steer_deg: 0.0,
+                },
+            );
+        }
+
+        host
+    }
+
+    fn spawn_with_id(
+        &mut self,
+        eid: u32,
+        prefab_id: u32,
+        pos: AbiVec3,
+        rot_deg: AbiVec3,
+        is_wheel: bool,
+    ) {
+        let Some(prefab) = self.game.prefabs.iter().find(|p| p.id == prefab_id).cloned() else {
+            return;
+        };
+        let Some(mesh) = self.game.parts.get(&prefab.part_name).cloned() else {
+            return;
+        };
+        let bb = mesh.aabb();
+        let he = bb.half_extents();
+
+        let rot = Rotation::from_euler(
+            EulerRot::XYZ,
+            rot_deg.x.to_radians(),
+            rot_deg.y.to_radians(),
+            rot_deg.z.to_radians(),
+        );
+        let pose = Pose::from_parts(to_rapier_vec(pos), rot);
+
+        let (mut rb_builder, is_dynamic) = if is_wheel {
+            (RigidBodyBuilder::kinematic_position_based(), false)
+        } else {
+            match prefab.body {
+                BodyKind::Static => (RigidBodyBuilder::fixed(), false),
+                BodyKind::Kinematic => (RigidBodyBuilder::kinematic_position_based(), false),
+                BodyKind::Dynamic { mass } => (
+                    RigidBodyBuilder::dynamic()
+                        .additional_mass(mass)
+                        .linear_damping(prefab.linear_damping)
+                        .angular_damping(prefab.angular_damping)
+                        .ccd_enabled(true),
+                    true,
+                ),
+            }
+        };
+        rb_builder = rb_builder.pose(pose);
+        let bh = self.rigid_body_set.insert(rb_builder.build());
+
+        let mut col_builder = build_collider(&prefab, &mesh, he);
+        if is_wheel || prefab.trigger {
+            col_builder = col_builder.sensor(true);
+        } else {
+            col_builder = col_builder
+                .friction(prefab.friction)
+                .restitution(prefab.restitution);
+        }
+        col_builder = col_builder.active_events(ActiveEvents::COLLISION_EVENTS);
+
+        let ch = self.collider_set.insert_with_parent(col_builder.build(), bh, &mut self.rigid_body_set);
+        self.collider_to_entity.insert(ch, eid);
+
+        let mut tags = HashSet::new();
+        for t in &prefab.tags {
+            if let Some(&sid) = self.string_ids.get(t) {
+                tags.insert(sid);
+            }
+        }
+
+        self.entities.insert(
+            eid,
+            SimEntityMeta {
+                body_handle: bh,
+                collider_handle: ch,
+                is_trigger: prefab.trigger,
+                is_dynamic,
+                tags,
+            },
+        );
+    }
+
+    fn apply_player_controls(&mut self, frame: &InputFrame) {
+        let Some(pl) = self.game.player.clone() else {
+            return;
+        };
+        if matches!(pl.mode, PlayerMode::Vehicle { .. }) {
+            return;
+        }
+        let Some(meta) = self.entities.get(&pl.entity_id) else {
+            return;
+        };
+        if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+            let cur_v = rb.linvel();
+            let vx = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
+            let vz = -frame.move_z.clamp(-1.0, 1.0) * pl.speed;
+            let mut vy = cur_v.y;
+            if frame.jump && cur_v.y.abs() < 0.25 {
+                let jump_dir = if self.gravity.y <= 0.0 { 1.0 } else { -1.0 };
+                vy = jump_dir * pl.jump;
+            }
+            rb.set_linvel(Vector::new(vx, vy, vz), true);
+        }
+    }
+
+    /// Deterministic raycast-suspension & tire force solver for wheel joints.
+    fn apply_vehicle_suspension(&mut self) {
+        let joints: Vec<WheelJointConfig> = self.game.joints.clone();
+        if joints.is_empty() {
+            return;
+        }
+
+        let qp = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.rigid_body_set,
+            &self.collider_set,
+            QueryFilter::default().exclude_sensors(),
+        );
+
+        let mut chassis_forces: HashMap<RigidBodyHandle, (Vector, Vector)> = HashMap::new();
+        let mut wheel_positions: Vec<(RigidBodyHandle, Pose)> = Vec::new();
+
+        for j in &joints {
+            let Some(chassis_meta) = self.entities.get(&j.chassis_entity_id) else {
+                continue;
+            };
+            let Some(chassis_rb) = self.rigid_body_set.get(chassis_meta.body_handle) else {
+                continue;
+            };
+            let chassis_pose = *chassis_rb.position();
+            let chassis_vel = chassis_rb.linvel();
+            let chassis_angvel = chassis_rb.angvel();
+
+            let local_anchor = to_rapier_vec(j.anchor);
+            let world_anchor = chassis_pose.transform_point(local_anchor);
+            let down_dir = chassis_pose.rotation * Vector::new(0.0, -1.0, 0.0);
+            let wheel_radius = 0.42f32;
+            let max_ray = j.suspension_rest + wheel_radius;
+
+            let ray = Ray::new(world_anchor, down_dir);
+            let hit = qp.cast_ray_and_get_normal(&ray, max_ray, true);
+
+            let (wheel_offset_y, force_add, torque_add) = if let Some((col_h, inter)) = hit {
+                if col_h == chassis_meta.collider_handle {
+                    (-j.suspension_rest, Vector::ZERO, Vector::ZERO)
+                } else {
+                    let toi = inter.time_of_impact;
+                    let compression = (max_ray - toi).clamp(0.0, j.suspension_rest + 0.25);
+                    let r_arm = world_anchor - chassis_rb.center_of_mass();
+                    let point_vel = chassis_vel + chassis_angvel.cross(r_arm);
+                    let vert_vel = point_vel.dot(-down_dir);
+
+                    let spring_f = (j.stiffness * compression - j.damping * vert_vel).max(0.0);
+                    let mut total_f = (-down_dir) * spring_f;
+
+                    let drive = self
+                        .wheel_drives
+                        .get(&j.id)
+                        .cloned()
+                        .unwrap_or(WheelDriveState {
+                            torque: 0.0,
+                            steer_deg: 0.0,
+                        });
+
+                    let steer_rad = if j.steerable {
+                        drive.steer_deg.to_radians()
+                    } else {
+                        0.0
+                    };
+                    let steer_rot = Rotation::from_axis_angle(Vector::Y, -steer_rad);
+                    let wheel_fwd = chassis_pose.rotation * (steer_rot * Vector::new(0.0, 0.0, -1.0));
+                    let wheel_right = chassis_pose.rotation * (steer_rot * Vector::new(1.0, 0.0, 0.0));
+
+                    let n = inter.normal;
+                    let slope_fwd = wheel_fwd - n * wheel_fwd.dot(n);
+                    let slope_fwd = if slope_fwd.length_squared() > 1e-5 {
+                        slope_fwd.normalize()
+                    } else {
+                        wheel_fwd
+                    };
+
+                    if j.driven {
+                        let drive_force = (drive.torque / wheel_radius).clamp(-4500.0, 4500.0);
+                        total_f += slope_fwd * drive_force;
+                    }
+
+                    let lat_speed = point_vel.dot(wheel_right);
+                    let lat_force = (-lat_speed * 2200.0).clamp(-3500.0, 3500.0);
+                    total_f += wheel_right * lat_force;
+
+                    let applied_torque = r_arm.cross(total_f);
+                    (-(toi - wheel_radius).max(0.0), total_f, applied_torque)
+                }
+            } else {
+                (-j.suspension_rest, Vector::ZERO, Vector::ZERO)
+            };
+
+            let entry = chassis_forces
+                .entry(chassis_meta.body_handle)
+                .or_insert((Vector::ZERO, Vector::ZERO));
+            entry.0 += force_add;
+            entry.1 += torque_add;
+
+            if let Some(wheel_meta) = self.entities.get(&j.wheel_entity_id) {
+                let w_pos = chassis_pose.transform_point(Vector::new(
+                    j.anchor.x,
+                    j.anchor.y + wheel_offset_y,
+                    j.anchor.z,
+                ));
+                wheel_positions.push((
+                    wheel_meta.body_handle,
+                    Pose::from_parts(w_pos, chassis_pose.rotation),
+                ));
+            }
+        }
+
+        for (bh, (f, t)) in chassis_forces {
+            if let Some(rb) = self.rigid_body_set.get_mut(bh) {
+                rb.reset_forces(true);
+                rb.reset_torques(true);
+                rb.add_force(f, true);
+                rb.add_torque(t, true);
+            }
+        }
+        for (wbh, pose) in wheel_positions {
+            if let Some(rb) = self.rigid_body_set.get_mut(wbh) {
+                rb.set_next_kinematic_position(pose);
+            }
+        }
+    }
+
+    fn flush_despawns(&mut self) {
+        let to_remove: Vec<u32> = self.pending_despawns.drain(..).collect();
+        for eid in to_remove {
+            if let Some(meta) = self.entities.remove(&eid) {
+                self.collider_to_entity.remove(&meta.collider_handle);
+                self.rigid_body_set.remove(
+                    meta.body_handle,
+                    &mut self.island_manager,
+                    &mut self.collider_set,
+                    &mut self.impulse_joint_set,
+                    &mut self.multibody_joint_set,
+                    &mut self.soft_body_set,
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Advance physics by 1 fixed timestep and collect canonical collision & sensor trigger pairs.
+    fn step_physics(&mut self) -> (Vec<(u32, u32, f32)>, Vec<(u32, u32)>) {
+        self.apply_vehicle_suspension();
+
+        let (coll_tx, coll_rx) = std::sync::mpsc::channel();
+        let (force_tx, _force_rx) = std::sync::mpsc::channel();
+        let (tear_tx, _tear_rx) = std::sync::mpsc::channel();
+        let event_handler = ChannelEventCollector::new(coll_tx, force_tx, tear_tx);
+
+        self.physics_pipeline.step(
+            self.gravity,
+            &self.integration_parameters,
+            &mut self.island_manager,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.rigid_body_set,
+            &mut self.collider_set,
+            &mut self.impulse_joint_set,
+            &mut self.multibody_joint_set,
+            &mut self.soft_body_set,
+            &mut self.ccd_solver,
+            &(),
+            &event_handler,
+        );
+
+        let mut collisions = Vec::new();
+        while let Ok(ev) = coll_rx.try_recv() {
+            if let CollisionEvent::Started(h1, h2, flags) = ev {
+                if flags.contains(CollisionEventFlags::SENSOR) {
+                    continue;
+                }
+                if let (Some(&e1), Some(&e2)) = (
+                    self.collider_to_entity.get(&h1),
+                    self.collider_to_entity.get(&h2),
+                ) {
+                    let (a, b) = if e1 < e2 { (e1, e2) } else { (e2, e1) };
+                    let v1 = self.pos_or_vel_diff(a, b);
+                    collisions.push((a, b, v1));
+                }
+            }
+        }
+        collisions.sort_by_key(|&(a, b, _)| (a, b));
+        collisions.dedup_by_key(|c| (c.0, c.1));
+
+        let mut triggers = Vec::new();
+        for (&eid, meta) in &self.entities {
+            if !meta.is_trigger {
+                continue;
+            }
+            for (c1, c2, intersecting) in self.narrow_phase.intersection_pairs_with(meta.collider_handle) {
+                if !intersecting {
+                    continue;
+                }
+                let other_col = if c1 == meta.collider_handle { c2 } else { c1 };
+                if let Some(&other_id) = self.collider_to_entity.get(&other_col) {
+                    if other_id != eid {
+                        triggers.push((eid, other_id));
+                    }
+                }
+            }
+        }
+        triggers.sort();
+        triggers.dedup();
+
+        (collisions, triggers)
+    }
+
+    fn pos_or_vel_diff(&self, a: u32, b: u32) -> f32 {
+        let v1 = HostWorld::vel(self, a);
+        let v2 = HostWorld::vel(self, b);
+        AbiVec3::new(v1.x - v2.x, v1.y - v2.y, v1.z - v2.z).len()
+    }
+
+    fn check_nan_transforms(&self) -> Option<u32> {
+        for (&eid, meta) in &self.entities {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                let t = rb.translation();
+                let v = rb.linvel();
+                if !t.is_finite() || !v.is_finite() {
+                    return Some(eid);
+                }
+            }
+        }
+        None
+    }
+
+    fn check_tunneled(&self, eid: u32, prev: AbiVec3, cur: AbiVec3) -> bool {
+        let delta = Vector::new(cur.x - prev.x, cur.y - prev.y, cur.z - prev.z);
+        let dist = delta.length();
+        if dist < 1.5 {
+            return false;
+        }
+        let Some(meta) = self.entities.get(&eid) else {
+            return false;
+        };
+        let qp = self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.rigid_body_set,
+            &self.collider_set,
+            QueryFilter::only_fixed().exclude_sensors(),
+        );
+        let dir = delta / dist;
+        let ray = Ray::new(to_rapier_vec(prev), dir);
+        if let Some((col_h, toi)) = qp.cast_ray(&ray, dist, false) {
+            if col_h != meta.collider_handle && toi > 0.05 && toi < dist - 0.05 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn physics_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (&eid, meta) in &self.entities {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                let t = rb.translation();
+                for val in [eid, t.x.to_bits(), t.y.to_bits(), t.z.to_bits()] {
+                    for b in val.to_le_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+        }
+        h
+    }
+}
+
+impl HostWorld for RapierHostWorld {
+    fn pos(&self, entity_id: u32) -> AbiVec3 {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                return from_rapier_vec(rb.translation());
+            }
+        }
+        AbiVec3::ZERO
+    }
+
+    fn vel(&self, entity_id: u32) -> AbiVec3 {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                return from_rapier_vec(rb.linvel());
+            }
+        }
+        AbiVec3::ZERO
+    }
+
+    fn set_pos(&mut self, entity_id: u32, pos: AbiVec3) {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                let v = to_rapier_vec(pos);
+                if rb.is_kinematic() {
+                    let mut pose = *rb.position();
+                    pose.translation = v;
+                    rb.set_next_kinematic_position(pose);
+                    rb.set_translation(v, true);
+                } else {
+                    rb.set_translation(v, true);
+                }
+            }
+        }
+    }
+
+    fn set_vel(&mut self, entity_id: u32, vel: AbiVec3) {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                rb.set_linvel(to_rapier_vec(vel), true);
+            }
+        }
+    }
+
+    fn apply_force(&mut self, entity_id: u32, force: AbiVec3) {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                rb.add_force(to_rapier_vec(force), true);
+            }
+        }
+    }
+
+    fn apply_impulse(&mut self, entity_id: u32, impulse: AbiVec3) {
+        if let Some(meta) = self.entities.get(&entity_id) {
+            if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                RigidBody::apply_impulse(rb, to_rapier_vec(impulse), true);
+            }
+        }
+    }
+
+    fn set_gravity(&mut self, g: AbiVec3) {
+        self.gravity = to_rapier_vec(g);
+        for meta in self.entities.values() {
+            if meta.is_dynamic {
+                if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    rb.wake_up(true);
+                }
+            }
+        }
+    }
+
+    fn set_wheel_drive(&mut self, joint_id: u32, torque: f32, steer_deg: f32) {
+        self.wheel_drives.insert(
+            joint_id,
+            WheelDriveState {
+                torque,
+                steer_deg,
+            },
+        );
+    }
+
+    fn spawn(&mut self, prefab_id: u32, pos: AbiVec3, rot_deg: AbiVec3) -> u32 {
+        if self.entities.len() >= 1024 {
+            return 0;
+        }
+        let eid = self.next_entity_id;
+        self.next_entity_id += 1;
+        self.spawn_with_id(eid, prefab_id, pos, rot_deg, false);
+        eid
+    }
+
+    fn despawn(&mut self, entity_id: u32) {
+        self.pending_despawns.push(entity_id);
+    }
+
+    fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool {
+        self.entities
+            .get(&entity_id)
+            .map(|m| m.tags.contains(&tag_str_id))
+            .unwrap_or(false)
+    }
+
+    fn rand_f32(&mut self) -> f32 {
+        self.rng.next_f32()
+    }
+}
+
+fn build_collider(
+    prefab: &PrefabConfig,
+    mesh: &vsdbox_geom::GeomMesh,
+    he: [f32; 3],
+) -> ColliderBuilder {
+    let hx = he[0].max(0.02);
+    let hy = he[1].max(0.02);
+    let hz = he[2].max(0.02);
+    match prefab.collider {
+        ColliderKind::Sphere => ColliderBuilder::ball(hx.max(hy).max(hz)),
+        ColliderKind::Capsule => ColliderBuilder::capsule_y((hy - hx).max(0.05), hx.max(hz)),
+        ColliderKind::Convex => {
+            let pts: Vec<Vector> = mesh
+                .positions
+                .iter()
+                .map(|p| Vector::new(p[0], p[1], p[2]))
+                .collect();
+            ColliderBuilder::convex_hull(&pts).unwrap_or_else(|| ColliderBuilder::cuboid(hx, hy, hz))
+        }
+        ColliderKind::Trimesh => {
+            let verts: Vec<Vector> = mesh
+                .positions
+                .iter()
+                .map(|p| Vector::new(p[0], p[1], p[2]))
+                .collect();
+            let idx = mesh.triangles.clone();
+            ColliderBuilder::trimesh(verts, idx).unwrap_or_else(|_| ColliderBuilder::cuboid(hx, hy, hz))
+        }
+        ColliderKind::Box | ColliderKind::Auto => ColliderBuilder::cuboid(hx, hy, hz),
+    }
+}
+
+/// Run all scenarios and fuzz blocks for a compiled `.vsd` game and produce a full `VerifyReport`.
+pub fn verify_game(game: &CompiledGame, compile_ms: u64) -> VerifyReport {
+    let sim_start = Instant::now();
+    let mut scenario_reports = Vec::new();
+    let mut fuzz_reports = Vec::new();
+    let mut all_passed = true;
+
+    for sc in &game.scenarios {
+        let rep = run_scenario(game, sc);
+        if rep.status != "PASS" {
+            all_passed = false;
+        }
+        scenario_reports.push(rep);
+    }
+
+    for fz in &game.fuzzes {
+        let rep = run_fuzz(game, fz);
+        if rep.status != "PASS" {
+            all_passed = false;
+        }
+        fuzz_reports.push(rep);
+    }
+
+    let sim_ms = sim_start.elapsed().as_millis() as u64;
+
+    VerifyReport {
+        verdict: if all_passed { "PASS" } else { "FAIL" }.to_string(),
+        compile_ms,
+        sim_ms,
+        wasm_bytes: game.wasm.len(),
+        geometry: game.geometry_reports.clone(),
+        spatial_warnings: game.spatial_warnings.clone(),
+        diagnostics: Vec::new(),
+        scenarios: scenario_reports,
+        fuzz: fuzz_reports,
+    }
+}
+
+fn run_scenario(game: &CompiledGame, sc: &ScenarioConfig) -> ScenarioReport {
+    run_simulation_episode(
+        game,
+        &sc.name,
+        sc.seed,
+        sc.ticks,
+        &sc.expects,
+        |tick| {
+            let mut f = InputFrame::default();
+            for ti in &sc.inputs {
+                if tick >= ti.start_tick && tick < ti.end_tick {
+                    if ti.frame.move_x != 0.0 { f.move_x = ti.frame.move_x; }
+                    if ti.frame.move_y != 0.0 { f.move_y = ti.frame.move_y; }
+                    if ti.frame.move_z != 0.0 { f.move_z = ti.frame.move_z; }
+                    if ti.frame.jump { f.jump = true; }
+                    if ti.frame.fire { f.fire = true; }
+                    if ti.frame.use_btn { f.use_btn = true; }
+                    if ti.frame.alt { f.alt = true; }
+                }
+            }
+            f
+        },
+    )
+}
+
+fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
+    let mut passed = 0u32;
+    let mut max_fuel = 0u64;
+    let mut first_failure = None;
+
+    for run_idx in 0..fz.runs {
+        let seed = game.world.seed.wrapping_add(1009 * (run_idx as u64 + 1));
+        let mut rng = DetRng::new(seed ^ 0x55aa_55aa);
+        let actions = fz.actions.clone();
+        let rep = run_simulation_episode(
+            game,
+            &format!("{}#{}", fz.name, run_idx),
+            seed,
+            fz.ticks,
+            &fz.expects,
+            move |tick| {
+                if tick % 15 == 0 {
+                    let _ = rng.next_u64();
+                }
+                let mut f = InputFrame::default();
+                for act in &actions {
+                    match act.as_str() {
+                        "move" => {
+                            f.move_x = rng.next_f32() * 2.0 - 1.0;
+                            f.move_z = rng.next_f32() * 2.0 - 1.0;
+                        }
+                        "jump" => f.jump = rng.next_f32() < 0.15,
+                        "fire" => f.fire = rng.next_f32() < 0.2,
+                        "use" => f.use_btn = rng.next_f32() < 0.1,
+                        "alt" => f.alt = rng.next_f32() < 0.1,
+                        _ => {}
+                    }
+                }
+                f
+            },
+        );
+        max_fuel = max_fuel.max(rep.max_fuel_used);
+        if rep.status == "PASS" {
+            passed += 1;
+        } else if first_failure.is_none() {
+            first_failure = Some(rep);
+        }
+    }
+
+    FuzzReport {
+        name: fz.name.clone(),
+        status: if passed == fz.runs { "PASS" } else { "FAIL" }.to_string(),
+        runs: fz.runs,
+        passed,
+        max_fuel_used: max_fuel,
+        first_failure,
+    }
+}
+
+fn run_simulation_episode(
+    game: &CompiledGame,
+    name: &str,
+    seed: u64,
+    ticks: u32,
+    expects: &[ExpectKind],
+    mut input_gen: impl FnMut(u32) -> InputFrame,
+) -> ScenarioReport {
+    let host = RapierHostWorld::new(game, seed);
+    let mut vm = match SandboxVm::new(&game.wasm, game.world.fuel_per_tick, host) {
+        Ok(v) => v,
+        Err(e) => {
+            return ScenarioReport {
+                name: name.to_string(),
+                status: "FAIL".to_string(),
+                ticks_run: 0,
+                seed,
+                max_fuel_used: 0,
+                fail_tick: Some(0),
+                error: Some(vm_error_to_sim_failure(game, e)),
+                hud: BTreeMap::new(),
+                state_hash: "0".to_string(),
+            };
+        }
+    };
+
+    let dt = 1.0 / (game.world.tick_hz.max(1) as f32);
+    let mut max_fuel = 0u64;
+    let state_bytes = game.state_slots.len() * 12 + 64;
+
+    if let Err(e) = vm.init().map(|f| max_fuel = max_fuel.max(f)) {
+        return make_fail_report(name, 0, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+    }
+
+    let mut within_satisfied: HashMap<i32, bool> = HashMap::new();
+    for ex in expects {
+        if let ExpectKind::Within { expect_id, .. } = ex {
+            within_satisfied.insert(*expect_id, false);
+        }
+    }
+
+    let mut prev_positions: HashMap<u32, AbiVec3> = HashMap::new();
+    for ex in expects {
+        if let ExpectKind::NoTunneling { entity_id, .. } = ex {
+            prev_positions.insert(*entity_id, vm.host().pos(*entity_id));
+        }
+    }
+
+    for tick in 0..ticks {
+        let frame = input_gen(tick);
+        vm.host_mut().apply_player_controls(&frame);
+
+        if let Err(e) = vm.input(&frame).map(|f| max_fuel = max_fuel.max(f)) {
+            return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+        }
+        vm.host_mut().flush_despawns();
+
+        let (collisions, triggers) = vm.host_mut().step_physics();
+
+        for (a, b, imp) in collisions {
+            if let Err(e) = vm.collide(a, b, imp).map(|f| max_fuel = max_fuel.max(f)) {
+                return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+            }
+            vm.host_mut().flush_despawns();
+            if vm.host().entities.contains_key(&a) && vm.host().entities.contains_key(&b) {
+                if let Err(e) = vm.collide(b, a, imp).map(|f| max_fuel = max_fuel.max(f)) {
+                    return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+                }
+                vm.host_mut().flush_despawns();
+            }
+        }
+
+        for (zone, other) in triggers {
+            if let Err(e) = vm.trigger(zone, other).map(|f| max_fuel = max_fuel.max(f)) {
+                return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+            }
+            vm.host_mut().flush_despawns();
+        }
+
+        if let Err(e) = vm.tick(dt).map(|f| max_fuel = max_fuel.max(f)) {
+            return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+        }
+        vm.host_mut().flush_despawns();
+
+        if let Some(bad_eid) = vm.host().check_nan_transforms() {
+            return make_fail_report(
+                name,
+                tick,
+                seed,
+                max_fuel,
+                SimFailure {
+                    code: "E_NAN_TRANSFORM".to_string(),
+                    details: format!("entity {} produced NaN/Inf physics state at tick {}", bad_eid, tick),
+                    contract: Some("no_nan_transforms".to_string()),
+                    line: None,
+                    fix_hint: Some("Check division by zero, excessive stiffness, or zero mass".to_string()),
+                },
+                &vm,
+                game,
+                state_bytes,
+            );
+        }
+
+        if let Err(e) = vm.check_invariants().map(|f| max_fuel = max_fuel.max(f)) {
+            return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+        }
+
+        for ex in expects {
+            match ex {
+                ExpectKind::Within { ticks: limit, expect_id, .. } => {
+                    if tick < *limit && !within_satisfied.get(expect_id).copied().unwrap_or(false) {
+                        match vm.eval_expect(*expect_id) {
+                            Ok(true) => {
+                                within_satisfied.insert(*expect_id, true);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+                            }
+                        }
+                    }
+                }
+                ExpectKind::Always { expect_id, line, label } => {
+                    match vm.eval_expect(*expect_id) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return make_fail_report(
+                                name,
+                                tick,
+                                seed,
+                                max_fuel,
+                                SimFailure {
+                                    code: "E_EXPECT_ALWAYS_FAILED".to_string(),
+                                    details: format!("expect `{}` became false at tick {}", label, tick),
+                                    contract: Some(label.clone()),
+                                    line: Some(*line),
+                                    fix_hint: Some("Inspect HUD telemetry and entity positions around this tick".to_string()),
+                                },
+                                &vm,
+                                game,
+                                state_bytes,
+                            );
+                        }
+                        Err(e) => {
+                            return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
+                        }
+                    }
+                }
+                ExpectKind::NoTunneling { entity_id, entity_name, line } => {
+                    let cur = vm.host().pos(*entity_id);
+                    if let Some(&prev) = prev_positions.get(entity_id) {
+                        if vm.host().check_tunneled(*entity_id, prev, cur) {
+                            return make_fail_report(
+                                name,
+                                tick,
+                                seed,
+                                max_fuel,
+                                SimFailure {
+                                    code: "E_TUNNELING_DETECTED".to_string(),
+                                    details: format!("entity '{}' tunneled through static geometry between {:?} and {:?}", entity_name, prev.to_array(), cur.to_array()),
+                                    contract: Some(format!("no_tunneling({})", entity_name)),
+                                    line: Some(*line),
+                                    fix_hint: Some("Increase collider thickness, raise tick_hz to 120, or clamp max speed".to_string()),
+                                },
+                                &vm,
+                                game,
+                                state_bytes,
+                            );
+                        }
+                    }
+                    prev_positions.insert(*entity_id, cur);
+                }
+                ExpectKind::AllInvariantsHold { .. } => {}
+            }
+        }
+    }
+
+    for ex in expects {
+        if let ExpectKind::Within { ticks: limit, expect_id, line, label } = ex {
+            if !within_satisfied.get(expect_id).copied().unwrap_or(false) {
+                return make_fail_report(
+                    name,
+                    ticks,
+                    seed,
+                    max_fuel,
+                    SimFailure {
+                        code: "E_EXPECT_WITHIN_TIMEOUT".to_string(),
+                        details: format!("expect `{}` was never satisfied within {} ticks", label, limit),
+                        contract: Some(label.clone()),
+                        line: Some(*line),
+                        fix_hint: Some("Check final HUD state, forces/velocities, or trigger placement".to_string()),
+                    },
+                    &vm,
+                    game,
+                    state_bytes,
+                );
+            }
+        }
+    }
+
+    let hash = vm.state_hash(state_bytes) ^ vm.host().physics_hash();
+    ScenarioReport {
+        name: name.to_string(),
+        status: "PASS".to_string(),
+        ticks_run: ticks,
+        seed,
+        max_fuel_used: max_fuel,
+        fail_tick: None,
+        error: None,
+        hud: vm.read_hud(game),
+        state_hash: format!("{:016x}", hash),
+    }
+}
+
+fn make_fail_report(
+    name: &str,
+    tick: u32,
+    seed: u64,
+    max_fuel: u64,
+    err: SimFailure,
+    vm: &SandboxVm<RapierHostWorld>,
+    game: &CompiledGame,
+    state_bytes: usize,
+) -> ScenarioReport {
+    let hash = vm.state_hash(state_bytes) ^ vm.host().physics_hash();
+    ScenarioReport {
+        name: name.to_string(),
+        status: "FAIL".to_string(),
+        ticks_run: tick,
+        seed,
+        max_fuel_used: max_fuel,
+        fail_tick: Some(tick),
+        error: Some(err),
+        hud: vm.read_hud(game),
+        state_hash: format!("{:016x}", hash),
+    }
+}
+
+fn vm_error_to_sim_failure(game: &CompiledGame, err: VmError) -> SimFailure {
+    match err {
+        VmError::OutOfFuel { budget } => SimFailure {
+            code: "E_FUEL_EXCEEDED".to_string(),
+            details: format!("tick exceeded fuel_per_tick budget ({})", budget),
+            contract: Some("within_fuel_budget".to_string()),
+            line: None,
+            fix_hint: Some("Reduce loop iterations per tick or raise `world.fuel_per_tick`".to_string()),
+        },
+        VmError::Contract(cf) => {
+            let meta = game.contracts.iter().find(|c| c.id == cf.contract_id);
+            let cname = meta.map(|m| m.name.clone()).unwrap_or_else(|| format!("contract#{}", cf.contract_id));
+            let code = match cf.code {
+                abi_codes::ERR_REQUIRES_FAILED => "E_REQUIRES_FAILED",
+                abi_codes::ERR_ENSURES_FAILED => "E_ENSURES_FAILED",
+                _ => "E_INVARIANT_FAILED",
+            };
+            SimFailure {
+                code: code.to_string(),
+                details: format!("contract '{}' failed at line {}", cname, cf.line),
+                contract: Some(cname),
+                line: Some(cf.line),
+                fix_hint: Some("Fix the logic or caller arguments to satisfy the contract".to_string()),
+            }
+        }
+        VmError::Compile(msg) | VmError::Trap(msg) => SimFailure {
+            code: "E_WASM_TRAP".to_string(),
+            details: msg,
+            contract: None,
+            line: None,
+            fix_hint: None,
+        },
+    }
+}

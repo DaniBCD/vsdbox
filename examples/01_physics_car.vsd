@@ -89,9 +89,9 @@ state {
 
 fn compute_torque(throttle: f32) -> f32
   requires throttle >= -1.0 && throttle <= 1.0
-  ensures result >= -2200.0 && result <= 2200.0
+  ensures result >= -500.0 && result <= 500.0
 {
-  throttle * 2200.0
+  throttle * 500.0
 }
 
 on_input(inp) {
@@ -125,7 +125,7 @@ scenario full_throttle_jump {
   seed: 42
   ticks: 420
   inputs: [
-    at 0..360 => { move: (0, 0, 1) }
+    at 0..240 => { move: (0, 0, 1) }
   ]
   expect: [
     within 420 => state.status == "won",
