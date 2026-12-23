@@ -3,13 +3,36 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use vsdbox_abi::{
-    abi_codes, FuzzReport, InputFrame, ScenarioReport, SimFailure, Vec3 as AbiVec3, VerifyReport,
+    abi_codes, FuzzReport, InputFrame, ScenarioReport, SimFailure, TelemetryValue,
+    Vec3 as AbiVec3, VerifyReport,
 };
 use vsdbox_dsl::ir::{
-    BodyKind, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode, PrefabConfig,
-    ScenarioConfig, WheelJointConfig,
+    BodyKind, CaptureConfig, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode,
+    PrefabConfig, ScenarioConfig, WheelJointConfig,
 };
 use vsdbox_vm::{HostWorld, SandboxVm, VmError};
+
+/// Snapshot of a single live entity transform for headless rendering or desktop display.
+#[derive(Debug, Clone)]
+pub struct EntitySnapshot {
+    pub entity_id: u32,
+    pub part_name: Option<String>,
+    pub position: [f32; 3],
+    /// Quaternion in `[x, y, z, w]` order.
+    pub rotation: [f32; 4],
+    pub is_trigger: bool,
+    pub is_player: bool,
+}
+
+/// Complete immutable scene frame captured at a specific simulation tick.
+#[derive(Debug, Clone)]
+pub struct SceneSnapshot {
+    pub tick: u32,
+    pub sky: String,
+    pub entities: Vec<EntitySnapshot>,
+    pub player_pose: Option<([f32; 3], [f32; 4])>,
+    pub hud: BTreeMap<String, TelemetryValue>,
+}
 
 /// Deterministic xorshift64* PRNG (identical across all platforms).
 #[derive(Debug, Clone)]
@@ -48,8 +71,10 @@ struct WheelDriveState {
 struct SimEntityMeta {
     body_handle: RigidBodyHandle,
     collider_handle: ColliderHandle,
+    part_name: Option<String>,
     is_trigger: bool,
     is_dynamic: bool,
+    is_player: bool,
     tags: HashSet<i32>,
 }
 
@@ -151,8 +176,10 @@ impl RapierHostWorld {
                     SimEntityMeta {
                         body_handle: bh,
                         collider_handle: ch,
+                        part_name: None,
                         is_trigger: false,
                         is_dynamic: true,
+                        is_player: true,
                         tags: HashSet::new(),
                     },
                 );
@@ -172,6 +199,36 @@ impl RapierHostWorld {
         }
 
         host
+    }
+
+    fn snapshot_entities(&self) -> (Vec<EntitySnapshot>, Option<([f32; 3], [f32; 4])>) {
+        let mut list = Vec::with_capacity(self.entities.len());
+        let mut player_pose = None;
+        let player_eid = self.game.player.as_ref().map(|p| p.entity_id);
+        for (&eid, meta) in &self.entities {
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                let pose = rb.position();
+                let pos = [pose.translation.x, pose.translation.y, pose.translation.z];
+                let rot = [
+                    pose.rotation.x,
+                    pose.rotation.y,
+                    pose.rotation.z,
+                    pose.rotation.w,
+                ];
+                if player_eid == Some(eid) {
+                    player_pose = Some((pos, rot));
+                }
+                list.push(EntitySnapshot {
+                    entity_id: eid,
+                    part_name: meta.part_name.clone(),
+                    position: pos,
+                    rotation: rot,
+                    is_trigger: meta.is_trigger,
+                    is_player: meta.is_player,
+                });
+            }
+        }
+        (list, player_pose)
     }
 
     fn spawn_with_id(
@@ -243,8 +300,10 @@ impl RapierHostWorld {
             SimEntityMeta {
                 body_handle: bh,
                 collider_handle: ch,
+                part_name: Some(prefab.part_name.clone()),
                 is_trigger: prefab.trigger,
                 is_dynamic,
+                is_player: false,
                 tags,
             },
         );
@@ -262,8 +321,14 @@ impl RapierHostWorld {
         };
         if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
             let cur_v = rb.linvel();
-            let vx = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
-            let vz = -frame.move_z.clamp(-1.0, 1.0) * pl.speed;
+            let raw_x = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
+            let raw_z = -frame.move_z.clamp(-1.0, 1.0) * pl.speed;
+            let (vx, vz) = if frame.look_yaw != 0.0 {
+                let (s, c) = frame.look_yaw.sin_cos();
+                (raw_x * c + raw_z * s, -raw_x * s + raw_z * c)
+            } else {
+                (raw_x, raw_z)
+            };
             let mut vy = cur_v.y;
             if frame.jump && cur_v.y.abs() < 0.25 {
                 let jump_dir = if self.gravity.y <= 0.0 { 1.0 } else { -1.0 };
@@ -683,15 +748,146 @@ fn build_collider(
     }
 }
 
+/// Interactive / step-by-step deterministic simulation session used by both `vsdbox-render` and `vsdbox-client`.
+pub struct LiveSession {
+    game: CompiledGame,
+    vm: SandboxVm<RapierHostWorld>,
+    tick: u32,
+    dt: f32,
+}
+
+impl LiveSession {
+    pub fn new(game: &CompiledGame, seed: u64) -> Result<Self, SimFailure> {
+        let host = RapierHostWorld::new(game, seed);
+        let mut vm = SandboxVm::new(&game.wasm, game.world.fuel_per_tick, host)
+            .map_err(|e| vm_error_to_sim_failure(game, e))?;
+        vm.init().map_err(|e| vm_error_to_sim_failure(game, e))?;
+        let dt = 1.0 / (game.world.tick_hz.max(1) as f32);
+        Ok(Self {
+            game: game.clone(),
+            vm,
+            tick: 0,
+            dt,
+        })
+    }
+
+    pub fn dt(&self) -> f32 {
+        self.dt
+    }
+
+    pub fn tick_count(&self) -> u32 {
+        self.tick
+    }
+
+    pub fn game(&self) -> &CompiledGame {
+        &self.game
+    }
+
+    pub fn step(&mut self, frame: &InputFrame) -> Result<(), SimFailure> {
+        self.vm.host_mut().apply_player_controls(frame);
+        self.vm
+            .input(frame)
+            .map_err(|e| vm_error_to_sim_failure(&self.game, e))?;
+        self.vm.host_mut().flush_despawns();
+
+        let (collisions, triggers) = self.vm.host_mut().step_physics();
+
+        for (a, b, imp) in collisions {
+            self.vm
+                .collide(a, b, imp)
+                .map_err(|e| vm_error_to_sim_failure(&self.game, e))?;
+            self.vm.host_mut().flush_despawns();
+            if self.vm.host().entities.contains_key(&a) && self.vm.host().entities.contains_key(&b) {
+                self.vm
+                    .collide(b, a, imp)
+                    .map_err(|e| vm_error_to_sim_failure(&self.game, e))?;
+                self.vm.host_mut().flush_despawns();
+            }
+        }
+
+        for (zone, other) in triggers {
+            self.vm
+                .trigger(zone, other)
+                .map_err(|e| vm_error_to_sim_failure(&self.game, e))?;
+            self.vm.host_mut().flush_despawns();
+        }
+
+        self.vm
+            .tick(self.dt)
+            .map_err(|e| vm_error_to_sim_failure(&self.game, e))?;
+        self.vm.host_mut().flush_despawns();
+        self.tick += 1;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> SceneSnapshot {
+        let (entities, player_pose) = self.vm.host().snapshot_entities();
+        SceneSnapshot {
+            tick: self.tick,
+            sky: self.game.world.sky.clone(),
+            entities,
+            player_pose,
+            hud: self.vm.read_hud(&self.game),
+        }
+    }
+}
+
+/// Run a scenario's timed inputs up to `target_tick` (or idle inputs if no scenario matches)
+/// and return the resulting `SceneSnapshot` for headless rendering.
+pub fn simulate_to_tick(
+    game: &CompiledGame,
+    target_tick: u32,
+    scenario_name: Option<&str>,
+) -> Result<SceneSnapshot, SimFailure> {
+    let sc = match scenario_name {
+        Some(n) => game.scenarios.iter().find(|s| s.name == n),
+        None => game.scenarios.first(),
+    };
+    let seed = sc.map(|s| s.seed).unwrap_or(game.world.seed);
+    let mut session = LiveSession::new(game, seed)?;
+    for tick in 0..target_tick {
+        let frame = sc
+            .map(|s| sample_scenario_input(s, tick))
+            .unwrap_or_default();
+        session.step(&frame)?;
+    }
+    Ok(session.snapshot())
+}
+
+fn sample_scenario_input(sc: &ScenarioConfig, tick: u32) -> InputFrame {
+    let mut f = InputFrame::default();
+    for ti in &sc.inputs {
+        if tick >= ti.start_tick && tick < ti.end_tick {
+            if ti.frame.move_x != 0.0 { f.move_x = ti.frame.move_x; }
+            if ti.frame.move_y != 0.0 { f.move_y = ti.frame.move_y; }
+            if ti.frame.move_z != 0.0 { f.move_z = ti.frame.move_z; }
+            if ti.frame.jump { f.jump = true; }
+            if ti.frame.fire { f.fire = true; }
+            if ti.frame.use_btn { f.use_btn = true; }
+            if ti.frame.alt { f.alt = true; }
+        }
+    }
+    f
+}
+
 /// Run all scenarios and fuzz blocks for a compiled `.vsd` game and produce a full `VerifyReport`.
 pub fn verify_game(game: &CompiledGame, compile_ms: u64) -> VerifyReport {
+    verify_game_with_captures(game, compile_ms, |_, _| {})
+}
+
+/// Same as `verify_game`, invoking `on_capture` whenever a scenario hits a declared `capture:` tick.
+pub fn verify_game_with_captures(
+    game: &CompiledGame,
+    compile_ms: u64,
+    mut on_capture: impl FnMut(&CaptureConfig, &SceneSnapshot),
+) -> VerifyReport {
     let sim_start = Instant::now();
     let mut scenario_reports = Vec::new();
     let mut fuzz_reports = Vec::new();
     let mut all_passed = true;
 
     for sc in &game.scenarios {
-        let rep = run_scenario(game, sc);
+        let rep = run_scenario(game, sc, &mut on_capture);
         if rep.status != "PASS" {
             all_passed = false;
         }
@@ -721,28 +917,20 @@ pub fn verify_game(game: &CompiledGame, compile_ms: u64) -> VerifyReport {
     }
 }
 
-fn run_scenario(game: &CompiledGame, sc: &ScenarioConfig) -> ScenarioReport {
+fn run_scenario(
+    game: &CompiledGame,
+    sc: &ScenarioConfig,
+    on_capture: &mut impl FnMut(&CaptureConfig, &SceneSnapshot),
+) -> ScenarioReport {
     run_simulation_episode(
         game,
         &sc.name,
         sc.seed,
         sc.ticks,
         &sc.expects,
-        |tick| {
-            let mut f = InputFrame::default();
-            for ti in &sc.inputs {
-                if tick >= ti.start_tick && tick < ti.end_tick {
-                    if ti.frame.move_x != 0.0 { f.move_x = ti.frame.move_x; }
-                    if ti.frame.move_y != 0.0 { f.move_y = ti.frame.move_y; }
-                    if ti.frame.move_z != 0.0 { f.move_z = ti.frame.move_z; }
-                    if ti.frame.jump { f.jump = true; }
-                    if ti.frame.fire { f.fire = true; }
-                    if ti.frame.use_btn { f.use_btn = true; }
-                    if ti.frame.alt { f.alt = true; }
-                }
-            }
-            f
-        },
+        &sc.captures,
+        |tick| sample_scenario_input(sc, tick),
+        on_capture,
     )
 }
 
@@ -750,6 +938,7 @@ fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
     let mut passed = 0u32;
     let mut max_fuel = 0u64;
     let mut first_failure = None;
+    let mut noop_cap = |_: &CaptureConfig, _: &SceneSnapshot| {};
 
     for run_idx in 0..fz.runs {
         let seed = game.world.seed.wrapping_add(1009 * (run_idx as u64 + 1));
@@ -761,6 +950,7 @@ fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
             seed,
             fz.ticks,
             &fz.expects,
+            &[],
             move |tick| {
                 if tick % 15 == 0 {
                     let _ = rng.next_u64();
@@ -781,6 +971,7 @@ fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
                 }
                 f
             },
+            &mut noop_cap,
         );
         max_fuel = max_fuel.max(rep.max_fuel_used);
         if rep.status == "PASS" {
@@ -800,13 +991,16 @@ fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_simulation_episode(
     game: &CompiledGame,
     name: &str,
     seed: u64,
     ticks: u32,
     expects: &[ExpectKind],
+    captures: &[CaptureConfig],
     mut input_gen: impl FnMut(u32) -> InputFrame,
+    on_capture: &mut impl FnMut(&CaptureConfig, &SceneSnapshot),
 ) -> ScenarioReport {
     let host = RapierHostWorld::new(game, seed);
     let mut vm = match SandboxVm::new(&game.wasm, game.world.fuel_per_tick, host) {
@@ -883,6 +1077,26 @@ fn run_simulation_episode(
             return make_fail_report(name, tick, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
         }
         vm.host_mut().flush_despawns();
+
+        // Trigger any scheduled visual captures at this tick
+        if !captures.is_empty() {
+            let cur_tick = tick + 1;
+            if captures.iter().any(|c| c.tick == cur_tick) {
+                let (entities, player_pose) = vm.host().snapshot_entities();
+                let snap = SceneSnapshot {
+                    tick: cur_tick,
+                    sky: game.world.sky.clone(),
+                    entities,
+                    player_pose,
+                    hud: vm.read_hud(game),
+                };
+                for cap in captures {
+                    if cap.tick == cur_tick {
+                        on_capture(cap, &snap);
+                    }
+                }
+            }
+        }
 
         if let Some(bad_eid) = vm.host().check_nan_transforms() {
             return make_fail_report(

@@ -2,9 +2,10 @@ mod mcp;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 use vsdbox_abi::{CheckReport, VerifyReport};
+use vsdbox_render::{render_snapshot_to_png, resolve_camera, RenderOptions};
 
 const COMPACT_SPEC: &str = include_str!("../../../spec/SPEC.md");
 
@@ -44,6 +45,40 @@ enum Commands {
         /// Emit compact JSON verification report (agent-friendly)
         #[arg(long)]
         json: bool,
+        /// Optional directory to render declared `capture:` frames as PNGs during scenario runs
+        #[arg(long)]
+        capture_dir: Option<PathBuf>,
+    },
+    /// Simulate up to a specific tick and render a headless PNG from a camera (zero GPU required)
+    Render {
+        /// Path to the .vsd source file
+        file: PathBuf,
+        /// Named camera declared in the .vsd file (defaults to first camera or overview)
+        #[arg(long)]
+        cam: Option<String>,
+        /// Simulation tick to render (runs first matching scenario inputs up to this tick)
+        #[arg(long, default_value_t = 0)]
+        at: u32,
+        /// Optional scenario name whose inputs should drive the simulation up to --at
+        #[arg(long)]
+        scenario: Option<String>,
+        /// Output PNG file path
+        #[arg(long, default_value = "render.png")]
+        out: PathBuf,
+        /// Image width in pixels
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+        /// Image height in pixels
+        #[arg(long, default_value_t = 450)]
+        height: u32,
+    },
+    /// Launch the native Desktop Bevy client to play a .vsd game (with optional hot-reload)
+    Play {
+        /// Path to the .vsd source file
+        file: PathBuf,
+        /// Watch the .vsd file and hot-reload on save
+        #[arg(long)]
+        watch: bool,
     },
     /// Start the MCP server over stdio (for Claude Code, Codex, Cursor, etc.)
     Mcp,
@@ -63,7 +98,21 @@ fn main() -> ExitCode {
             out_glb,
             out_wasm,
         } => run_check(file, json, out_glb, out_wasm),
-        Commands::Verify { file, json } => run_verify(file, json),
+        Commands::Verify {
+            file,
+            json,
+            capture_dir,
+        } => run_verify(file, json, capture_dir),
+        Commands::Render {
+            file,
+            cam,
+            at,
+            scenario,
+            out,
+            width,
+            height,
+        } => run_render(file, cam, at, scenario, out, width, height),
+        Commands::Play { file, watch } => run_play(file, watch),
         Commands::Mcp => match mcp::run_mcp_stdio() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -177,7 +226,7 @@ fn run_check(
     }
 }
 
-fn run_verify(file: PathBuf, json: bool) -> ExitCode {
+fn run_verify(file: PathBuf, json: bool, capture_dir: Option<PathBuf>) -> ExitCode {
     let fname = file.display().to_string();
     let src = match std::fs::read_to_string(&file) {
         Ok(s) => s,
@@ -221,7 +270,18 @@ fn run_verify(file: PathBuf, json: bool) -> ExitCode {
     };
 
     let compile_ms = t0.elapsed().as_millis() as u64;
-    let rep = vsdbox_sim::verify_game(&game, compile_ms);
+    let mut rendered_files = Vec::new();
+    let rep = if let Some(dir) = capture_dir {
+        vsdbox_sim::verify_game_with_captures(&game, compile_ms, |cap, snap| {
+            let cam = resolve_camera(&game, Some(&cap.camera));
+            let out_path = dir.join(&cap.filename);
+            if render_snapshot_to_png(&game, snap, &cam, RenderOptions::default(), &out_path).is_ok() {
+                rendered_files.push(out_path.display().to_string());
+            }
+        })
+    } else {
+        vsdbox_sim::verify_game(&game, compile_ms)
+    };
 
     if json {
         println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -249,9 +309,15 @@ fn run_verify(file: PathBuf, json: bool) -> ExitCode {
             );
             if let Some(fail) = &fz.first_failure {
                 if let Some(err) = &fail.error {
-                    eprintln!("    first failure at tick {}: [{}] {}", fail.ticks_run, err.code, err.details);
+                    eprintln!(
+                        "    first failure at tick {}: [{}] {}",
+                        fail.ticks_run, err.code, err.details
+                    );
                 }
             }
+        }
+        for path in &rendered_files {
+            println!("  captured: {}", path);
         }
     }
 
@@ -259,5 +325,86 @@ fn run_verify(file: PathBuf, json: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn run_render(
+    file: PathBuf,
+    cam: Option<String>,
+    at: u32,
+    scenario: Option<String>,
+    out: PathBuf,
+    width: u32,
+    height: u32,
+) -> ExitCode {
+    let fname = file.display().to_string();
+    let src = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {}", fname, e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0 = Instant::now();
+    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+        Ok(g) => g,
+        Err(diags) => {
+            for d in diags {
+                eprintln!("  [{}] {:?}:{:?} - {}", d.code, d.line, d.col, d.message);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let snap = match vsdbox_sim::simulate_to_tick(&game, at, scenario.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("sim error [{}]: {}", e.code, e.details);
+            return ExitCode::FAILURE;
+        }
+    };
+    let cam_cfg = resolve_camera(&game, cam.as_deref());
+    let opts = RenderOptions { width, height };
+    if let Err(e) = render_snapshot_to_png(&game, &snap, &cam_cfg, opts, &out) {
+        eprintln!("render error: {}", e);
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "RENDERED {} (cam='{}', tick={}, {}x{}, {} ms) hud={:?}",
+        out.display(),
+        cam_cfg.name,
+        snap.tick,
+        width,
+        height,
+        t0.elapsed().as_millis(),
+        snap.hud
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_play(file: PathBuf, watch: bool) -> ExitCode {
+    // Look for sibling `vsdbox-client` binary next to current executable, or on PATH.
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vsdbox-client")));
+    let bin = sibling
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("vsdbox-client"));
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg(&file);
+    if watch {
+        cmd.arg("--watch");
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!(
+                "error: failed to launch desktop client '{}': {}\nBuild it with: cargo build --bin vsdbox-client",
+                bin.display(),
+                e
+            );
+            ExitCode::FAILURE
+        }
     }
 }

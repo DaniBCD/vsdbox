@@ -9,11 +9,13 @@ fn load_example(rel: &str) -> String {
 }
 
 #[test]
-fn all_three_reference_microgames_pass_and_are_deterministic() {
+fn all_five_reference_microgames_pass_and_are_deterministic() {
     for rel in [
         "examples/01_physics_car.vsd",
         "examples/02_gravity_puzzle.vsd",
         "examples/03_arena_fps.vsd",
+        "examples/04_platformer_parkour.vsd",
+        "examples/05_demolition_bowling.vsd",
     ] {
         let src = load_example(rel);
         let game = compile_source(&src, Some(rel)).expect("example should compile cleanly");

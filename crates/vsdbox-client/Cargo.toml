@@ -1,0 +1,17 @@
+[package]
+name = "vsdbox-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vsdbox-client"
+path = "src/main.rs"
+
+[dependencies]
+vsdbox-abi = { workspace = true }
+vsdbox-geom = { workspace = true }
+vsdbox-dsl = { workspace = true }
+vsdbox-sim = { workspace = true }
+bevy = { workspace = true }
+clap = { workspace = true }

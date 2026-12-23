@@ -1175,12 +1175,22 @@ fn eval_scenario(sc: &ScenarioDecl, checked: &mut CheckedProgram) -> Result<Scen
         });
     }
     let expects = eval_expects(&sc.expects, checked)?;
+    let captures = sc
+        .captures
+        .iter()
+        .map(|c| CaptureConfig {
+            tick: c.tick,
+            camera: c.camera.clone(),
+            filename: c.filename.clone(),
+        })
+        .collect();
     Ok(ScenarioConfig {
         name: sc.name.clone(),
         seed: sc.seed.unwrap_or(checked.world.seed),
         ticks: sc.ticks,
         inputs,
         expects,
+        captures,
     })
 }
 

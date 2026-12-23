@@ -1,0 +1,126 @@
+// Micro-game 05: Tower Demolition Sandbox
+// Demonstrates: multi-body stacked rigid-body physics destruction, heavy cannonball projectile, collapse verification.
+
+world {
+  title: "Tower Demolition"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-60..60, -10..50, -60..60]
+  sky: "sunset"
+  seed: 77
+  fuel_per_tick: 50000
+}
+
+// --- Geometry ---
+part floor_mesh = box(40.0, 0.5, 40.0) | mat("#374151", roughness=0.9)
+part pillar_m   = box(1.0, 2.2, 1.0)   | bevel(all, 0.06, segs=3) | mat("#d97706", roughness=0.55)
+part beam_m     = box(3.6, 0.6, 1.2)   | bevel(all, 0.05, segs=3) | mat("#92400e", roughness=0.6)
+part cap_m      = cone(1.2, 1.8, segs=16) | mat("#dc2626", metallic=0.25, roughness=0.4)
+part ball_m     = sphere(0.75, segs=20) | mat("#111827", metallic=0.9, roughness=0.25)
+
+// --- Prefabs ---
+prefab floor_p  { mesh: floor_mesh, body: static, collider: box, friction: 0.9 }
+prefab pillar_p { mesh: pillar_m,   body: dynamic(mass=12.0), collider: box, friction: 0.7, restitution: 0.1, tags: ["tower"] }
+prefab beam_p   { mesh: beam_m,     body: dynamic(mass=16.0), collider: box, friction: 0.7, restitution: 0.1, tags: ["tower"] }
+prefab cap_p    { mesh: cap_m,      body: dynamic(mass=10.0), collider: convex, friction: 0.6, restitution: 0.15, tags: ["tower"] }
+prefab ball_p   { mesh: ball_m,     body: dynamic(mass=80.0), collider: sphere, friction: 0.4, restitution: 0.3, tags: ["ball"] }
+
+// --- Tower Layout ---
+entity ground: floor_p at (0, -0.25, 0)
+
+// Tier 1 pillars
+entity p1_l: pillar_p at (-1.2, 1.15, -10.0)
+entity p1_r: pillar_p at ( 1.2, 1.15, -10.0)
+// Tier 1 crossbeam
+entity b1:   beam_p   at ( 0.0, 2.60, -10.0)
+// Tier 2 pillars
+entity p2_l: pillar_p at (-1.0, 4.05, -10.0)
+entity p2_r: pillar_p at ( 1.0, 4.05, -10.0)
+// Tier 2 crossbeam + roof cap
+entity b2:   beam_p   at ( 0.0, 5.50, -10.0)
+entity roof: cap_p    at ( 0.0, 6.75, -10.0)
+
+player gunner {
+  mode: fps
+  spawn: (0, 1.5, 6.0)
+  speed: 6.0
+  jump: 5.5
+  height: 1.8
+  radius: 0.35
+}
+
+camera demo_cam { at: (12, 7.5, 4), look: (0, 3.0, -10.0), fov: 50 }
+
+// --- State & Logic ---
+state {
+  @hud shots: i32 = 0
+  @hud toppled: i32 = 0
+  @hud status: str = "playing"
+  fire_cd: f32 = 0.0
+}
+
+fn count_collapsed(y_b1: f32, y_b2: f32, y_roof: f32, y_p2l: f32, y_p2r: f32) -> i32
+  ensures result >= 0 && result <= 5
+{
+  let c = 0
+  let c1 = if y_b1 < 1.8 { c + 1 } else { c }
+  let c2 = if y_b2 < 3.5 { c1 + 1 } else { c1 }
+  let c3 = if y_roof < 4.5 { c2 + 1 } else { c2 }
+  let c4 = if y_p2l < 2.8 { c3 + 1 } else { c3 }
+  if y_p2r < 2.8 { c4 + 1 } else { c4 }
+}
+
+on_input(inp) {
+  if inp.fire && state.fire_cd <= 0.0 {
+    let origin = pos(gunner) + (0.0, 0.8, -1.2)
+    if let ball = spawn(ball_p, origin, (0, 0, 0)) {
+      set_vel(ball, (0.0, 2.5, -26.0))
+      state.shots = state.shots + 1
+      state.fire_cd = 0.6
+    }
+  }
+}
+
+on_tick(dt) {
+  if state.fire_cd > 0.0 {
+    state.fire_cd = max(0.0, state.fire_cd - dt)
+  }
+  state.toppled = count_collapsed(
+    pos(b1).y,
+    pos(b2).y,
+    pos(roof).y,
+    pos(p2_l).y,
+    pos(p2_r).y
+  )
+  if state.toppled >= 4 && state.status == "playing" {
+    state.status = "won"
+  }
+}
+
+// --- Contracts & Verification ---
+invariant valid_demolition_state {
+  state.shots >= 0 && state.toppled >= 0 && state.toppled <= 5
+}
+
+scenario wreck_the_tower {
+  seed: 77
+  ticks: 240
+  inputs: [
+    at 15..20 => { fire: true }
+  ]
+  expect: [
+    within 240 => state.toppled >= 4 && state.status == "won"
+  ]
+  capture: [
+    at 10  cam demo_cam -> "tower_intact.png",
+    at 60  cam demo_cam -> "tower_impact.png",
+    at 180 cam demo_cam -> "tower_rubble.png"
+  ]
+}
+
+fuzz demolition_fuzz {
+  runs: 8
+  ticks: 180
+  actions: ["move", "fire"]
+  expect: [ always => all_invariants_hold ]
+}
