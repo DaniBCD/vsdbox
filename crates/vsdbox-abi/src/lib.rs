@@ -65,12 +65,14 @@ pub mod abi_codes {
 /// Memory layout constants for `vsdbox-abi-v1` linear memory.
 ///
 /// - `0x0000..0x0040`: InputFrame staging area (9 x 4 bytes = 36 bytes)
-/// - `0x0040..0x0080`: Return scratch buffer (for Vec3 / Opt returns from host)
+/// - `0x0040..0x0050`: Return scratch buffer (Vec3 `[f32; 3]` from host)
+/// - `0x0050..0x0070`: Raycast hit staging buffer (`entity: i32, dist: f32, point: [f32; 3], normal: [f32; 3]`)
 /// - `0x0080..0x00C0`: Contract failure info (`code: i32`, `id: i32`, `line: i32`)
-/// - `0x0100..`: Global `state { ... }` fields (4-byte aligned slots)
+/// - `0x0100..`: Global `state { ... }` fields and bounded `list<T, N>` buffers (4-byte aligned)
 pub mod mem_layout {
     pub const INPUT_BASE: u32 = 0x0000;
     pub const SCRATCH_BASE: u32 = 0x0040;
+    pub const RAY_HIT_BASE: u32 = 0x0050;
     pub const FAILURE_BASE: u32 = 0x0080;
     pub const STATE_BASE: u32 = 0x0100;
 }

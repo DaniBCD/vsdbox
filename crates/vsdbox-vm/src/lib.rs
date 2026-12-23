@@ -3,12 +3,23 @@ use vsdbox_abi::{mem_layout, InputFrame, TelemetryValue, Vec3};
 use vsdbox_dsl::ir::{CompiledGame, StateSlotType};
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, Trap, TypedFunc};
 
+/// Result of a deterministic 3D raycast query.
+#[derive(Debug, Clone, Copy)]
+pub struct RayHit {
+    pub entity_id: u32,
+    pub dist: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+}
+
 /// Host-side simulation interface exposed deterministically to sandboxed WASM mods.
 pub trait HostWorld: Send + 'static {
     fn pos(&self, entity_id: u32) -> Vec3;
     fn vel(&self, entity_id: u32) -> Vec3;
+    fn rot(&self, entity_id: u32) -> Vec3;
     fn set_pos(&mut self, entity_id: u32, pos: Vec3);
     fn set_vel(&mut self, entity_id: u32, vel: Vec3);
+    fn set_rot(&mut self, entity_id: u32, rot_deg: Vec3);
     fn apply_force(&mut self, entity_id: u32, force: Vec3);
     fn apply_impulse(&mut self, entity_id: u32, impulse: Vec3);
     fn set_gravity(&mut self, g: Vec3);
@@ -17,6 +28,7 @@ pub trait HostWorld: Send + 'static {
     fn despawn(&mut self, entity_id: u32);
     fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool;
     fn rand_f32(&mut self) -> f32;
+    fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit>;
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +207,67 @@ impl<H: HostWorld> SandboxVm<H> {
             })
             .map_err(|e| VmError::Compile(e.to_string()))?;
 
+        linker
+            .func_wrap("env", "host_rot", |mut caller: Caller<'_, VmState<H>>, eid: i32| {
+                let v = caller.data().host.rot(eid.max(0) as u32);
+                write_scratch_vec3(&mut caller, v);
+            })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_rot",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, rx: f32, ry: f32, rz: f32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .set_rot(eid.max(0) as u32, Vec3::new(rx, ry, rz));
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_raycast",
+                |mut caller: Caller<'_, VmState<H>>,
+                 ox: f32,
+                 oy: f32,
+                 oz: f32,
+                 dx: f32,
+                 dy: f32,
+                 dz: f32,
+                 max_dist: f32|
+                 -> i32 {
+                    if let Some(hit) = caller.data().host.raycast(
+                        Vec3::new(ox, oy, oz),
+                        Vec3::new(dx, dy, dz),
+                        max_dist,
+                    ) {
+                        write_ray_hit(&mut caller, hit);
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_sin", |x: f32| -> f32 { libm::sinf(x) })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_cos", |x: f32| -> f32 { libm::cosf(x) })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap("env", "host_atan2", |y: f32, x: f32| -> f32 {
+                libm::atan2f(y, x)
+            })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
         let mut store = Store::new(
             &engine,
             VmState {
@@ -367,6 +440,9 @@ impl<H: HostWorld> SandboxVm<H> {
                         TelemetryValue::Vec3([0.0; 3])
                     }
                 }
+                StateSlotType::List(_, _) => {
+                    TelemetryValue::I32(i32::from_le_bytes(data[off..off + 4].try_into().unwrap()))
+                }
             };
             out.insert(slot.name.clone(), val);
         }
@@ -394,5 +470,20 @@ fn write_scratch_vec3<H: HostWorld>(caller: &mut Caller<'_, VmState<H>>, v: Vec3
         buf[4..8].copy_from_slice(&v.y.to_le_bytes());
         buf[8..12].copy_from_slice(&v.z.to_le_bytes());
         let _ = mem.write(caller, mem_layout::SCRATCH_BASE as usize, &buf);
+    }
+}
+
+fn write_ray_hit<H: HostWorld>(caller: &mut Caller<'_, VmState<H>>, hit: RayHit) {
+    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&(hit.entity_id as i32).to_le_bytes());
+        buf[4..8].copy_from_slice(&hit.dist.to_le_bytes());
+        buf[8..12].copy_from_slice(&hit.point.x.to_le_bytes());
+        buf[12..16].copy_from_slice(&hit.point.y.to_le_bytes());
+        buf[16..20].copy_from_slice(&hit.point.z.to_le_bytes());
+        buf[20..24].copy_from_slice(&hit.normal.x.to_le_bytes());
+        buf[24..28].copy_from_slice(&hit.normal.y.to_le_bytes());
+        buf[28..32].copy_from_slice(&hit.normal.z.to_le_bytes());
+        let _ = mem.write(caller, mem_layout::RAY_HIT_BASE as usize, &buf);
     }
 }

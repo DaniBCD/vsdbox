@@ -209,7 +209,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                             format!("unsupported state type for '{}'", f.name),
                             Some(f.span.line),
                             Some(f.span.col),
-                            Some("Supported state types: i32, f32, bool, str, vec3, entity".to_string()),
+                            Some("Supported state types: i32, f32, bool, str, vec3, entity, list<T, N>".to_string()),
                         ));
                         continue;
                     };
@@ -220,10 +220,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                             StateDefault::I32(0)
                         }
                     };
-                    let size = match slot_ty {
-                        StateSlotType::Vec3 => 12,
-                        _ => 4,
-                    };
+                    let size = slot_ty.byte_size();
                     let idx = checked.state_slots.len();
                     checked.state_index.insert(f.name.clone(), idx);
                     checked.state_slots.push(StateSlot {
@@ -308,6 +305,9 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 call_graph.insert(f.name.clone(), callees);
             }
             TopItem::Invariant(inv) => {
+                if let Err(d) = check_pure_block(&inv.body, inv.span) {
+                    errors.push(d);
+                }
                 let mut env = HashMap::new();
                 match check_block(&inv.body, &mut env, &mut checked, &mut None) {
                     Ok(TypeExpr::Bool) => {}
@@ -414,12 +414,65 @@ fn find_recursion(graph: &HashMap<String, HashSet<String>>) -> Option<String> {
     None
 }
 
+fn check_pure_block(block: &Block, span: Span) -> Result<(), Diagnostic> {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, span: s, .. } => check_pure_expr(value, *s)?,
+            Stmt::Assign { target, value, span: s } => {
+                if let AssignTarget::Field { object, .. } = target {
+                    if object == "state" {
+                        return Err(Diagnostic::error(
+                            "E_IMPURE_CONTRACT",
+                            "invariant block cannot mutate `state`",
+                            Some(s.line),
+                            Some(s.col),
+                            Some("Use only read-only expressions and local `let` bindings in invariants".to_string()),
+                        ));
+                    }
+                }
+                check_pure_expr(value, *s)?;
+            }
+            Stmt::Expr { expr: e, span: s } => check_pure_expr(e, *s)?,
+            Stmt::If { cond, then_block, else_block, span: s } => {
+                check_pure_expr(cond, *s)?;
+                check_pure_block(then_block, *s)?;
+                if let Some(eb) = else_block {
+                    check_pure_block(eb, *s)?;
+                }
+            }
+            Stmt::IfLet { value, then_block, else_block, span: s, .. } => {
+                check_pure_expr(value, *s)?;
+                check_pure_block(then_block, *s)?;
+                if let Some(eb) = else_block {
+                    check_pure_block(eb, *s)?;
+                }
+            }
+            Stmt::ForRange { body, span: s, .. } => {
+                check_pure_block(body, *s)?;
+            }
+            Stmt::ForEach { body, span: s, .. } => {
+                check_pure_block(body, *s)?;
+            }
+            Stmt::Return { value: opt, span: s } => {
+                if let Some(e) = opt {
+                    check_pure_expr(e, *s)?;
+                }
+            }
+            Stmt::Break { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        check_pure_expr(tail, span)?;
+    }
+    Ok(())
+}
+
 fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
     match expr {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -440,7 +493,16 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         }
         Expr::Unary { expr, .. } => check_pure_expr(expr, span)?,
         Expr::Field { object, .. } => check_pure_expr(object, span)?,
-        Expr::MethodCall { object, args, .. } => {
+        Expr::MethodCall { object, method, args, .. } => {
+            if matches!(method.as_str(), "push" | "set" | "remove_swap" | "clear") {
+                return Err(Diagnostic::error(
+                    "E_IMPURE_CONTRACT",
+                    format!("contract clause cannot call mutating method '.{}()'", method),
+                    Some(span.line),
+                    Some(span.col),
+                    Some("Only read-only methods (.len(), .get()) are allowed in contracts".to_string()),
+                ));
+            }
             check_pure_expr(object, span)?;
             for a in args {
                 check_pure_expr(&a.value, span)?;
@@ -1146,6 +1208,16 @@ fn eval_state_default(
             }
             _ => Err(Diagnostic::error("E_TYPE_MISMATCH", "expected entity identifier", Some(expr.span().line), Some(expr.span().col), None)),
         },
+        StateSlotType::List(_, _) => match expr {
+            Expr::EmptyList(_) => Ok(StateDefault::EmptyList),
+            _ => Err(Diagnostic::error(
+                "E_TYPE_MISMATCH",
+                "list<T, N> state field must be initialized with `[]`",
+                Some(expr.span().line),
+                Some(expr.span().col),
+                Some("Example: `hazards: list<entity, 16> = []`".to_string()),
+            )),
+        },
     }
 }
 
@@ -1344,6 +1416,32 @@ fn check_block(
                 loop_env.insert(var.clone(), TypeExpr::I32);
                 check_block(body, &mut loop_env, checked, callees)?;
             }
+            Stmt::ForEach { var, list_field, body, span } => {
+                let Some(&idx) = checked.state_index.get(list_field) else {
+                    return Err(Diagnostic::error(
+                        "E_UNKNOWN_STATE_FIELD",
+                        format!("unknown state list field '{}'", list_field),
+                        Some(span.line),
+                        Some(span.col),
+                        None,
+                    ));
+                };
+                let elem_ty = match checked.state_slots[idx].ty {
+                    StateSlotType::List(elem, _) => ast_type_of_list_elem(elem),
+                    other => {
+                        return Err(Diagnostic::error(
+                            "E_NOT_A_LIST",
+                            format!("`for {} in state.{}` requires a `list<T, N>` field, found {:?}", var, list_field, other),
+                            Some(span.line),
+                            Some(span.col),
+                            None,
+                        ));
+                    }
+                };
+                let mut loop_env = local_env.clone();
+                loop_env.insert(var.clone(), elem_ty);
+                check_block(body, &mut loop_env, checked, callees)?;
+            }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     check_expr(v, &local_env, checked, callees)?;
@@ -1376,6 +1474,13 @@ fn check_expr(
             checked.intern_string(s);
             Ok(TypeExpr::Str)
         }
+        Expr::EmptyList(span) => Err(Diagnostic::error(
+            "E_EMPTY_LIST_CONTEXT",
+            "`[]` is only valid as a default initializer for `state` `list<T, N>` fields",
+            Some(span.line),
+            Some(span.col),
+            None,
+        )),
         Expr::Vec3(x, y, z, _) => {
             check_numeric(x, env, checked, callees)?;
             check_numeric(y, env, checked, callees)?;
@@ -1475,6 +1580,14 @@ fn check_expr(
             if obj_ty == TypeExpr::Vec3 && matches!(field.as_str(), "x" | "y" | "z") {
                 return Ok(TypeExpr::F32);
             }
+            if obj_ty == TypeExpr::Hit {
+                return match field.as_str() {
+                    "entity" => Ok(TypeExpr::Entity),
+                    "dist" => Ok(TypeExpr::F32),
+                    "point" | "normal" => Ok(TypeExpr::Vec3),
+                    _ => Err(Diagnostic::error("E_UNKNOWN_FIELD", format!("Hit has no field '{}'", field), Some(span.line), Some(span.col), Some("Valid Hit fields: entity, dist, point, normal".to_string()))),
+                };
+            }
             Err(Diagnostic::error(
                 "E_UNKNOWN_FIELD",
                 format!("type {:?} has no field '{}'", obj_ty, field),
@@ -1485,14 +1598,54 @@ fn check_expr(
         }
         Expr::MethodCall { object, method, args, span } => {
             let obj_ty = check_expr(object, env, checked, callees)?;
+            let mut arg_tys = Vec::new();
             for a in args {
-                check_expr(&a.value, env, checked, callees)?;
+                arg_tys.push(check_expr(&a.value, env, checked, callees)?);
             }
             if obj_ty == TypeExpr::Vec3 {
                 return match method.as_str() {
                     "len" => Ok(TypeExpr::F32),
                     "norm" => Ok(TypeExpr::Vec3),
+                    "dot" | "dist" => Ok(TypeExpr::F32),
+                    "cross" => Ok(TypeExpr::Vec3),
                     _ => Err(Diagnostic::error("E_UNKNOWN_METHOD", format!("vec3 has no method '{}'", method), Some(span.line), Some(span.col), None)),
+                };
+            }
+            if let TypeExpr::List(inner, _) = obj_ty {
+                return match method.as_str() {
+                    "len" => Ok(TypeExpr::I32),
+                    "clear" => Ok(TypeExpr::Unit),
+                    "push" => {
+                        if arg_tys.first() != Some(inner.as_ref()) {
+                            return Err(Diagnostic::error("E_ARG_TYPE", format!("list.push() expects {:?}, got {:?}", inner, arg_tys.first()), Some(span.line), Some(span.col), None));
+                        }
+                        Ok(TypeExpr::Bool)
+                    }
+                    "get" => {
+                        if arg_tys.first() != Some(&TypeExpr::I32) {
+                            return Err(Diagnostic::error("E_ARG_TYPE", "list.get(idx) requires i32 index", Some(span.line), Some(span.col), None));
+                        }
+                        Ok(*inner)
+                    }
+                    "set" => {
+                        if arg_tys.len() != 2 || arg_tys[0] != TypeExpr::I32 || arg_tys[1] != *inner {
+                            return Err(Diagnostic::error("E_ARG_TYPE", format!("list.set(idx, val) expects (i32, {:?})", inner), Some(span.line), Some(span.col), None));
+                        }
+                        Ok(TypeExpr::Unit)
+                    }
+                    "remove_swap" => {
+                        if arg_tys.first() != Some(&TypeExpr::I32) {
+                            return Err(Diagnostic::error("E_ARG_TYPE", "list.remove_swap(idx) requires i32 index", Some(span.line), Some(span.col), None));
+                        }
+                        Ok(TypeExpr::Unit)
+                    }
+                    _ => Err(Diagnostic::error(
+                        "E_UNKNOWN_METHOD",
+                        format!("list has no method '{}'", method),
+                        Some(span.line),
+                        Some(span.col),
+                        Some("Valid list methods: len(), push(v), get(i), set(i, v), remove_swap(i), clear()".to_string()),
+                    )),
                 };
             }
             Err(Diagnostic::error("E_UNKNOWN_METHOD", format!("type {:?} has no method '{}'", obj_ty, method), Some(span.line), Some(span.col), None))
@@ -1504,10 +1657,25 @@ fn check_expr(
             }
             // Builtins
             match name.as_str() {
-                "pos" | "vel" => Ok(TypeExpr::Vec3),
-                "set_pos" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "despawn" => Ok(TypeExpr::Unit),
+                "pos" | "vel" | "rot" => Ok(TypeExpr::Vec3),
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "despawn" => Ok(TypeExpr::Unit),
                 "spawn" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
+                "raycast" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Hit))),
                 "has_tag" => Ok(TypeExpr::Bool),
+                "f32" => {
+                    if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {
+                        return Err(Diagnostic::error("E_CAST_TYPE", "f32(x) expects i32 or f32", Some(span.line), Some(span.col), None));
+                    }
+                    Ok(TypeExpr::F32)
+                }
+                "i32" => {
+                    if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {
+                        return Err(Diagnostic::error("E_CAST_TYPE", "i32(x) expects f32 or i32", Some(span.line), Some(span.col), None));
+                    }
+                    Ok(TypeExpr::I32)
+                }
+                "sin" | "cos" | "atan2" | "sqrt" | "floor" | "ceil" | "dot" => Ok(TypeExpr::F32),
+                "cross" | "norm" => Ok(TypeExpr::Vec3),
                 "len" | "dist" | "abs" | "min" | "max" | "clamp" | "rand_f32" | "rand_range" => {
                     if arg_tys.first() == Some(&TypeExpr::I32) && matches!(name.as_str(), "abs" | "min" | "max" | "clamp") {
                         Ok(TypeExpr::I32)
@@ -1515,7 +1683,6 @@ fn check_expr(
                         Ok(TypeExpr::F32)
                     }
                 }
-                "norm" => Ok(TypeExpr::Vec3),
                 other => {
                     if let Some((params, ret)) = checked.fn_sigs.get(other).cloned() {
                         if let Some(set) = callees.as_mut() {
@@ -1590,6 +1757,17 @@ fn check_numeric(
     }
 }
 
+pub fn ast_type_of_list_elem(elem: ListElemType) -> TypeExpr {
+    match elem {
+        ListElemType::I32 => TypeExpr::I32,
+        ListElemType::F32 => TypeExpr::F32,
+        ListElemType::Bool => TypeExpr::Bool,
+        ListElemType::Str => TypeExpr::Str,
+        ListElemType::Vec3 => TypeExpr::Vec3,
+        ListElemType::Entity => TypeExpr::Entity,
+    }
+}
+
 pub fn ast_type_of_slot(ty: StateSlotType) -> TypeExpr {
     match ty {
         StateSlotType::I32 => TypeExpr::I32,
@@ -1598,6 +1776,7 @@ pub fn ast_type_of_slot(ty: StateSlotType) -> TypeExpr {
         StateSlotType::Str => TypeExpr::Str,
         StateSlotType::Vec3 => TypeExpr::Vec3,
         StateSlotType::Entity => TypeExpr::Entity,
+        StateSlotType::List(elem, cap) => TypeExpr::List(Box::new(ast_type_of_list_elem(elem)), cap),
     }
 }
 

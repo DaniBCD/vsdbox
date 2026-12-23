@@ -9,13 +9,14 @@ fn load_example(rel: &str) -> String {
 }
 
 #[test]
-fn all_five_reference_microgames_pass_and_are_deterministic() {
+fn all_six_reference_microgames_pass_and_are_deterministic() {
     for rel in [
         "examples/01_physics_car.vsd",
         "examples/02_gravity_puzzle.vsd",
         "examples/03_arena_fps.vsd",
         "examples/04_platformer_parkour.vsd",
         "examples/05_demolition_bowling.vsd",
+        "examples/06_neon_horizon_endless.vsd",
     ] {
         let src = load_example(rel);
         let game = compile_source(&src, Some(rel)).expect("example should compile cleanly");
@@ -130,3 +131,199 @@ scenario check_fuel {
     let err = rep.scenarios[0].error.as_ref().expect("expected failure");
     assert_eq!(err.code, "E_FUEL_EXCEEDED");
 }
+
+#[test]
+fn dsl_v02_casts_trig_and_vec3_math_are_deterministic() {
+    let src = r#"
+world { title: "MathV02" tick_hz: 60 }
+state {
+  @hud ok: bool = false
+  @hud sum: f32 = 0.0
+  @hud int_val: i32 = 0
+}
+on_init {
+  let a = f32(3)
+  let b = f32(4)
+  let hyp = sqrt(a * a + b * b)
+  let s = sin(0.0)
+  let c = cos(0.0)
+  let ang = atan2(1.0, 1.0)
+  let fl = floor(3.7)
+  let ce = ceil(3.2)
+  let u = (1.0, 0.0, 0.0)
+  let v = (0.0, 1.0, 0.0)
+  let cr = cross(u, v)
+  let dp = dot(u, v)
+  let dd = u.dist(v)
+  state.int_val = i32(hyp) + i32(fl) + i32(ce)
+  state.sum = s + c + ang + cr.z + dp + dd
+  state.ok = abs(hyp - 5.0) < 0.001
+    && abs(s) < 0.001
+    && abs(c - 1.0) < 0.001
+    && abs(ang - 0.785398) < 0.001
+    && abs(cr.z - 1.0) < 0.001
+    && abs(dp) < 0.001
+    && abs(dd - 1.414213) < 0.001
+    && state.int_val == 12
+}
+scenario check_math {
+  seed: 42
+  ticks: 2
+  expect: [ always => state.ok ]
+}
+"#;
+    let game = compile_source(src, Some("math_v02.vsd")).expect("math v0.2 should compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "math test failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+#[test]
+fn dsl_v02_dynamic_rotation_and_raycast() {
+    let src = r##"
+world { title: "RotAndRay" tick_hz: 60 gravity: (0, 0, 0) }
+part cube = box(2.0, 2.0, 2.0) | mat("#38bdf8")
+prefab spinner_p { mesh: cube, body: kinematic, collider: box, tags: ["target"] }
+entity spinner: spinner_p at (0, 1.0, -10.0)
+
+state {
+  @hud angle: f32 = 0.0
+  @hud hit_ok: bool = false
+  @hud miss_ok: bool = false
+  @hud rot_ok: bool = false
+}
+
+on_tick(dt) {
+  state.angle = state.angle + 90.0 * dt
+  set_rot(spinner, (0.0, state.angle, 0.0))
+  let r = rot(spinner)
+  if abs(r.y) > 5.0 {
+    state.rot_ok = true
+  }
+
+  if let h = raycast((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), 30.0) {
+    if h.entity == spinner && h.dist > 8.0 && h.dist < 10.5 && h.normal.z > 0.3 && h.point.z < -8.0 {
+      state.hit_ok = true
+    }
+  }
+
+  if let m = raycast((0.0, 1.0, 0.0), (0.0, 1.0, 0.0), 20.0) {
+    state.miss_ok = false
+  } else {
+    state.miss_ok = true
+  }
+}
+
+scenario check_rot_and_ray {
+  seed: 7
+  ticks: 20
+  expect: [
+    within 20 => state.rot_ok && state.hit_ok && state.miss_ok
+  ]
+}
+"##;
+    let game = compile_source(src, Some("rot_ray.vsd")).expect("rot/raycast should compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "rot/raycast failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+#[test]
+fn dsl_v02_bounded_lists_and_foreach() {
+    let src = r##"
+world { title: "ListsV02" tick_hz: 60 gravity: (0, 0, 0) }
+part orb = sphere(0.5, segs=8) | mat("#facc15")
+prefab orb_p { mesh: orb, body: kinematic, collider: sphere }
+
+state {
+  @hud count: list<entity, 4> = []
+  nums: list<i32, 4> = []
+  @hud total: i32 = 0
+  @hud overflow_blocked: bool = false
+  @hud passed: bool = false
+}
+
+on_init {
+  for i in 0..4 {
+    let _p = state.nums.push((i + 1) * 10)
+    if let e = spawn(orb_p, (f32(i) * 2.0, 1.0, 0.0), (0, 0, 0)) {
+      let _q = state.count.push(e)
+    }
+  }
+  // 5th push exceeds capacity 4 -> returns false cleanly
+  state.overflow_blocked = !state.nums.push(999)
+
+  // Mutate index 1 (20 -> 25), remove_swap index 0 (10 replaced by 40, len becomes 3)
+  state.nums.set(1, 25)
+  state.nums.remove_swap(0)
+
+  let sum = 0
+  for x in state.nums {
+    sum = sum + x
+  }
+  state.total = sum
+
+  // Iterate entity list and lift every orb by +1 on Y
+  for e in state.count {
+    let p = pos(e)
+    set_pos(e, (p.x, p.y + 1.0, p.z))
+  }
+
+  let first_orb = state.count.get(0)
+  let lifted = pos(first_orb).y > 1.5
+  state.nums.clear()
+  state.passed = state.overflow_blocked && state.total == 95 && state.nums.len() == 0 && state.count.len() == 4 && lifted
+}
+
+scenario check_lists {
+  seed: 9
+  ticks: 2
+  expect: [ always => state.passed ]
+}
+"##;
+    let game = compile_source(src, Some("lists.vsd")).expect("lists should compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "lists failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+#[test]
+fn dsl_v02_list_out_of_bounds_traps_cleanly() {
+    let src = r#"
+world { title: "BoundsFail" tick_hz: 60 }
+state {
+  xs: list<i32, 4> = []
+  @hud v: i32 = 0
+}
+on_tick(dt) {
+  state.v = state.xs.get(0)
+}
+scenario check_oob {
+  seed: 1
+  ticks: 2
+  expect: [ always => state.v >= 0 ]
+}
+"#;
+    let game = compile_source(src, Some("oob.vsd")).expect("oob test should compile");
+    let rep = verify_game(&game, 0);
+    assert_eq!(rep.verdict, "FAIL");
+    let err = rep.scenarios[0].error.as_ref().expect("expected bounds failure");
+    assert_eq!(err.code, "E_BOUNDS_EXCEEDED");
+}
+
+#[test]
+fn dsl_v02_rejects_impure_mutations_in_invariants() {
+    let src = r#"
+world { title: "ImpureInv" tick_hz: 60 }
+state { xs: list<i32, 4> = [] }
+invariant bad_inv {
+  state.xs.push(1)
+}
+"#;
+    let err = compile_source(src, Some("impure.vsd")).expect_err("impure list push in invariant must fail");
+    assert_eq!(err[0].code, "E_IMPURE_CONTRACT");
+}
+

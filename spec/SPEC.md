@@ -1,6 +1,6 @@
-# vsdbox DSL Compact Spec (`vsdbox spec` — v0.1)
+# vsdbox DSL Compact Spec (`vsdbox spec` — v0.2)
 
-> Note: Kept in concise English for minimal LLM token usage (~1,300 tokens).  
+> Note: Kept in concise English for minimal LLM token usage (~1,450 tokens).  
 > Run `vsdbox check file.vsd --json` (static + geometry) or `vsdbox verify file.vsd --json` (headless sim + contracts).
 
 ## Conventions
@@ -9,8 +9,10 @@
 - Comments: `// ...`
 
 ## Types
-- Primitives: `i32`, `f32`, `bool`, `str`, `vec3` `(x,y,z)`, `color` `"#rrggbb"`, `entity`.
-- Bounded collections & options: `opt<T>` (`some(v)` | `none`), `list<T, N>`, `enum`, `struct`.
+- Primitives: `i32`, `f32`, `bool`, `str`, `vec3` `(x,y,z)`, `color` `"#rrggbb"`, `entity`, `Hit`.
+- Bounded collections & options: `opt<T>` (`some(v)` | `none`), `list<T, N>` (in `state`, init `[]`, `T` in `i32|f32|bool|str|entity|vec3`, `N <= 1024`), `enum`, `struct`.
+- Numeric casts: `f32(x)`, `i32(x)`.
+- `Hit` fields (from `if let h = raycast(...)`): `h.entity: entity`, `h.dist: f32`, `h.point: vec3`, `h.normal: vec3`.
 
 ## 1. World
 ```vsd
@@ -64,6 +66,7 @@ camera overview { at: (15, 12, 15), look: (0, 1, 0), fov: 55 }
 state {
   @hud score: i32 = 0
   @hud status: str = "playing"
+  enemies: list<entity, 16> = []
 }
 
 fn clamp_hp(hp: i32, dmg: i32) -> i32
@@ -79,16 +82,17 @@ on_input(inp) { ... }             // inp.move (vec3), inp.look, inp.jump, inp.fi
 on_collide(a, b, impulse) { ... }
 on_trigger(zone, other) { ... }
 ```
-Loops must be statically bounded: `for i in 0..16 { ... }`.
+Loops must be statically bounded: `for i in 0..16 { ... }` or `for e in state.enemies { ... }`.  
+List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if full), `.get(i) -> T`, `.set(i, v)`, `.remove_swap(i)`, `.clear()` (out-of-bounds traps with `E_BOUNDS_EXCEEDED`).
 
 ## 5. Host Stdlib
-- Physics: `pos(e)`, `vel(e)`, `set_pos(e, v)`, `set_vel(e, v)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- World: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, tag)`, `raycast(orig, dir, dist) -> opt<Hit>`.
-- Math/RNG: `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dist`, `rand_f32()`, `rand_range(a, b)`.
+- Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
+- World: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`.
+- Math/RNG (deterministic `libm`): `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32()`, `rand_range(a, b)`.
 
 ## 6. Contracts, Scenarios & Fuzzing
 ```vsd
-invariant valid_score { state.score >= 0 }
+invariant valid_score { state.score >= 0 }  // must be pure (no state mutations / side effects)
 
 scenario smoke_win {
   seed: 42
@@ -116,3 +120,4 @@ Implicit invariants always checked: `no_nan_transforms`, `within_fuel_budget`, `
 2. Run `vsdbox check game.vsd --json` to fix syntax, types, and geometry warnings (`wt`, `gap`, `overlap`).
 3. Run `vsdbox verify game.vsd --json` to run scenarios, contracts, and fuzzing.
 4. Optionally inspect PNGs from `capture:` or `vsdbox render`. Repeat until `verdict == "PASS"`.
+
