@@ -1,0 +1,145 @@
+// Micro-game 01: Physics Vehicle Jump & Goal
+// Demonstrates: pipe-DSL vehicle mesh, wheel joints, rigid-body ramp, contracts & deterministic win scenario.
+
+world {
+  title: "Stunt Buggy Ramp"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-100..100, -15..80, -150..50]
+  sky: "day"
+  seed: 42
+  fuel_per_tick: 50000
+}
+
+// --- Geometry (pipe-DSL) ---
+part road_mesh = box(14.0, 0.5, 45.0)
+  | mat("#3a3f47", roughness=0.9)
+
+part ramp_mesh = box(10.0, 0.4, 12.0)
+  | rot(18, 0, 0)
+  | mat("#e09f3e", roughness=0.5)
+
+part finish_pad_mesh = box(16.0, 0.5, 22.0)
+  | mat("#2a9d8f", roughness=0.6)
+
+part chassis_mesh = box(2.0, 0.45, 3.8)
+  | bevel(vertical, 0.12, segs=4)
+  | add(box(1.5, 0.45, 1.4) | at(0, 0.4, 0.2))
+  | mat("#d62828", metallic=0.35, roughness=0.35)
+
+part wheel_mesh = cyl(0.42, 0.28, segs=24)
+  | rot(0, 0, 90)
+  | mat("#1f2421", roughness=0.85)
+
+part goal_zone_mesh = box(14.0, 3.0, 18.0)
+  | mat("#2ec4b6", opacity=0.25, emissive=0.4)
+
+// --- Prefabs ---
+prefab road_p     { mesh: road_mesh,       body: static, collider: box, friction: 0.9 }
+prefab ramp_p     { mesh: ramp_mesh,       body: static, collider: convex, friction: 0.85 }
+prefab pad_p      { mesh: finish_pad_mesh, body: static, collider: box, friction: 0.9 }
+prefab goal_p     { mesh: goal_zone_mesh,  body: static, collider: box, trigger: true }
+
+prefab chassis_p {
+  mesh: chassis_mesh
+  body: dynamic(mass=850.0)
+  collider: convex
+  friction: 0.4
+  restitution: 0.05
+  tags: ["vehicle"]
+}
+
+prefab wheel_p {
+  mesh: wheel_mesh
+  body: dynamic(mass=25.0)
+  collider: sphere
+  friction: 1.15
+  restitution: 0.05
+}
+
+// --- Scene layout ---
+entity start_road:  road_p    at (0, -0.25, -18.0)
+entity jump_ramp:   ramp_p    at (0, 1.75, -44.0)
+entity landing_pad: pad_p     at (0, -0.25, -72.0)
+entity goal_zone:   goal_p    at (0, 1.5, -72.0)
+
+entity car: chassis_p at (0, 0.9, 0.0)
+entity w_fl: wheel_p  at (-1.05, 0.45, -1.3)
+entity w_fr: wheel_p  at ( 1.05, 0.45, -1.3)
+entity w_rl: wheel_p  at (-1.05, 0.45,  1.3)
+entity w_rr: wheel_p  at ( 1.05, 0.45,  1.3)
+
+joint j_fl: wheel { chassis: car, wheel: w_fl, anchor: (-1.05, -0.35, -1.3), axis: (1,0,0), suspension_rest: 0.3, stiffness: 26000.0, damping: 3000.0, steerable: true,  driven: true }
+joint j_fr: wheel { chassis: car, wheel: w_fr, anchor: ( 1.05, -0.35, -1.3), axis: (1,0,0), suspension_rest: 0.3, stiffness: 26000.0, damping: 3000.0, steerable: true,  driven: true }
+joint j_rl: wheel { chassis: car, wheel: w_rl, anchor: (-1.05, -0.35,  1.3), axis: (1,0,0), suspension_rest: 0.3, stiffness: 26000.0, damping: 3000.0, steerable: false, driven: true }
+joint j_rr: wheel { chassis: car, wheel: w_rr, anchor: ( 1.05, -0.35,  1.3), axis: (1,0,0), suspension_rest: 0.3, stiffness: 26000.0, damping: 3000.0, steerable: false, driven: true }
+
+player driver {
+  mode: vehicle(target=car)
+  spawn: (0, 1.2, 0)
+}
+
+camera side_view { at: (24, 10, -45), look: (0, 2, -45), fov: 50 }
+
+// --- State & Logic ---
+state {
+  @hud speed_mps: f32 = 0.0
+  @hud status: str = "playing"
+}
+
+fn compute_torque(throttle: f32) -> f32
+  requires throttle >= -1.0 && throttle <= 1.0
+  ensures result >= -2200.0 && result <= 2200.0
+{
+  throttle * 2200.0
+}
+
+on_input(inp) {
+  let torque = compute_torque(clamp(inp.move.z, -1.0, 1.0))
+  let steer  = clamp(inp.move.x, -1.0, 1.0) * 28.0
+  set_wheel_drive(j_fl, torque, steer)
+  set_wheel_drive(j_fr, torque, steer)
+  set_wheel_drive(j_rl, torque, 0.0)
+  set_wheel_drive(j_rr, torque, 0.0)
+}
+
+on_tick(dt) {
+  state.speed_mps = len(vel(car))
+  if pos(car).y < -8.0 && state.status == "playing" {
+    state.status = "lost"
+  }
+}
+
+on_trigger(zone, other) {
+  if zone == goal_zone && other == car && state.status == "playing" {
+    state.status = "won"
+  }
+}
+
+// --- Contracts & Headless Verification ---
+invariant reasonable_speed {
+  state.speed_mps < 90.0
+}
+
+scenario full_throttle_jump {
+  seed: 42
+  ticks: 420
+  inputs: [
+    at 0..360 => { move: (0, 0, 1) }
+  ]
+  expect: [
+    within 420 => state.status == "won",
+    no_tunneling(car)
+  ]
+  capture: [
+    at 200 cam side_view -> "car_midair.png",
+    at 380 cam side_view -> "car_landed.png"
+  ]
+}
+
+fuzz steering_stability {
+  runs: 10
+  ticks: 240
+  actions: ["move"]
+  expect: [ always => all_invariants_hold ]
+}

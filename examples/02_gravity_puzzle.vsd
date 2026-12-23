@@ -1,0 +1,124 @@
+// Micro-game 02: Gravity Flip Physics Puzzle
+// Demonstrates: dynamic gravity toggling, pressure plate trigger, kinematic door, solvability scenario.
+
+world {
+  title: "Gravity Chamber"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-40..40, -10..30, -40..40]
+  sky: "studio"
+  seed: 7
+  fuel_per_tick: 40000
+}
+
+// --- Geometry ---
+part floor_mesh = box(16.0, 0.5, 24.0) | mat("#475569", roughness=0.8)
+part wall_mesh  = box(0.5, 8.0, 24.0)  | mat("#334155", roughness=0.85)
+part cube_mesh  = box(1.2, 1.2, 1.2)   | bevel(all, 0.08, segs=3) | mat("#f59e0b", metallic=0.2, roughness=0.4)
+part plate_mesh = box(2.0, 0.15, 2.0)  | mat("#ef4444", emissive=0.35)
+part door_mesh  = box(4.0, 4.5, 0.4)   | mat("#0ea5e9", metallic=0.6, roughness=0.25)
+part exit_mesh  = box(3.5, 3.0, 2.5)   | mat("#22c55e", opacity=0.3, emissive=0.4)
+
+// --- Prefabs ---
+prefab floor_p { mesh: floor_mesh, body: static, collider: box, friction: 0.8 }
+prefab wall_p  { mesh: wall_mesh,  body: static, collider: box }
+prefab cube_p  { mesh: cube_mesh,  body: dynamic(mass=15.0), collider: box, friction: 0.6, tags: ["weight"] }
+prefab plate_p { mesh: plate_mesh, body: static, collider: box, trigger: true }
+prefab door_p  { mesh: door_mesh,  body: kinematic, collider: box }
+prefab exit_p  { mesh: exit_mesh,  body: static, collider: box, trigger: true }
+
+// --- Chamber Layout ---
+entity floor:     floor_p at (0, -0.25, 0)
+entity ceiling:   floor_p at (0,  8.25, 0)
+entity wall_l:    wall_p  at (-8.25, 4.0, 0)
+entity wall_r:    wall_p  at ( 8.25, 4.0, 0)
+
+entity heavy_box: cube_p  at (0, 1.0, -2.0)
+// Pressure plate mounted on the CEILING: player must flip gravity so the cube rises and presses it!
+entity ceil_plate: plate_p at (0, 7.85, -2.0)
+entity exit_door:  door_p  at (0, 2.25, -8.0)
+entity exit_zone:  exit_p  at (0, 1.5, -10.5)
+
+player solver {
+  mode: fps
+  spawn: (0, 1.1, 6.0)
+  speed: 6.0
+  jump: 6.0
+  height: 1.8
+  radius: 0.35
+}
+
+camera room_cam { at: (6.5, 5.5, 9.5), look: (0, 3.5, -4.0), fov: 60 }
+
+// --- State & Logic ---
+state {
+  @hud gravity_up: bool = false
+  @hud door_open: bool = false
+  @hud status: str = "playing"
+  flip_cooldown: f32 = 0.0
+  plate_pressed_this_tick: bool = false
+}
+
+fn next_gravity_y(is_up: bool) -> f32
+  ensures result == 9.81 || result == -9.81
+{
+  if is_up { 9.81 } else { -9.81 }
+}
+
+on_input(inp) {
+  if inp.use && state.flip_cooldown <= 0.0 {
+    state.gravity_up = !state.gravity_up
+    set_gravity((0.0, next_gravity_y(state.gravity_up), 0.0))
+    state.flip_cooldown = 0.5
+  }
+}
+
+on_trigger(zone, other) {
+  if zone == ceil_plate && has_tag(other, "weight") {
+    state.plate_pressed_this_tick = true
+  }
+  if zone == exit_zone && other == solver && state.door_open {
+    state.status = "won"
+  }
+}
+
+on_tick(dt) {
+  if state.flip_cooldown > 0.0 {
+    state.flip_cooldown = max(0.0, state.flip_cooldown - dt)
+  }
+  if state.plate_pressed_this_tick {
+    state.door_open = true
+  }
+  state.plate_pressed_this_tick = false
+
+  // Slide door upward smoothly when unlocked
+  let p = pos(exit_door)
+  let target_y = if state.door_open { 6.2 } else { 2.25 }
+  let new_y = p.y + clamp(target_y - p.y, -4.0 * dt, 4.0 * dt)
+  set_pos(exit_door, (p.x, new_y, p.z))
+}
+
+// --- Contracts & Solvability Proof via Headless Simulation ---
+invariant box_stays_inside_chamber {
+  let bp = pos(heavy_box)
+  bp.y >= -0.5 && bp.y <= 8.5
+}
+
+scenario prove_puzzle_solvable {
+  seed: 7
+  ticks: 360
+  inputs: [
+    at 10..12   => { use: true },             // flip gravity up -> cube hits ceiling plate -> door opens
+    at 120..122 => { use: true },             // flip gravity back down
+    at 160..340 => { move: (0, 0, 1) }        // walk forward through open door into exit_zone
+  ]
+  expect: [
+    within 120 => state.door_open == true,
+    within 360 => state.status == "won",
+    no_tunneling(heavy_box)
+  ]
+  capture: [
+    at 90  cam room_cam -> "gravity_flipped.png",
+    at 300 cam room_cam -> "door_open_exit.png"
+  ]
+}

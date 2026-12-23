@@ -1,0 +1,118 @@
+# vsdbox DSL Compact Spec (`vsdbox spec` — v0.1)
+
+> Note: Kept in concise English for minimal LLM token usage (~1,300 tokens).  
+> Run `vsdbox check file.vsd --json` (static + geometry) or `vsdbox verify file.vsd --json` (headless sim + contracts).
+
+## Conventions
+- Right-handed Y-up (`+X` right, `+Y` up, `-Z` forward). Units: meters, kg, seconds, degrees.
+- Deterministic & total: no `null` (use `opt<T>`), no unbounded `while`, no recursion, fixed timestep.
+- Comments: `// ...`
+
+## Types
+- Primitives: `i32`, `f32`, `bool`, `str`, `vec3` `(x,y,z)`, `color` `"#rrggbb"`, `entity`.
+- Bounded collections & options: `opt<T>` (`some(v)` | `none`), `list<T, N>`, `enum`, `struct`.
+
+## 1. World
+```vsd
+world {
+  title: "My Mode"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60                     // 30 | 60 | 120
+  bounds: [-150..150, -20..150, -150..150]
+  sky: "day"                      // "day" | "sunset" | "night" | "studio"
+  seed: 42
+  fuel_per_tick: 50000
+}
+```
+
+## 2. Geometry (`part`, pipe-DSL)
+Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`.  
+Pipe ops (`|`): `at(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)`, `cut(p)`, `intersect(p)`, `join(p)`, `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0)`.
+```vsd
+part block = box(2, 1, 2) | bevel(all, 0.05, segs=3) | mat("#3b82f6", roughness=0.4)
+```
+Static checks automatically report: `wt` (watertight), `vol`, `bbox`, `gap` warnings (`<0.02m` near-misses), and initial overlaps.
+
+## 3. Prefabs, Entities, Joints, Player, Camera
+```vsd
+prefab crate {
+  mesh: block
+  body: dynamic(mass=20.0)        // static | dynamic(mass=...) | kinematic
+  collider: box                   // auto | box | sphere | capsule | convex | trimesh
+  trigger: false                  // true => sensor only, fires on_trigger
+  friction: 0.7
+  restitution: 0.1
+  tags: ["movable"]
+  fields: { hp: i32 = 100 }
+}
+entity c1: crate at (0, 2, -5) rot (0, 45, 0)
+
+joint j1: wheel {                 // fixed | hinge | ball | slider | wheel
+  chassis: car, wheel: w_fl, anchor: (-1, -0.2, -1.2), axis: (1, 0, 0),
+  suspension_rest: 0.3, stiffness: 25000.0, damping: 3000.0, steerable: true, driven: true
+}
+
+player hero {
+  mode: fps                       // fps | tps | vehicle(target=car)
+  spawn: (0, 1.2, 0), speed: 7.0, jump: 6.5, height: 1.8, radius: 0.35
+}
+camera overview { at: (15, 12, 15), look: (0, 1, 0), fov: 55 }
+```
+
+## 4. State, Functions & Events
+```vsd
+state {
+  @hud score: i32 = 0
+  @hud status: str = "playing"
+}
+
+fn clamp_hp(hp: i32, dmg: i32) -> i32
+  requires dmg >= 0 && hp >= 0
+  ensures result >= 0 && result <= hp
+{
+  if hp - dmg < 0 { 0 } else { hp - dmg }
+}
+
+on_init { ... }
+on_tick(dt) { ... }               // fixed dt = 1.0 / tick_hz
+on_input(inp) { ... }             // inp.move (vec3), inp.look, inp.jump, inp.fire, inp.use, inp.alt
+on_collide(a, b, impulse) { ... }
+on_trigger(zone, other) { ... }
+```
+Loops must be statically bounded: `for i in 0..16 { ... }`.
+
+## 5. Host Stdlib
+- Physics: `pos(e)`, `vel(e)`, `set_pos(e, v)`, `set_vel(e, v)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
+- World: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, tag)`, `raycast(orig, dir, dist) -> opt<Hit>`.
+- Math/RNG: `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dist`, `rand_f32()`, `rand_range(a, b)`.
+
+## 6. Contracts, Scenarios & Fuzzing
+```vsd
+invariant valid_score { state.score >= 0 }
+
+scenario smoke_win {
+  seed: 42
+  ticks: 480
+  inputs: [ at 0..300 => { move: (0, 0, 1) } ]
+  expect: [
+    within 480 => state.status == "won",
+    always => pos(hero).y > -5.0,
+    no_tunneling(hero)
+  ]
+  capture: [ at 120 cam overview -> "mid.png" ]
+}
+
+fuzz random_play {
+  runs: 10
+  ticks: 240
+  actions: ["move", "jump", "use", "fire"]
+  expect: [ always => all_invariants_hold ]
+}
+```
+Implicit invariants always checked: `no_nan_transforms`, `within_fuel_budget`, `no_initial_penetration`.
+
+## Agent Loop
+1. Write/edit `.vsd`.
+2. Run `vsdbox check game.vsd --json` to fix syntax, types, and geometry warnings (`wt`, `gap`, `overlap`).
+3. Run `vsdbox verify game.vsd --json` to run scenarios, contracts, and fuzzing.
+4. Optionally inspect PNGs from `capture:` or `vsdbox render`. Repeat until `verdict == "PASS"`.

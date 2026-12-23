@@ -1,0 +1,21 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Build artifacts & headless renders
+/dist/
+/out/
+*.wasm
+*.glb
+*.png
+*.gif
+*.y4m
+*.mp4
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

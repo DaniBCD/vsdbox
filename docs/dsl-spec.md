@@ -1,0 +1,350 @@
+# Especificación del Lenguaje Unificado `vsdbox` (`.vsd`) — v0.1
+
+> **Versión:** 0.1-draft  
+> **Extensión de archivo:** `.vsd`  
+> **Target de compilación:** WebAssembly determinista (`wasm32`, ABI `vsdbox-abi-v1`) + geometría GLB/colliders
+
+---
+
+## 1. Filosofía de Diseño
+
+El lenguaje `.vsd` está diseñado específicamente para ser **escrito, depurado y verificado de forma autónoma por agentes de IA**, no para maximizar azúcar sintáctico humano. Sus cinco principios rectores son:
+
+1. **Unificado (Geometría + Física + Lógica + Contratos):** Un único archivo `.vsd` (o módulo multi-archivo con `import`) describe los modelos 3D procedurales, los colliders, la física continua, el estado de juego, las reglas reactivas y los contratos de verificación.
+2. **Compacto en tokens:** Toda la especificación operativa (`spec/SPEC.md`) cabe en ~1.500 tokens para entrar en el contexto de cualquier agente sin degradar el razonamiento.
+3. **Determinista por construcción:** Sin acceso a reloj de pared, sin hilos, sin entropía externa, sin iteración sobre mapas con orden aleatorio. El mismo `.vsd` + misma semilla + mismos inputs produce el mismo hash de estado bit a bit.
+4. **Total y seguro (sin `null` ni bucles infinitos):** No existen punteros ni `null` (se usa `opt<T>`), las colecciones tienen capacidad máxima estática (`list<T, N>`), los bucles están acotados y el runtime WASM impone presupuesto de *fuel* por tick.
+5. **Verificable en 2 capas:**
+   - **Capa 1 (Estática):** tipos, totalidad, límites de recursos y checks geométricos/espaciales al estilo `Bndrwe/bob` (`WT`, `gap`, `bbox`, `overlap`).
+   - **Capa 2 (Dinámica headless):** contratos `requires`, `ensures`, `invariant`, bloques `scenario` y `fuzz` ejecutados en simulación física determinista a >500x velocidad real.
+
+---
+
+## 2. Convenciones Base
+
+- **Sistema de coordenadas:** Mano derecha, **Y-up** (`+X` derecha, `+Y` arriba, `-Z` adelante).
+- **Unidades físicas (SI):** distancias en metros (`m`), masa en kilogramos (`kg`), tiempo en segundos (`s`), ángulos de usuario en grados (`deg`).
+- **Comentarios:** `// comentario de línea`.
+- **Identificadores:** `[a-zA-Z_][a-zA-Z0-9_]*`.
+
+---
+
+## 3. Sistema de Tipos
+
+### 3.1 Tipos primitivos y geométricos
+
+| Tipo | Descripción | Notas de determinismo |
+|---|---|---|
+| `i32` | Entero con signo de 32 bits | Overflow atrapado (trap en verificación) o explícito con `wrapping_add` |
+| `f32` | Coma flotante determinista de 32 bits | Operaciones trascendentes vía `libm` determinista; `NaN`/`Inf` disparan fallo de invariante |
+| `bool` | Booleano (`true` / `false`) | — |
+| `str` | Cadena inmutable (máx. 256 bytes en estado) | Solo para tags, nombres y mensajes HUD |
+| `vec3` | Vector `(f32, f32, f32)` | Soporta `+`, `-`, `* f32`, `.x`, `.y`, `.z`, `len()`, `norm()`, `dot()`, `cross()`, `dist()` |
+| `color` | Color sRGB `"#rrggbb"` o `(r, g, b)` | Valores `[0.0..1.0]` |
+| `entity` | Handle tipado de una instancia física/escena | Válido solo si existe; `opt<entity>` para referencias opcionales |
+
+### 3.2 Tipos compuestos y acotados
+
+- `opt<T>`: valor opcional (`some(v)` | `none`), desempaquetado seguro con `if let x = expr { ... }`.
+- `list<T, N>`: lista de tamaño máximo estático `N` (ej. `list<entity, 64>`). Evita asignaciones sin cota en memoria WASM.
+- `enum Name { A, B, C }`: enumeraciones algebraicas simples.
+- `struct Name { field: Type, ... }`: registros por valor.
+
+---
+
+## 4. Bloques de Nivel Superior
+
+Un archivo `.vsd` se compone de los siguientes bloques declarativos:
+
+### 4.1 `world` — Configuración global del mundo
+
+```vsd
+world {
+  title: "Nombre del modo"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60                      // paso fijo obligatorio (30, 60 o 120)
+  bounds: [-150..150, -20..150, -150..150]
+  sky: "day"                       // "day" | "sunset" | "night" | "studio"
+  seed: 42
+  fuel_per_tick: 50000             // límite máximo de instrucciones WASM por tick
+}
+```
+
+### 4.2 `part` — Sub-lenguaje de Geometría 3D Procedural (Pipe-DSL)
+
+Inspirado directamente en `Bndrwe/bob` (Sculta-Pipe), permite al agente construir meshes 3D limpios encadenando operaciones con `|`:
+
+```vsd
+part chassis = box(2.2, 0.5, 4.2)
+  | bevel(vertical, 0.12, segs=4)
+  | cut(box(1.6, 0.35, 1.5) | at(0, 0.25, -0.3))
+  | mat("#d93829", metallic=0.4, roughness=0.35)
+
+part wheel_mesh = cyl(0.42, 0.28, segs=24)
+  | rot(0, 0, 90)
+  | mat("#222222", roughness=0.85)
+```
+
+**Primitivas v0.1:**
+- `box(w, h, d)` — Caja centrada en origen.
+- `cyl(r, h, segs=24)` — Cilindro a lo largo del eje Y.
+- `sphere(r, segs=24)` — Esfera centrada en origen.
+- `cone(r, h, segs=24)` — Cono con base en `-h/2` y punta en `+h/2`.
+- `plane(w, d)` — Plano estático (solo válido para colliders estáticos/suelos).
+
+**Operaciones pipe (`|`):**
+- Transformaciones: `at(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`.
+- Booleanas y composición: `add(part)`, `cut(part)`, `intersect(part)`, `join(part)` (fusión rápida sin booleana), `mirror(x|y|z)`, `array(n, step=(dx, dy, dz))`.
+- Detalle: `bevel(all|vertical|top|bottom, r, segs=4)`, `inset(face, border, depth=...)`.
+- Material PBR: `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0)`.
+
+**Checks geométricos automáticos (Capa 1):**
+Cada `part` evaluado reporta automáticamente en JSON:
+- `WT` (`ok` / `leak`): si el sólido es cerrado (*watertight*) y *manifold*.
+- `vol` y `bbox`: volumen y caja envolvente `[min..max]`.
+- `gap_warnings`: aviso si dos sub-partes en un `join` o prefab casi se tocan (`0 < gap < 0.02 m`) sin estar unidas (detecta piezas flotantes).
+- `collider_fit`: error si el collider elegido degenera (volumen <= 0 o escala inválida).
+
+### 4.3 `prefab` y `entity` — Física, Colliders e Instancias
+
+```vsd
+prefab crate {
+  mesh: crate_part
+  body: dynamic(mass=25.0)         // static | dynamic(mass=...) | kinematic
+  collider: box                    // auto | box | sphere | capsule | convex | trimesh
+  friction: 0.7
+  restitution: 0.1
+  linear_damping: 0.05
+  angular_damping: 0.1
+  tags: ["movable", "crate"]
+  fields: { hp: i32 = 100 }
+}
+
+entity box_1: crate at (4, 1.5, -8) rot (0, 15, 0)
+```
+
+**Zonas sensoras (`trigger`):**
+Un prefab con `trigger: true` no genera respuesta de colisión física, pero dispara `on_trigger(zone, other)`.
+
+### 4.4 `joint` — Articulaciones y Vehículos
+
+```vsd
+joint wheel_fl: wheel {
+  chassis: car_body
+  wheel: fl_wheel
+  anchor: (-1.1, -0.25, -1.4)
+  axis: (1, 0, 0)
+  suspension_rest: 0.35
+  stiffness: 28000.0
+  damping: 3200.0
+  steerable: true
+  driven: true
+}
+```
+Tipos de joint v0.1: `fixed`, `hinge`, `ball`, `slider`, `wheel`.
+
+### 4.5 `player` y `camera`
+
+```vsd
+player hero {
+  mode: fps                        // fps | tps | vehicle(target=car_body)
+  spawn: (0, 1.2, 0)
+  speed: 7.0
+  jump: 6.8
+  height: 1.8
+  radius: 0.35
+}
+
+camera overview {
+  at: (18, 14, 18)
+  look: (0, 1, 0)
+  fov: 55
+}
+```
+Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`.
+
+---
+
+## 5. Estado y Lógica Reactiva
+
+### 5.1 `state` — Estado global observable
+
+```vsd
+state {
+  @hud score: i32 = 0
+  @hud time_left: f32 = 60.0
+  @hud status: str = "playing"     // "playing" | "won" | "lost"
+  gravity_flipped: bool = false
+}
+```
+El atributo `@hud` muestra automáticamente el valor en el HUD mínimo del cliente Desktop y lo incluye en la telemetría JSON del simulador.
+
+### 5.2 Eventos del ciclo de vida
+
+- `on_init { ... }` — Ejecutado una vez en el tick `0`.
+- `on_tick(dt) { ... }` — Ejecutado cada tick fijo (`dt = 1.0 / tick_hz`).
+- `on_input(inp) { ... }` — Recibe `inp.move: vec3` (WASD normalizado), `inp.look: (f32, f32)`, `inp.jump: bool`, `inp.fire: bool`, `inp.use: bool`, `inp.alt: bool`.
+- `on_collide(a, b, impulse) { ... }` — Disparado al colisionar dos entidades con impulso escalar `impulse: f32`.
+- `on_trigger(zone, other) { ... }` — Disparado cuando `other` entra/permanece en la zona sensora `zone`.
+
+### 5.3 Funciones puras y acciones físicas
+
+**Bucles acotados (obligatorio para totalidad):**
+```vsd
+for i in 0..16 {
+  // N debe ser constante en tiempo de compilación o <= capacidad de list<T, N>
+}
+```
+No existe `while` sin cota; si se necesita iteración condicional se escribe `for _ in 0..MAX { if cond { break } }`.
+
+**API estándar de host (`std`):**
+- Física: `pos(e)`, `vel(e)`, `set_pos(e, v)`, `set_vel(e, v)`, `apply_force(e, f)`, `apply_impulse(e, imp)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
+- Escena: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>`.
+- Utilidades deterministas: `rand_f32() -> f32`, `rand_range(a, b) -> f32`, `clamp(x, lo, hi)`, `abs(x)`, `min(a, b)`, `max(a, b)`.
+
+---
+
+## 6. Contratos y Verificación (`requires`, `ensures`, `invariant`, `scenario`, `fuzz`)
+
+Este es el núcleo diferenciador de `vsdbox`.
+
+### 6.1 Contratos en funciones (`requires` / `ensures`)
+
+```vsd
+fn apply_damage(current: i32, dmg: i32) -> i32
+  requires dmg >= 0 && current >= 0
+  ensures result >= 0 && result <= current
+{
+  let next = current - dmg
+  if next < 0 { 0 } else { next }
+}
+```
+- **Capa 1 (Estática):** Verifica tipos de las cláusulas y que `requires`/`ensures` sean expresiones puras sin efectos secundarios.
+- **Capa 2 (Dinámica):** El compilador inyecta checks al entrar y salir de la función en WASM. Si alguna llamada durante `scenario` o `fuzz` viola un contrato, la simulación se detiene y reporta la línea exacta, los argumentos y el tick.
+
+### 6.2 Invariantes globales (`invariant`)
+
+Se evalúan **automáticamente al final de cada tick** durante `vsdbox verify`:
+
+```vsd
+invariant score_non_negative {
+  state.score >= 0
+}
+
+invariant player_inside_world {
+  let p = pos(hero)
+  p.y > -10.0 && p.y < 100.0
+}
+```
+Además, el motor incluye **3 invariantes implícitas siempre activas**:
+1. `no_nan_transforms`: ninguna entidad tiene posición/rotación/velocidad `NaN` o `Inf`.
+2. `within_fuel_budget`: ningún tick excede `world.fuel_per_tick`.
+3. `no_initial_penetration`: al finalizar `on_init`, ningún cuerpo dinámico penetra más de `0.05 m` en otro sólido.
+
+### 6.3 Escenarios deterministas (`scenario`) y Fuzzing (`fuzz`)
+
+```vsd
+scenario win_by_driving {
+  seed: 42
+  ticks: 480
+  inputs: [
+    at 0..360 => { move: (0, 0, 1) }          // acelerar hacia adelante
+  ]
+  expect: [
+    within 480 => state.status == "won",
+    always => vel(car_body).len() < 80.0,
+    no_tunneling(car_body)
+  ]
+  capture: [
+    at 180 cam overview -> "mid_jump.png",
+    at 400 cam overview -> "finish.png"
+  ]
+}
+
+fuzz stability_check {
+  runs: 15
+  ticks: 300
+  actions: ["move", "jump", "use", "fire"]
+  expect: [
+    always => all_invariants_hold
+  ]
+}
+```
+
+---
+
+## 7. ABI WASM Determinista (`vsdbox-abi-v1`)
+
+El compilador `vsdbox-dsl` traduce el código lógico y los contratos a un módulo WebAssembly estándar con:
+- **Memoria lineal acotada:** máximo 16 MiB por defecto (configurable).
+- **Exports requeridos del módulo guest:**
+  - `vsd_init() -> i32`
+  - `vsd_tick(dt_ms: i32) -> i32`
+  - `vsd_input(ptr: i32) -> i32`
+  - `vsd_collide(a: u32, b: u32, impulse: f32) -> i32`
+  - `vsd_trigger(zone: u32, other: u32) -> i32`
+  - `vsd_check_invariants() -> i32` (devuelve `0` si OK o el ID del invariante violado)
+- **Imports del host (`env`):** funciones puras/deterministas de consulta y comandos encolados (los comandos de spawn/fuerzas se aplican en orden canónico al cierre del tick).
+- **Fuel metering:** `Wasmtime` recarga `world.fuel_per_tick` antes de cada callback; si llega a 0, el tick aborta con error `E_FUEL_EXCEEDED`.
+
+---
+
+## 8. Formato de Diagnósticos JSON (Feedback para Agentes)
+
+La salida de `vsdbox verify game.vsd --json` es compacta y estructurada para que un agente pueda autocorregirse en 1–2 iteraciones:
+
+```json
+{
+  "verdict": "FAIL",
+  "compile_ms": 14,
+  "sim_ms": 182,
+  "geometry": [
+    { "part": "chassis", "wt": "ok", "vol": 4.12, "bbox": [[-1.1,-0.25,-2.1], [1.1,0.25,2.1]] },
+    { "part": "ramp", "wt": "ok", "warnings": ["gap 0.014m between 'ramp' and 'ground'; lower ramp by 0.014m"] }
+  ],
+  "scenarios": [
+    {
+      "name": "win_by_driving",
+      "status": "FAIL",
+      "tick": 243,
+      "seed": 42,
+      "error": {
+        "code": "E_INVARIANT_FAILED",
+        "invariant": "player_inside_world",
+        "file": "01_physics_car.vsd",
+        "line": 88,
+        "details": "pos(car_body).y = -10.42 (< -10.0) after exiting ramp at speed 19.3 m/s",
+        "fix_hint": "Increase ramp angle or move goal_platform closer on -Z axis (current gap: 14.0m)"
+      }
+    }
+  ],
+  "fuzz": { "runs": 15, "passed": 15, "max_fuel_used": 4120 }
+}
+```
+
+---
+
+## 9. Gramática Formal Resumida (EBNF v0.1)
+
+```ebnf
+Program      := TopDecl*
+TopDecl      := WorldDecl | PartDecl | PrefabDecl | EntityDecl | JointDecl
+              | PlayerDecl | CameraDecl | StateDecl | EnumDecl | StructDecl
+              | FnDecl | InvariantDecl | EventDecl | ScenarioDecl | FuzzDecl
+
+PartDecl     := "part" Ident "=" PipeExpr
+PipeExpr     := PrimExpr ( "|" PipeOp )*
+PrimExpr     := Ident "(" ArgList? ")"
+PipeOp       := Ident "(" ArgList? ")"
+
+FnDecl       := "fn" Ident "(" ParamList? ")" ( "->" Type )?
+                ( "requires" Expr )? ( "ensures" Expr )? Block
+
+InvariantDecl:= "invariant" Ident Block
+EventDecl    := ( "on_init" | "on_tick" "(" Ident ")" | "on_input" "(" Ident ")"
+                | "on_collide" "(" Ident "," Ident "," Ident ")"
+                | "on_trigger" "(" Ident "," Ident ")" ) Block
+
+Stmt         := LetStmt | AssignStmt | IfStmt | ForStmt | ReturnStmt | BreakStmt | Expr
+ForStmt      := "for" Ident "in" IntLit ".." IntLit Block
+```

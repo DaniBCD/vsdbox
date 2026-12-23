@@ -1,0 +1,131 @@
+// Micro-game 03: Physics Arena FPS
+// Demonstrates: FPS player, physical projectile spawning, moving target drones, collision damage & win loop.
+
+world {
+  title: "Drone Arena"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-60..60, -10..40, -60..60]
+  sky: "sunset"
+  seed: 101
+  fuel_per_tick: 50000
+}
+
+// --- Geometry ---
+part arena_floor = box(36.0, 0.5, 36.0) | mat("#1e293b", roughness=0.85)
+part cover_block = box(3.0, 1.8, 1.0)   | bevel(all, 0.08, segs=3) | mat("#64748b", roughness=0.7)
+part drone_mesh  = sphere(0.65, segs=20)
+  | add(cyl(0.85, 0.14, segs=20))
+  | mat("#e11d48", metallic=0.5, roughness=0.3, emissive=0.2)
+part bolt_mesh   = sphere(0.18, segs=12) | mat("#38bdf8", emissive=0.9)
+
+// --- Prefabs ---
+prefab floor_p { mesh: arena_floor, body: static, collider: box, friction: 0.9 }
+prefab cover_p { mesh: cover_block, body: static, collider: box }
+
+prefab drone_p {
+  mesh: drone_mesh
+  body: kinematic
+  collider: sphere
+  tags: ["enemy"]
+  fields: { hp: i32 = 2 }
+}
+
+prefab bolt_p {
+  mesh: bolt_mesh
+  body: dynamic(mass=0.5)
+  collider: sphere
+  restitution: 0.4
+  tags: ["projectile"]
+}
+
+// --- Arena Layout ---
+entity ground:  floor_p at (0, -0.25, 0)
+entity cover_l: cover_p at (-5.0, 0.9, -4.0)
+entity cover_r: cover_p at ( 5.0, 0.9, -4.0)
+
+entity drone_1: drone_p at (-3.5, 1.6, -11.0)
+entity drone_2: drone_p at ( 0.0, 1.6, -12.0)
+entity drone_3: drone_p at ( 3.5, 1.6, -11.0)
+
+player shooter {
+  mode: fps
+  spawn: (0, 1.1, 8.0)
+  speed: 7.5
+  jump: 6.5
+  height: 1.8
+  radius: 0.35
+}
+
+camera arena_cam { at: (16, 12, 16), look: (0, 1.5, -5), fov: 55 }
+
+// --- State & Logic ---
+state {
+  @hud remaining_drones: i32 = 3
+  @hud score: i32 = 0
+  @hud status: str = "playing"
+  fire_cd: f32 = 0.0
+  t_elapsed: f32 = 0.0
+}
+
+fn dec_non_neg(v: i32) -> i32
+  requires v >= 0
+  ensures result >= 0 && result <= v
+{
+  if v > 0 { v - 1 } else { 0 }
+}
+
+on_input(inp) {
+  if inp.fire && state.fire_cd <= 0.0 && state.status == "playing" {
+    let origin = pos(shooter) + (0.0, 0.5, -0.9)
+    if let b = spawn(bolt_p, origin, (0, 0, 0)) {
+      set_vel(b, (0.0, 1.2, -32.0))
+      state.fire_cd = 0.25
+    }
+  }
+}
+
+on_collide(a, b, impulse) {
+  if has_tag(a, "projectile") && has_tag(b, "enemy") {
+    despawn(a)
+    despawn(b)
+    state.remaining_drones = dec_non_neg(state.remaining_drones)
+    state.score = state.score + 100
+    if state.remaining_drones == 0 {
+      state.status = "won"
+    }
+  }
+}
+
+on_tick(dt) {
+  state.t_elapsed = state.t_elapsed + dt
+  if state.fire_cd > 0.0 {
+    state.fire_cd = max(0.0, state.fire_cd - dt)
+  }
+}
+
+// --- Contracts & Verification ---
+invariant consistent_score_and_drones {
+  state.remaining_drones >= 0 && state.remaining_drones <= 3 && state.score >= 0
+}
+
+scenario clear_center_drone {
+  seed: 101
+  ticks: 120
+  inputs: [
+    at 5..8 => { fire: true }
+  ]
+  expect: [
+    within 120 => state.score >= 100 && state.remaining_drones == 2
+  ]
+  capture: [
+    at 20 cam arena_cam -> "shot_in_flight.png"
+  ]
+}
+
+fuzz arena_fuzz {
+  runs: 10
+  ticks: 180
+  actions: ["move", "jump", "fire"]
+  expect: [ always => all_invariants_hold ]
+}
