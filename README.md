@@ -4,13 +4,13 @@
 
 Inspirado en la filosofía de verificación por contratos de **Rattle** (Anthropic) y el bucle ultrarrápido de modelado + checks geométricos de **`Bndrwe/bob`**, `vsdbox` cierra el hueco entre los agentes de código y los motores de videojuegos 3D:
 
-- **Un único DSL unificado (`.vsd`)** que cabe en ~1.300 tokens (`vsdbox spec`): geometría 3D procedural (*pipe-DSL*), materiales PBR, colliders, física continua, entidades, cámaras, reglas reactivas y contratos `requires`/`ensures`.
+- **Un único DSL unificado (`.vsd` v0.2)** que cabe en ~1.500 tokens (`vsdbox spec`): geometría 3D procedural (*pipe-DSL* con CSG exacto `cut`/`intersect`, `torus`, `extrude`, `revolve`, `tube`), multi-material PBR con 9 texturas procedurales, `body: decorative`, `player { mesh }`, luces puntuales (`light`), matemáticas deterministas (`libm`), `raycast()`, listas acotadas (`list<T, N>`) y contratos `requires`/`ensures`/`invariant`.
 - **Verificación en 2 capas + Inspección visual sin GPU:**
-  1. *Compilación estática (`vsdbox check`):* `< 1 ms` — tipado estricto, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos (`WT`, `vol`, `bbox`, `gap`) y exportación GLB 2.0.
-  2. *Simulación headless determinista (`vsdbox verify`):* **235x–439x tiempo real** (hasta **26.355 ticks/s**) en **Rapier3D (`enhanced-determinism`) + Wasmtime**, validando contratos, `scenario` y `fuzz` con hash de estado bit a bit.
-  3. *Renders headless en CPU (`vsdbox render`):* PNG 800×450 en **~65 ms** sin GPU/Vulkan/X11.
-- **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + certificado de verificación e integridad en ~15–36 KB, jugables directamente sin compilador.
-- **Cliente Desktop nativo en Bevy 0.20 (`vsdbox play --watch`):** ventana PBR nativa con *hot-reload*, cámaras FPS/TPS/vehículo y HUD en vivo.
+  1. *Compilación estática (`vsdbox check`):* `< 1–8 ms` — tipado estricto, pureza en invariantes, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos (`WT`, `vol`, `bbox`, `gap`) y exportación GLB 2.0 multi-material.
+  2. *Simulación headless determinista (`vsdbox verify`):* **167x–500x tiempo real** (hasta **30.000 ticks/s**) en **Rapier3D (`enhanced-determinism`) + Wasmtime**, validando contratos, `scenario` y `fuzz` con hash de estado bit a bit.
+  3. *Renders headless en CPU (`vsdbox render`):* PNG 800×450 con sombras direccionales PCF, luces puntuales, reflejos Fresnel, texturas triplanares PBR y *bloom* emisivo **sin GPU/Vulkan/X11**.
+- **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + certificado de verificación e integridad, jugables directamente sin compilador.
+- **Desktop Launcher & Player nativo en Bevy 0.20 (`vsdbox play`):** biblioteca persistente de juegos y mods (`~/.vsdbox/library.json`), creación de nuevos mods, verificación/empaquetado in-app, menú de pausa, apuntado FPS y *hot-reload* (`--watch`).
 - **Dev/Agent-first:** instalador de una línea, servidor **MCP** (`vsdbox mcp`) y `skills/vsdbox/SKILL.md`.
 
 ---
@@ -31,47 +31,130 @@ El instalador descarga el binario precompilado (o compila con `cargo` como fallb
 
 ---
 
+## Cliente Desktop Launcher y Biblioteca de Mods
+
+`vsdbox-client` es una aplicación de escritorio nativa (Bevy 0.20) que incluye una **biblioteca persistente de juegos y mods**, verificación/empaquetado integrado y reproductor 3D con *hot-reload*.
+
+### Requisitos (si compilas desde código fuente en Linux)
+En Ubuntu/Debian, instala las librerías de desarrollo de X11 antes de compilar `vsdbox-client`:
+```bash
+sudo apt-get install -y libx11-dev pkg-config
+```
+
+### Cómo arrancar el Launcher
+
+**Desde el binario instalado (o tras compilar en release):**
+```bash
+# Compilar ambos binarios (CLI + Launcher Desktop)
+cargo build --release --bin vsdbox --bin vsdbox-client
+
+# Opción A: Abrir el Launcher (Biblioteca de juegos y mods)
+./target/release/vsdbox play
+
+# Opción B: Ejecutar el Launcher directamente
+./target/release/vsdbox-client
+```
+
+**Desde código fuente en modo desarrollo:**
+```bash
+# Compila el cliente la primera vez
+cargo build --bin vsdbox-client
+
+# Abrir el Launcher
+cargo run --bin vsdbox -- play
+```
+
+**Lanzar un juego o cartucho directamente (saltándose el menú inicial):**
+```bash
+# Jugar el shooter táctico estilo Counter-Strike con hot-reload al guardar
+cargo run --bin vsdbox -- play examples/07_cs_dust_tactical.vsd --watch
+
+# Jugar el endless runner cyberpunk
+cargo run --bin vsdbox -- play examples/06_neon_horizon_endless.vsd --watch
+
+# Jugar un cartucho verificado .vsdpkg
+cargo run --bin vsdbox -- play out/car.vsdpkg
+```
+> Al abrir un archivo directamente desde CLI, también se añade automáticamente a tu biblioteca.
+
+### Qué puedes hacer dentro del Launcher
+- **Biblioteca persistente:** se guarda automáticamente en `~/.vsdbox/library.json` (Windows: `%USERPROFILE%\.vsdbox\library.json`). La primera vez auto-descubre los 7 ejemplos de `examples/` y cualquier archivo en `~/.vsdbox/mods/`.
+- **`+ Add Game / Mod` (`A`):** añade un archivo `.vsd`, un cartucho `.vsdpkg` o una carpeta completa escribiendo su ruta (o haciendo click en los archivos detectados en disco).
+- **`+ New Mod` (`N`):** crea un nuevo mod funcional desde plantilla en `~/.vsdbox/mods/<nombre>.vsd`, lo compila, lo verifica en `PASS` y lo añade a la biblioteca.
+- **`Scan examples/`:** vuelve a escanear la carpeta `examples/` para incorporar juegos nuevos.
+- **Panel inspector (al seleccionar un juego):**
+  - **`PLAY` (`Enter`):** inicia el juego en la misma ventana.
+  - **`VERIFY`:** ejecuta la verificación estática + simulación headless (Capa 1 + Capa 2) y actualiza el badge (`PASS` / `FAIL`) con el resumen de escenarios y *fuzzing*.
+  - **`PACK .vsdpkg`:** empaqueta un `.vsd` verificado como cartucho `.vsdpkg` junto al archivo original y lo registra en la biblioteca.
+  - **`REMOVE`:** quita la entrada de la biblioteca (sin borrar el archivo del disco).
+
+### Controles
+
+**En el Launcher (Biblioteca):**
+
+| Tecla / Acción | Función |
+|---|---|
+| `↑` / `↓` o Click | Seleccionar juego / mod |
+| `Enter` o botón `PLAY` | Iniciar el juego seleccionado |
+| `A` | Abrir modal para añadir archivo o carpeta |
+| `N` | Abrir modal para crear un nuevo mod |
+| `ESC` | Cerrar modal abierto |
+
+**Dentro del juego:**
+
+| Tecla / Acción | Función |
+|---|---|
+| `WASD` / Flechas | Moverse |
+| `Space` | Saltar |
+| `F` o Clic Izquierdo | Disparar |
+| Clic Derecho + Arrastrar (o `←`/`→`) | Apuntar / girar cámara en FPS |
+| `E` | Usar / Interactuar / Desactivar C4 |
+| `Q` | Acción alternativa / Cambiar de arma |
+| `C` | Cambiar entre cámaras definidas en el `.vsd` |
+| `R` | Reiniciar la partida |
+| `ESC` | Menú de pausa (`Resume`, `Restart`, `Switch Camera`, `Back to Library`, `Quit`) |
+
+---
+
 ## Benchmarks reales (`--release`)
 
 Resultados reproducibles (`python3 bench/run_bench.py`, mediana de 3 corridas en `Linux x86_64`, ver [`bench/RESULTS.md`](bench/RESULTS.md)):
 
 | Micro-juego | Líneas | Partes (WT) | WASM | `.vsdpkg` | Compilación | Sim Headless | Ticks totales | Velocidad (60 Hz) | Render 800×450 PNG | Determinista |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| [`01_physics_car`](examples/01_physics_car.vsd) | 145 | 6/6 | 1001 B | 19.9 KB | <1 ms | 107 ms | 2820 | **439.3x** (26.3k t/s) | 66.7 ms | Sí |
-| [`02_gravity_puzzle`](examples/02_gravity_puzzle.vsd) | 124 | 6/6 | 1180 B | 15.0 KB | <1 ms | 16 ms | 360 | **375.0x** (22.5k t/s) | 62.4 ms | Sí |
-| [`03_arena_fps`](examples/03_arena_fps.vsd) | 131 | 4/4 | 1079 B | 36.4 KB | <1 ms | 107 ms | 1920 | **299.1x** (17.9k t/s) | 64.1 ms | Sí |
-| [`04_platformer_parkour`](examples/04_platformer_parkour.vsd) | 112 | 5/5 | 1111 B | 16.0 KB | <1 ms | 94 ms | 2240 | **397.2x** (23.8k t/s) | 62.7 ms | Sí |
-| [`05_demolition_bowling`](examples/05_demolition_bowling.vsd) | 126 | 5/5 | 1282 B | 30.5 KB | <1 ms | 119 ms | 1680 | **235.3x** (14.1k t/s) | 64.9 ms | Sí |
+| [`01_physics_car`](examples/01_physics_car.vsd) | 145 | 6/6 | 1118 B | 21.8 KB | 0.0 ms | 117.0 ms | 2820 | **401.7x** (24103 t/s) | 128.2 ms | Sí |
+| [`02_gravity_puzzle`](examples/02_gravity_puzzle.vsd) | 124 | 6/6 | 1302 B | 16.6 KB | 0.0 ms | 12.0 ms | 360 | **500.0x** (30000 t/s) | 153.3 ms | Sí |
+| [`03_arena_fps`](examples/03_arena_fps.vsd) | 131 | 4/4 | 1201 B | 38.6 KB | 0.0 ms | 98.0 ms | 1920 | **326.5x** (19592 t/s) | 151.4 ms | Sí |
+| [`04_platformer_parkour`](examples/04_platformer_parkour.vsd) | 112 | 5/5 | 1228 B | 17.6 KB | 0.0 ms | 97.0 ms | 2240 | **384.9x** (23093 t/s) | 124.6 ms | Sí |
+| [`05_demolition_bowling`](examples/05_demolition_bowling.vsd) | 126 | 5/5 | 1404 B | 32.7 KB | 0.0 ms | 118.0 ms | 1680 | **237.3x** (14237 t/s) | 143.2 ms | Sí |
+| [`06_neon_horizon_endless`](examples/06_neon_horizon_endless.vsd) | 432 | 11/11 | 4537 B | 272.2 KB | 5.0 ms | 292.0 ms | 3180 | **181.5x** (10890 t/s) | 417.9 ms | Sí |
+| [`07_cs_dust_tactical`](examples/07_cs_dust_tactical.vsd) | 548 | 14/14 | 6462 B | 161.4 KB | 8.0 ms | 281.0 ms | 2820 | **167.3x** (10036 t/s) | 416.6 ms | Sí |
 
-Para evaluar entregas de agentes externos sobre las 5 tareas estandarizadas (rúbrica automática de 100 puntos), consulta [`bench/AGENT_BENCH.md`](bench/AGENT_BENCH.md) y ejecuta:
+Para evaluar entregas de agentes externos sobre la rúbrica automática de 100 puntos, consulta [`bench/AGENT_BENCH.md`](bench/AGENT_BENCH.md) y ejecuta:
 ```bash
 python3 bench/eval_agent.py path/to/agent_submission.vsd
 ```
 
 ---
 
-## Uso desde código fuente
+## Uso CLI desde código fuente
 
 ```bash
-# 1. Leer la especificación compacta (~1.3k tokens)
+# 1. Leer la especificación compacta (~1.5k tokens)
 cargo run --bin vsdbox -- spec
 
-# 2. Verificar un modo y capturar PNGs headless
-cargo run --bin vsdbox -- verify examples/01_physics_car.vsd --capture-dir out/
+# 2. Verificar un modo y capturar PNGs headless (sombras + PBR + bloom sin GPU)
+cargo run --bin vsdbox -- verify examples/07_cs_dust_tactical.vsd --capture-dir out/
 
 # 3. Empaquetar como cartucho verificado .vsdpkg e inspeccionarlo
 cargo run --bin vsdbox -- pack examples/01_physics_car.vsd --out out/car.vsdpkg
 cargo run --bin vsdbox -- inspect out/car.vsdpkg
 
-# 4. Jugar (.vsd con hot-reload o .vsdpkg precompilado) en el cliente Desktop Bevy
-cargo build --bin vsdbox-client
-cargo run --bin vsdbox -- play examples/01_physics_car.vsd --watch
-cargo run --bin vsdbox -- play out/car.vsdpkg
-
-# 5. Ejecutar toda la suite de tests
+# 4. Ejecutar toda la suite de tests
 cargo test --workspace --exclude vsdbox-client
+cargo test -p vsdbox-client
 
-# 6. Arrancar el servidor MCP por stdio
+# 5. Arrancar el servidor MCP por stdio
 cargo run --quiet --bin vsdbox -- mcp
 ```
 
@@ -82,12 +165,13 @@ cargo run --quiet --bin vsdbox -- mcp
 | Crate / Directorio | Responsabilidad |
 |---|---|
 | [`crates/vsdbox-abi`](crates/vsdbox-abi) | ABI determinista (`vsdbox-abi-v1`), layout de memoria WASM y reportes JSON |
-| [`crates/vsdbox-geom`](crates/vsdbox-geom) | Motor geométrico *pipe-DSL*, checks `WT`/`vol`/`bbox`/`gap` y exportación GLB 2.0 |
-| [`crates/vsdbox-dsl`](crates/vsdbox-dsl) | Lexer, parser, analizador estático, compilador **WASM** y empaquetador **`.vsdpkg`** |
-| [`crates/vsdbox-vm`](crates/vsdbox-vm) | Sandbox **Wasmtime** con *fuel metering* y `cranelift_nan_canonicalization` |
-| [`crates/vsdbox-sim`](crates/vsdbox-sim) | Simulador headless **Rapier3D (`enhanced-determinism`)**, `LiveSession`, `scenario` y `fuzz` |
-| [`crates/vsdbox-render`](crates/vsdbox-render) | Rasterizador 3D PBR determinista en CPU (cero GPU) -> PNG |
-| [`crates/vsdbox-client`](crates/vsdbox-client) | Cliente Desktop nativo en **Bevy 0.20** (`.vsd` con *hot-reload* + `.vsdpkg`) |
+| [`crates/vsdbox-geom`](crates/vsdbox-geom) | Motor geométrico *pipe-DSL*, CSG exacto (`cut`/`intersect`), primitivas (`torus`, `extrude`, `revolve`, `tube`), multi-material, checks `WT`/`vol`/`bbox`/`gap` y exportación GLB 2.0 |
+| [`crates/vsdbox-dsl`](crates/vsdbox-dsl) | Lexer, parser, analizador estático, compilador **WASM** (v0.2) y empaquetador **`.vsdpkg`** |
+| [`crates/vsdbox-vm`](crates/vsdbox-vm) | Sandbox **Wasmtime** con *fuel metering*, `cranelift_nan_canonicalization` y `libm` determinista |
+| [`crates/vsdbox-sim`](crates/vsdbox-sim) | Simulador headless **Rapier3D (`enhanced-determinism`)**, `raycast()`, `LiveSession`, `scenario` y `fuzz` |
+| [`crates/vsdbox-render`](crates/vsdbox-render) | Rasterizador 3D PBR determinista en CPU (cero GPU): sombras PCF, luces puntuales, texturas triplanares y *bloom* -> PNG |
+| [`crates/vsdbox-client`](crates/vsdbox-client) | Desktop Launcher, Biblioteca persistente de Mods y reproductor 3D nativo en **Bevy 0.20** |
 | [`crates/vsdbox-cli`](crates/vsdbox-cli) | Binario `vsdbox` (`spec`, `check`, `verify`, `render`, `pack`, `inspect`, `play`, `mcp`) |
-| [`tools/`](tools/) & [`bench/`](bench/) | Instaladores `install.sh`/`install.ps1`, benchmark de motor y evaluador de agentes |
-| [`docs/`](docs/) & [`spec/SPEC.md`](spec/SPEC.md) | Estudio de viabilidad, arquitectura, especificación `.vsd` v0.1 y spec compacta |
+| [`tools/`](tools/) & [`bench/`](bench/) | Instaladores `install.sh`/`install.ps1`, benchmark de motor (7 juegos) y evaluador de agentes |
+| [`docs/`](docs/) & [`spec/SPEC.md`](spec/SPEC.md) | Estudio de viabilidad, arquitectura, especificación `.vsd` v0.2 y spec compacta |
+
