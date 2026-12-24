@@ -6,11 +6,15 @@ prefab h3_junco_p { mesh: h3_junco_m, body: static, collider: convex, friction: 
 part h3_junco_b_m = cyl(0.29, 0.32, segs=20) | mat("#ebc984", roughness=0.78)
 prefab h3_junco_b_p { mesh: h3_junco_b_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
 
+group campo_3 {
+  entity pieza_3_1: h3_agua1_p at (-1.98, 0.013, -0.55) rot (0.0, 0.0, 0.0)
+  entity pieza_3_2: h3_junco_p at (-2.3, 0.16, -3.05) rot (0.0, 0.0, 0.0)
+  entity pieza_3_3: h3_junco_b_p at (-3.6, 0.16, -3.66) rot (0.0, 0.0, 0.0)
+}
+
 fn hoyo_3() {
   preparar("La laguna", 2, 2.7, -6.2)
-  if let e = spawn(h3_agua1_p, (-1.98, 0.013, -0.55), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
-  if let e = spawn(h3_junco_p, (-2.3, 0.16, -3.05), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
-  if let e = spawn(h3_junco_b_p, (-3.6, 0.16, -3.66), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  load_group(campo_3)
 }
 
 fn agua_3(x: f32, z: f32) -> bool {
