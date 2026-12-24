@@ -1,0 +1,31 @@
+name: Costa Nueve benchmark
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'examples/08_costa_nueve/**'
+      - 'bench/run_bench.py'
+      - '.github/workflows/costa-nueve-benchmark.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release --bin vsdbox
+      - name: Verify and benchmark Costa Nueve
+        run: |
+          python3 bench/run_bench.py --example 08_costa_nueve --output-dir "$RUNNER_TEMP/costa-nueve"
+          cat "$RUNNER_TEMP/costa-nueve/RESULTS.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: costa-nueve-benchmark
+          path: ${{ runner.temp }}/costa-nueve
