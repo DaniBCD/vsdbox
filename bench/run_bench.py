@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reproducible release-mode engine & verification benchmark for vsdbox.
 
-Measures across all 5 reference micro-games:
+Measures across the reference micro-games:
   - Layer 1 compile time (ms) & WASM size (bytes)
   - Layer 2 headless Rapier3D + Wasmtime simulation time, ticks/sec, and realtime multiplier (Xx)
-  - Zero-GPU CPU 800x450 PNG render time (ms)
+  - End-to-end CPU 800x450 PNG command time (ms, including compile and replay)
   - Self-contained .vsdpkg cartridge size (bytes)
   - Bit-for-bit determinism across runs (state_hash)
 
@@ -13,12 +13,13 @@ Outputs:
   - bench/RESULTS.md
 """
 
+import argparse
 import json
 import os
 import platform
+import re
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -32,8 +33,30 @@ EXAMPLES = [
     ("05_demolition_bowling", "examples/05_demolition_bowling.vsd", "demo_cam", 60),
     ("06_neon_horizon_endless", "examples/06_neon_horizon_endless.vsd", "chase_cam", 35),
     ("07_cs_dust_tactical", "examples/07_cs_dust_tactical.vsd", "mid_overview_cam", 14),
+    ("08_costa_nueve", "examples/08_costa_nueve/main.vsd", "postal", 386),
 ]
 RUNS = 3
+IMPORT_LINE = re.compile(r'^\s*import\s+"([^"\n]+)"\s*(?://.*)?$', re.MULTILINE)
+
+
+def read_example_sources(entry):
+    """Read each source once for the benchmark's source and fuzz counts."""
+    sources = {}
+
+    def visit(path):
+        path = path.resolve(strict=True)
+        if path in sources:
+            return
+        source = path.read_text(encoding="utf-8")
+        sources[path] = source
+        for imported in IMPORT_LINE.findall(source):
+            dep = path.parent / imported
+            if not dep.is_file() and not dep.suffix:
+                dep = dep.with_suffix(".vsd")
+            visit(dep)
+
+    visit(entry)
+    return list(sources.values())
 
 
 def run_cmd(args):
@@ -46,6 +69,16 @@ def run_cmd(args):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--example", choices=[row[0] for row in EXAMPLES])
+    parser.add_argument("--output-dir", type=Path, help="Output directory for results.json and RESULTS.md")
+    args = parser.parse_args()
+    if args.example and not args.output_dir:
+        parser.error("--example requires --output-dir to avoid replacing the full results")
+    output_dir = args.output_dir or ROOT / "bench"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    selection = [row for row in EXAMPLES if not args.example or row[0] == args.example]
+
     bin_path = ROOT / "target" / "release" / ("vsdbox.exe" if os.name == "nt" else "vsdbox")
     if not bin_path.exists():
         print("==> Building release binary `vsdbox`...")
@@ -56,11 +89,12 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="vsdbox_bench_") as tmpdir:
         tmp = Path(tmpdir)
-        for name, rel_path, cam, render_tick in EXAMPLES:
+        for name, rel_path, cam, render_tick in selection:
             vsd_path = ROOT / rel_path
-            src = vsd_path.read_text(encoding="utf-8")
-            lines = len(src.splitlines())
-            words = len(src.split())
+            sources = read_example_sources(vsd_path)
+            lines = sum(len(src.splitlines()) for src in sources)
+            words = sum(len(src.split()) for src in sources)
+            fuzz_ticks = sum(count_fuzz_ticks(src) for src in sources)
 
             compile_times = []
             sim_times = []
@@ -84,13 +118,7 @@ def main():
                 watertight_ok = sum(1 for g in rep["geometry"] if g["wt"] == "ok")
 
                 sc_ticks = sum(s["ticks_run"] for s in rep["scenarios"])
-                # Estimate fuzz ticks from scenario/fuzz metadata
-                fz_ticks = 0
-                for fz in rep["fuzz"]:
-                    # Each fuzz run executes its configured ticks (read from source or default 200)
-                    fz_ticks += fz["runs"] * 200
-                # Exact tick count from parsing `ticks:` inside fuzz blocks if present
-                total_ticks = sc_ticks + count_fuzz_ticks(src)
+                total_ticks = sc_ticks + fuzz_ticks
 
                 sc_hash = ",".join(s["state_hash"] for s in rep["scenarios"])
                 hashes.add(sc_hash)
@@ -102,6 +130,9 @@ def main():
                     "--out", str(png_out),
                 ])
                 render_times.append(r_ms)
+
+            if len(hashes) != 1:
+                raise RuntimeError(f"{name} produced different scenario state hashes across runs")
 
             pkg_out = tmp / f"{name}.vsdpkg"
             run_cmd([str(bin_path), "pack", rel_path, "--out", str(pkg_out)])
@@ -142,9 +173,9 @@ def main():
         "examples": rows,
     }
 
-    (ROOT / "bench" / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    write_markdown(summary, ROOT / "bench" / "RESULTS.md")
-    print("Wrote bench/results.json and bench/RESULTS.md")
+    (output_dir / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    write_markdown(summary, output_dir / "RESULTS.md")
+    print(f"Wrote {output_dir / 'results.json'} and {output_dir / 'RESULTS.md'}")
 
 
 def count_fuzz_ticks(src: str) -> int:
@@ -186,9 +217,9 @@ def write_markdown(summary: dict, out_path: Path):
         "",
         f"- **Platform:** `{summary['platform']}` ({summary['cpu_count']} logical CPUs)",
         f"- **Build:** `cargo build --release --bin vsdbox` (binary size: **{summary['vsdbox_release_binary_kb']:.1f} KB**)",
-        f"- **Method:** Median of {summary['runs_per_example']} runs per micro-game; determinism verified by identical `state_hash` across all runs.",
+        f"- **Method:** Median of {summary['runs_per_example']} runs per micro-game; determinism checked via the scenario `state_hash` across runs. The PNG command time includes compile and replay as well as rendering.",
         "",
-        "| Micro-game | Lines | Parts (WT) | WASM | `.vsdpkg` | Compile | Sim Headless | Total Ticks | Speedup (60 Hz) | Render 800×450 PNG | Deterministic |",
+        "| Micro-game | Lines | Parts (WT) | WASM | `.vsdpkg` | Compile | Sim Headless | Total Ticks | Speedup (60 Hz) | PNG command 800×450 | Deterministic |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
     for r in summary["examples"]:
