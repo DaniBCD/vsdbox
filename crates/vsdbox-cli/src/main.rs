@@ -520,13 +520,14 @@ fn run_inspect(file: PathBuf, json: bool) -> ExitCode {
 }
 
 fn run_play(file: Option<PathBuf>, watch: bool) -> ExitCode {
-    // Look for sibling `vsdbox-client` binary next to current executable, or on PATH.
+    let client_bin_name = format!("vsdbox-client{}", std::env::consts::EXE_SUFFIX);
+    // Look for sibling `vsdbox-client` (`.exe` on Windows) next to current executable, or on PATH.
     let sibling = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("vsdbox-client")));
+        .and_then(|p| p.parent().map(|d| d.join(&client_bin_name)));
     let bin = sibling
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("vsdbox-client"));
+        .unwrap_or_else(|| PathBuf::from(&client_bin_name));
 
     let mut cmd = Command::new(&bin);
     if let Some(f) = file {
