@@ -1,0 +1,17 @@
+// 05 | Eslalon de boyas | Par 2
+part h5_boya_a_m = cyl(0.59, 0.65, segs=20) | mat("#f1b86e", roughness=0.78)
+prefab h5_boya_a_p { mesh: h5_boya_a_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+part h5_boya_b_m = cyl(0.69, 0.75, segs=20) | mat("#ed8b67", roughness=0.78)
+prefab h5_boya_b_p { mesh: h5_boya_b_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+part h5_boya_c_m = cyl(0.64, 0.59, segs=20) | mat("#f1b86e", roughness=0.78)
+prefab h5_boya_c_p { mesh: h5_boya_c_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+part h5_boya_d_m = cyl(0.45, 0.55, segs=20) | mat("#ed8b67", roughness=0.78)
+prefab h5_boya_d_p { mesh: h5_boya_d_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+
+fn hoyo_5() {
+  preparar("Eslalon de boyas", 2, 1.7, -7.0)
+  if let e = spawn(h5_boya_a_p, (-0.4, 0.31, 3), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h5_boya_b_p, (2, 0.36, 0.1), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h5_boya_c_p, (-1.82, 0.29, -2.75), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h5_boya_d_p, (0.15, 0.26, -4.05), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}

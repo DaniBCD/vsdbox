@@ -1,0 +1,20 @@
+// 02 | La loma | Par 2
+part h2_subida_m = box(6.6, 0.2, 2.8) | mat("#91bc70", roughness=0.78)
+prefab h2_subida_p { mesh: h2_subida_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h2_mesa_m = box(6.6, 0.43, 2.2) | mat("#91bc70", roughness=0.78)
+prefab h2_mesa_p { mesh: h2_mesa_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h2_bajada_m = box(6.6, 0.2, 2.8) | mat("#91bc70", roughness=0.78)
+prefab h2_bajada_p { mesh: h2_bajada_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h2_bordillo_l_m = box(0.26, 0.32, 6) | bevel(all, 0.07, segs=2) | mat("#ddaa71", roughness=0.78)
+prefab h2_bordillo_l_p { mesh: h2_bordillo_l_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h2_bordillo_r_m = box(0.26, 0.32, 6) | bevel(all, 0.07, segs=2) | mat("#ddaa71", roughness=0.78)
+prefab h2_bordillo_r_p { mesh: h2_bordillo_r_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+
+fn hoyo_2() {
+  preparar("La loma", 2, 0.0, -6.8)
+  if let e = spawn(h2_subida_p, (0.0, 0.14, 1.6), (9, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h2_mesa_p, (0.0, 0.215, -0.87), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h2_bajada_p, (0.0, 0.14, -3.34), (-9, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h2_bordillo_l_p, (-3.66, 0.16, -0.9), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h2_bordillo_r_p, (3.66, 0.16, -0.9), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}

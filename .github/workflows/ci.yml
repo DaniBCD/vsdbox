@@ -15,13 +15,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run headless tests (abi, geom, dsl, vm, sim, render, cli)
         run: cargo test --workspace --exclude vsdbox-client
-      - name: Verify all 5 reference micro-games and render captures
+      - name: Verify reference micro-games and render captures
         run: |
           cargo run --bin vsdbox -- verify examples/01_physics_car.vsd --capture-dir /tmp/ci_caps
           cargo run --bin vsdbox -- verify examples/02_gravity_puzzle.vsd --capture-dir /tmp/ci_caps
           cargo run --bin vsdbox -- verify examples/03_arena_fps.vsd --capture-dir /tmp/ci_caps
           cargo run --bin vsdbox -- verify examples/04_platformer_parkour.vsd --capture-dir /tmp/ci_caps
           cargo run --bin vsdbox -- verify examples/05_demolition_bowling.vsd --capture-dir /tmp/ci_caps
+          cargo run --bin vsdbox -- verify examples/08_costa_nueve/main.vsd --capture-dir /tmp/ci_caps/costa_nueve
+          test -f /tmp/ci_caps/costa_nueve/09-faro.png
           ls -la /tmp/ci_caps/*.png
       - name: Check Bevy desktop client compiles
         run: |

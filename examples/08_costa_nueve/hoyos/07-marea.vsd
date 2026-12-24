@@ -1,0 +1,17 @@
+// 07 | Marea viva | Par 2
+part h7_flotador_m = cyl(0.65, 0.52, segs=20) | mat("#ff9865", roughness=0.78)
+prefab h7_flotador_p { mesh: h7_flotador_m, body: kinematic, collider: convex, friction: 0.06, restitution: 0.77 }
+part h7_muelle_l_m = box(0.54, 0.34, 2.33) | bevel(all, 0.07, segs=2) | mat("#76a6a8", roughness=0.78)
+prefab h7_muelle_l_p { mesh: h7_muelle_l_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h7_muelle_r_m = box(0.54, 0.34, 2.33) | bevel(all, 0.07, segs=2) | mat("#76a6a8", roughness=0.78)
+prefab h7_muelle_r_p { mesh: h7_muelle_r_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+
+fn hoyo_7() {
+  preparar("Marea viva", 2, 0.2, -6.8)
+  if let moving = spawn(h7_flotador_p, (0.0, 0.26, -0.25), (0.0, 0.0, 0.0)) {
+    state.piezas.push(moving)
+    state.boya = state.piezas.len() - 1
+  }
+  if let e = spawn(h7_muelle_l_p, (-3.77, 0.17, -0.24), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h7_muelle_r_p, (3.77, 0.17, -0.24), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}

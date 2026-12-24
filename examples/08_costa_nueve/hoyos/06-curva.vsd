@@ -1,0 +1,14 @@
+// 06 | La curva | Par 3
+part h6_muro_a_m = box(5.4, 0.56, 0.43) | bevel(all, 0.07, segs=2) | mat("#80bbb1", roughness=0.78)
+prefab h6_muro_a_p { mesh: h6_muro_a_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h6_muro_b_m = box(5.4, 0.56, 0.43) | bevel(all, 0.07, segs=2) | mat("#80bbb1", roughness=0.78)
+prefab h6_muro_b_p { mesh: h6_muro_b_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h6_muro_c_m = box(0.4, 0.53, 4) | bevel(all, 0.07, segs=2) | mat("#609c9b", roughness=0.78)
+prefab h6_muro_c_p { mesh: h6_muro_c_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+
+fn hoyo_6() {
+  preparar("La curva", 3, -3.5, -6.1)
+  if let e = spawn(h6_muro_a_p, (2.48, 0.28, 1.5), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h6_muro_b_p, (-2.55, 0.28, -2.9), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h6_muro_c_p, (4.4, 0.265, -0.9), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}

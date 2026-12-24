@@ -1,0 +1,17 @@
+// 09 | Último faro | Par 3
+part h9_zig_a_m = box(5.95, 0.55, 0.47) | bevel(all, 0.07, segs=2) | mat("#80bbb1", roughness=0.78)
+prefab h9_zig_a_p { mesh: h9_zig_a_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h9_zig_b_m = box(5.95, 0.55, 0.47) | bevel(all, 0.07, segs=2) | mat("#80bbb1", roughness=0.78)
+prefab h9_zig_b_p { mesh: h9_zig_b_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h9_zig_c_m = box(4.5, 0.56, 0.42) | bevel(all, 0.07, segs=2) | mat("#80bbb1", roughness=0.78)
+prefab h9_zig_c_p { mesh: h9_zig_c_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h9_faro_m = cone(0.49, 1.90, segs=12) | at(0, 0.95, 0) | mat("#f5e9be") | join(cyl(0.48, 0.20, segs=12) | at(0, 1.40, 0) | mat("#e87f66")) | join(cyl(0.32, 0.36, segs=12) | at(0, 1.98, 0) | mat("#ffe297", emissive=0.70)) | join(cone(0.45, 0.36, segs=12) | at(0, 2.34, 0) | mat("#174d59"))
+prefab h9_faro_p { mesh: h9_faro_m, body: decorative }
+
+fn hoyo_9() {
+  preparar("Último faro", 3, 2.75, -6.68)
+  if let e = spawn(h9_zig_a_p, (-2.05, 0.27, 2.8), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h9_zig_b_p, (2.15, 0.27, -0.7), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h9_zig_c_p, (-3.03, 0.28, -4.15), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h9_faro_p, (4.95, 0.0, -7.36), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}

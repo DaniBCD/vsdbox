@@ -1,0 +1,81 @@
+// Piezas comunes. El campo y la cámara no cambian de sitio: cada hoyo carga sus piezas aquí.
+part sea_m = box(130.0, 0.1, 130.0) | mat("#26778a", roughness=0.82)
+part island_m = box(14.4, 0.7, 21.6) | bevel(vertical, 0.62, segs=4) | mat("#dfbd8b", roughness=0.9)
+part green_m = box(11.0, 0.45, 18.0) | mat("#39895e", roughness=0.95, pattern="checker", scale=0.46)
+part band_m = box(11.34, 0.28, 18.34) | mat("#153d43", roughness=0.75)
+part edge_short_m = box(11.50, 0.42, 0.27) | bevel(all, 0.07, segs=2) | mat("#e1c49b", roughness=0.75)
+part edge_long_m = box(0.27, 0.42, 18.00) | bevel(all, 0.07, segs=2) | mat("#e1c49b", roughness=0.75)
+part bollard_m = cyl(0.24, 0.63, segs=12) | mat("#194c53", roughness=0.65)
+part rock_m = sphere(0.70, segs=10) | scale(1.15, 0.61, 0.82) | mat("#878d77", roughness=0.9)
+part leaf_m = sphere(0.55, segs=10) | scale(0.8, 1.35, 0.8) | mat("#2f6452", roughness=0.9)
+part tee_m = cyl(0.55, 0.016, segs=28) | mat("#c4e3a8", roughness=0.85)
+part ball_m = sphere(0.18, segs=20) | mat("#fff5d7", roughness=0.32)
+part guide_m = sphere(0.085, segs=10) | scale(1.0, 0.28, 1.0) | mat("#ffe082", emissive=0.22)
+part rim_m = cyl(0.44, 0.025, segs=28) | mat("#f0d8a1", roughness=0.8)
+part drain_m = cyl(0.325, 0.022, segs=28) | mat("#102d38", roughness=0.96)
+part mast_m = cyl(0.036, 1.60, segs=12) | mat("#fff1c9", roughness=0.4) | at(0, 0.80, 0)
+part flag_m = extrude([(0, 0), (0.82, 0), (0, 0.48)], 0.034) | rot(90, 0, 0) | at(0, 1.60, 0) | mat("#ff775d", roughness=0.75)
+part marker_m = cyl(0.105, 0.055, segs=12) | mat("#ffc367", emissive=0.12)
+
+prefab sea_p { mesh: sea_m, body: decorative }
+prefab island_p { mesh: island_m, body: decorative }
+prefab band_p { mesh: band_m, body: decorative }
+prefab green_p { mesh: green_m, body: static, collider: box, friction: 0.26, restitution: 0.08 }
+prefab edge_short_p { mesh: edge_short_m, body: static, collider: box, friction: 0.08, restitution: 0.73 }
+prefab edge_long_p { mesh: edge_long_m, body: static, collider: box, friction: 0.08, restitution: 0.73 }
+prefab bollard_p { mesh: bollard_m, body: decorative }
+prefab rock_p { mesh: rock_m, body: decorative }
+prefab leaf_p { mesh: leaf_m, body: decorative }
+prefab tee_p { mesh: tee_m, body: decorative }
+prefab ball_p { mesh: ball_m, body: dynamic(mass=0.05), collider: sphere, friction: 0.29, restitution: 0.32, linear_damping: 0.34, angular_damping: 0.28 }
+prefab guide_p { mesh: guide_m, body: decorative }
+prefab rim_p { mesh: rim_m, body: decorative }
+prefab drain_p { mesh: drain_m, body: decorative }
+prefab mast_p { mesh: mast_m, body: decorative }
+prefab flag_p { mesh: flag_m, body: decorative }
+prefab marker_p { mesh: marker_m, body: decorative }
+
+entity sea: sea_p at (0, -0.92, 0)
+entity island: island_p at (0, -0.52, 0)
+entity band: band_p at (0, -0.24, 0)
+entity green: green_p at (0, -0.225, 0)
+entity rail_n: edge_short_p at (0, 0.18, -9.10)
+entity rail_s: edge_short_p at (0, 0.18, 9.10)
+entity rail_w: edge_long_p at (-5.63, 0.18, 0)
+entity rail_e: edge_long_p at (5.63, 0.18, 0)
+entity nw: bollard_p at (-5.69, 0.24, -9.16)
+entity ne: bollard_p at (5.69, 0.24, -9.16)
+entity sw: bollard_p at (-5.69, 0.24, 9.16)
+entity se: bollard_p at (5.69, 0.24, 9.16)
+entity rock_nw: rock_p at (-6.32, -0.04, -8.45)
+entity rock_se: rock_p at (6.39, 0.02, 7.97)
+entity rock_ne: rock_p at (6.38, -0.05, -6.40)
+entity shrub_1: leaf_p at (-6.42, 0.05, 6.55)
+entity shrub_2: leaf_p at (-6.38, -0.1, 7.2)
+entity shrub_3: leaf_p at (6.36, 0.1, -7.45)
+entity shrub_4: leaf_p at (-6.39, 0.13, -7.43)
+entity tee: tee_p at (0, 0.008, 7.0)
+entity bola: ball_p at (0, 0.205, 7.0)
+entity g1: guide_p at (0, -4.0, 0)
+entity g2: guide_p at (0, -4.0, 0)
+entity g3: guide_p at (0, -4.0, 0)
+entity g4: guide_p at (0, -4.0, 0)
+entity aro: rim_p at (0, 0.020, -6.2)
+entity copa: drain_p at (0, 0.032, -6.2)
+entity poste: mast_p at (0.36, 0.0, -6.46)
+entity bandera: flag_p at (0.36, 0.0, -6.46)
+
+// Espuma y balizas: solo decoración, fuera del área de juego.
+part foam_m = box(2.8, 0.018, 0.037) | mat("#85c9c4", roughness=0.9)
+part foam_s = box(1.25, 0.018, 0.029) | mat("#85c9c4", roughness=0.9)
+prefab foam_p { mesh: foam_m, body: decorative }
+prefab foam_s_p { mesh: foam_s, body: decorative }
+entity foam_a: foam_p at (-9.0, -0.857, 1.1) rot (0, 105, 0)
+entity foam_b: foam_s_p at (-9.6, -0.857, 2.7) rot (0, 105, 0)
+entity foam_c: foam_p at (9.3, -0.857, -3.7) rot (0, 100, 0)
+entity foam_d: foam_s_p at (10.0, -0.857, -5.0) rot (0, 100, 0)
+entity foam_e: foam_p at (-0.4, -0.857, -12.4) rot (0, 9, 0)
+entity foam_f: foam_s_p at (-2.4, -0.857, -13.0) rot (0, 9, 0)
+entity foam_g: foam_p at (4.7, -0.857, 12.2) rot (0, -8, 0)
+entity baliza_l: marker_p at (-1.0, 0.028, 7.0)
+entity baliza_r: marker_p at (1.0, 0.028, 7.0)
