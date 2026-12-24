@@ -3,6 +3,13 @@ use crate::lexer::Span;
 #[derive(Debug, Clone)]
 pub struct Program {
     pub items: Vec<TopItem>,
+    pub item_files: Vec<Option<String>>,
+}
+
+impl Program {
+    pub fn file_for_item(&self, idx: usize) -> Option<&str> {
+        self.item_files.get(idx).and_then(|f| f.as_deref())
+    }
 }
 
 #[derive(Debug, Clone)]
