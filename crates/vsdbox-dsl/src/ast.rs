@@ -7,6 +7,7 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub enum TopItem {
+    Import(ImportDecl),
     World(WorldDecl),
     Part(PartDecl),
     Prefab(PrefabDecl),
@@ -21,6 +22,12 @@ pub enum TopItem {
     Event(EventDecl),
     Scenario(ScenarioDecl),
     Fuzz(FuzzDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

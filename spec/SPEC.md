@@ -6,6 +6,7 @@
 ## Conventions
 - Right-handed Y-up (`+X` right, `+Y` up, `-Z` forward). Units: meters, kg, seconds, degrees.
 - Deterministic & total: no `null` (use `opt<T>`), no unbounded `while`, no recursion, fixed timestep.
+- Multi-file modules: `import "relative/path.vsd"` at top level (any filenames/subfolders; relative to the importing file; diamond imports deduplicated; cycles rejected; single `world` block across all files; `state` blocks merge). Compiles to one `.vsdpkg` and `--watch` reloads on any imported file change.
 - Comments: `// ...`
 
 ## Types

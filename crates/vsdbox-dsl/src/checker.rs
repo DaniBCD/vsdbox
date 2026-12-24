@@ -79,9 +79,23 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
     };
 
     // Pass 1: World & Parts (Geometry)
+    let mut seen_world = false;
     for item in &program.items {
         match item {
-            TopItem::World(w) => eval_world(w, &mut checked.world, &mut errors),
+            TopItem::World(w) => {
+                if seen_world {
+                    errors.push(Diagnostic::error(
+                        "E_DUPLICATE_WORLD",
+                        "duplicate `world` block (a game may only define one `world` block across all imported files)".to_string(),
+                        Some(w.span.line),
+                        Some(w.span.col),
+                        Some("Keep `world { ... }` in your main entry file and remove it from imported modules".to_string()),
+                    ));
+                } else {
+                    seen_world = true;
+                    eval_world(w, &mut checked.world, &mut errors);
+                }
+            }
             TopItem::Part(p) => match eval_pipe_stages(&p.stages, &checked.parts) {
                 Ok(mesh) => {
                     let report = mesh.report(&p.name);
@@ -186,6 +200,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
     }
 
     // Pass 4: Joints & Cameras & Lights & State & Function Signatures
+    let mut state_offset = mem_layout::STATE_BASE;
     for item in &program.items {
         match item {
             TopItem::Joint(j) => {
@@ -207,8 +222,17 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 Err(d) => errors.push(d),
             },
             TopItem::State(st) => {
-                let mut offset = mem_layout::STATE_BASE;
                 for f in &st.fields {
+                    if checked.state_index.contains_key(&f.name) {
+                        errors.push(Diagnostic::error(
+                            "E_DUPLICATE_STATE_FIELD",
+                            format!("duplicate state field '{}'", f.name),
+                            Some(f.span.line),
+                            Some(f.span.col),
+                            Some("Each state field name must be unique across all imported files".to_string()),
+                        ));
+                        continue;
+                    }
                     let Some(slot_ty) = slot_type_from_ast(&f.ty) else {
                         errors.push(Diagnostic::error(
                             "E_UNSUPPORTED_STATE_TYPE",
@@ -233,10 +257,10 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                         name: f.name.clone(),
                         hud: f.hud,
                         ty: slot_ty,
-                        offset,
+                        offset: state_offset,
                         default,
                     });
-                    offset += size;
+                    state_offset += size;
                 }
             }
             TopItem::Fn(f) => {

@@ -54,7 +54,18 @@ El lenguaje `.vsd` está diseñado específicamente para ser **escrito, depurado
 
 ## 4. Bloques de Nivel Superior
 
-Un archivo `.vsd` se compone de los siguientes bloques declarativos:
+Un juego puede vivir en un único `.vsd` o dividirse libremente en múltiples archivos y subcarpetas con `import`:
+
+```vsd
+import "arena.vsd"
+import "systems/combat.vsd"
+import "../shared/helpers.vsd"
+```
+
+- **Sin nombres obligatorios ni estructura fija:** cualquier archivo puede importar otros por ruta relativa al archivo que importa (si se omite `.vsd`, se prueba `<ruta>.vsd`).
+- **Determinismo e idempotencia:** los imports se expanden en preorden determinista; los imports en diamante se incluyen una sola vez; los ciclos se rechazan con `E_IMPORT_CYCLE`.
+- **Fusión limpia:** solo puede existir un bloque `world { ... }` en todo el proyecto (`E_DUPLICATE_WORLD`); los bloques `state { ... }` repartidos en varios archivos se fusionan de forma continua en memoria WASM (sin campos duplicados).
+- **Un solo `.vsdpkg` y `--watch`:** `vsdbox pack main.vsd --out juego.vsdpkg` empaqueta todo el proyecto en un único cartucho autónomo, y `vsdbox play main.vsd --watch` recarga automáticamente al modificar cualquiera de los archivos importados.
 
 ### 4.1 `world` — Configuración global del mundo
 

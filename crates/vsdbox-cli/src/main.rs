@@ -159,16 +159,8 @@ fn run_check(
     out_wasm: Option<PathBuf>,
 ) -> ExitCode {
     let fname = file.display().to_string();
-    let src = match std::fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read '{}': {}", fname, e);
-            return ExitCode::FAILURE;
-        }
-    };
-
     let t0 = Instant::now();
-    match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+    match vsdbox_dsl::compile_file(&file) {
         Ok(game) => {
             let compile_ms = t0.elapsed().as_millis() as u64;
 
@@ -238,9 +230,11 @@ fn run_check(
             } else {
                 eprintln!("FAIL {}", fname);
                 for d in &rep.diagnostics {
+                    let loc_file = d.file.as_deref().unwrap_or(&fname);
                     eprintln!(
-                        "  [{}] {}:{} - {}",
+                        "  [{}] {}:{}:{} - {}",
                         d.code,
+                        loc_file,
                         d.line.unwrap_or(0),
                         d.col.unwrap_or(0),
                         d.message
@@ -257,16 +251,8 @@ fn run_check(
 
 fn run_verify(file: PathBuf, json: bool, capture_dir: Option<PathBuf>) -> ExitCode {
     let fname = file.display().to_string();
-    let src = match std::fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read '{}': {}", fname, e);
-            return ExitCode::FAILURE;
-        }
-    };
-
     let t0 = Instant::now();
-    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+    let game = match vsdbox_dsl::compile_file(&file) {
         Ok(g) => g,
         Err(diags) => {
             let rep = VerifyReport {
@@ -285,9 +271,11 @@ fn run_verify(file: PathBuf, json: bool, capture_dir: Option<PathBuf>) -> ExitCo
             } else {
                 eprintln!("FAIL {} (compile error)", fname);
                 for d in &rep.diagnostics {
+                    let loc_file = d.file.as_deref().unwrap_or(&fname);
                     eprintln!(
-                        "  [{}] {}:{} - {}",
+                        "  [{}] {}:{}:{} - {}",
                         d.code,
+                        loc_file,
                         d.line.unwrap_or(0),
                         d.col.unwrap_or(0),
                         d.message
@@ -367,19 +355,20 @@ fn run_render(
     height: u32,
 ) -> ExitCode {
     let fname = file.display().to_string();
-    let src = match std::fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read '{}': {}", fname, e);
-            return ExitCode::FAILURE;
-        }
-    };
     let t0 = Instant::now();
-    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+    let game = match vsdbox_dsl::compile_file(&file) {
         Ok(g) => g,
         Err(diags) => {
             for d in diags {
-                eprintln!("  [{}] {:?}:{:?} - {}", d.code, d.line, d.col, d.message);
+                let loc_file = d.file.as_deref().unwrap_or(&fname);
+                eprintln!(
+                    "  [{}] {}:{}:{} - {}",
+                    d.code,
+                    loc_file,
+                    d.line.unwrap_or(0),
+                    d.col.unwrap_or(0),
+                    d.message
+                );
             }
             return ExitCode::FAILURE;
         }
@@ -412,20 +401,20 @@ fn run_render(
 
 fn run_pack(file: PathBuf, out: PathBuf, allow_unverified: bool, json: bool) -> ExitCode {
     let fname = file.display().to_string();
-    let src = match std::fs::read_to_string(&file) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read '{}': {}", fname, e);
-            return ExitCode::FAILURE;
-        }
-    };
-
     let t0 = Instant::now();
-    let game = match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+    let game = match vsdbox_dsl::compile_file(&file) {
         Ok(g) => g,
         Err(diags) => {
             for d in diags {
-                eprintln!("  [{}] {:?}:{:?} - {}", d.code, d.line, d.col, d.message);
+                let loc_file = d.file.as_deref().unwrap_or(&fname);
+                eprintln!(
+                    "  [{}] {}:{}:{} - {}",
+                    d.code,
+                    loc_file,
+                    d.line.unwrap_or(0),
+                    d.col.unwrap_or(0),
+                    d.message
+                );
             }
             return ExitCode::FAILURE;
         }

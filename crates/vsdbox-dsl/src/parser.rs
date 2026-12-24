@@ -130,6 +130,7 @@ impl Parser {
         };
 
         match kw {
+            "import" => Ok(TopItem::Import(self.parse_import()?)),
             "world" => Ok(TopItem::World(self.parse_world()?)),
             "part" => Ok(TopItem::Part(self.parse_part()?)),
             "prefab" => Ok(TopItem::Prefab(self.parse_prefab()?)),
@@ -152,6 +153,24 @@ impl Parser {
                 Some(tok.span.line),
                 Some(tok.span.col),
                 Some("Run `vsdbox spec` to see all valid top-level declarations".to_string()),
+            )),
+        }
+    }
+
+    fn parse_import(&mut self) -> Result<ImportDecl, Diagnostic> {
+        let span = self.expect_kw("import")?;
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Str(path) => {
+                self.advance();
+                Ok(ImportDecl { path, span })
+            }
+            _ => Err(Diagnostic::error(
+                "E_PARSE_IMPORT",
+                format!("expected string path after 'import', found {:?}", tok.kind),
+                Some(tok.span.line),
+                Some(tok.span.col),
+                Some("Use: import \"relative/path.vsd\"".to_string()),
             )),
         }
     }
