@@ -722,6 +722,16 @@ impl<'a> FnBuilder<'a> {
                                 }
                                 Ok(TypeExpr::Vec3)
                             }
+                            "look_yaw" => {
+                                self.insns.push(Instruction::I32Const(base + 12));
+                                self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
+                                Ok(TypeExpr::F32)
+                            }
+                            "look_pitch" => {
+                                self.insns.push(Instruction::I32Const(base + 16));
+                                self.insns.push(Instruction::F32Load(Self::mem_arg(0)));
+                                Ok(TypeExpr::F32)
+                            }
                             "jump" => {
                                 self.insns.push(Instruction::I32Const(base + 20));
                                 self.insns.push(Instruction::I32Load(Self::mem_arg(0)));
