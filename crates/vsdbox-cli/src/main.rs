@@ -94,10 +94,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Launch the native Desktop Bevy client to play a .vsd or .vsdpkg game (with optional hot-reload)
+    /// Launch the native Desktop Bevy Launcher (or play a specific .vsd / .vsdpkg file directly)
     Play {
-        /// Path to the .vsd source file or .vsdpkg cartridge
-        file: PathBuf,
+        /// Optional path to a .vsd or .vsdpkg file (omit to open the Games & Mods Library)
+        file: Option<PathBuf>,
         /// Watch the .vsd file and hot-reload on save
         #[arg(long)]
         watch: bool,
@@ -519,7 +519,7 @@ fn run_inspect(file: PathBuf, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_play(file: PathBuf, watch: bool) -> ExitCode {
+fn run_play(file: Option<PathBuf>, watch: bool) -> ExitCode {
     // Look for sibling `vsdbox-client` binary next to current executable, or on PATH.
     let sibling = std::env::current_exe()
         .ok()
@@ -529,7 +529,9 @@ fn run_play(file: PathBuf, watch: bool) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("vsdbox-client"));
 
     let mut cmd = Command::new(&bin);
-    cmd.arg(&file);
+    if let Some(f) = file {
+        cmd.arg(f);
+    }
     if watch {
         cmd.arg("--watch");
     }
