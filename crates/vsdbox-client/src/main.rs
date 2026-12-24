@@ -2,16 +2,20 @@ mod library;
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::ButtonState;
+use bevy::light::GlobalAmbientLight;
 use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::picking::events::PointerClick;
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::picking::events::{PointerClick, PointerEnter, PointerLeave};
+use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use clap::Parser;
-use library::{EntryKind, GameLibrary};
+use library::{EntryKind, GameLibrary, LibraryEntry};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -24,10 +28,10 @@ use vsdbox_sim::LiveSession;
 #[command(
     name = "vsdbox-client",
     version,
-    about = "Native Desktop Bevy Launcher & Player for .vsd / .vsdpkg games"
+    about = "vsdbox Desktop Launcher & 3D Player"
 )]
 struct ClientArgs {
-    /// Optional path to a .vsd or .vsdpkg file to launch directly (omit to open the Library Launcher)
+    /// Optional path to a .vsd or .vsdpkg file to launch directly (omit to open the Launcher)
     file: Option<PathBuf>,
     /// Watch the .vsd file and hot-reload on save
     #[arg(long)]
@@ -43,8 +47,8 @@ enum AppScreen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     None,
-    AddPath,
-    NewMod,
+    AddGame,
+    CreateWorld,
 }
 
 #[derive(Resource)]
@@ -52,10 +56,11 @@ struct LauncherState {
     screen: AppScreen,
     paused: bool,
     modal: ModalKind,
+    dev_mode: bool,
     input_buffer: String,
     library: GameLibrary,
     selected_idx: Option<usize>,
-    status_toast: String,
+    toast: Option<String>,
     ui_dirty: bool,
     active_file: Option<PathBuf>,
     watch: bool,
@@ -66,7 +71,8 @@ struct LauncherState {
 #[derive(Resource)]
 struct SimState {
     session: Option<LiveSession>,
-    status_banner: String,
+    game_title: String,
+    status_error: Option<String>,
     camera_idx: usize,
     yaw: f32,
     pitch: f32,
@@ -99,19 +105,29 @@ struct MainCamera;
 #[derive(Component)]
 struct SunLight;
 
-#[derive(Component, Clone)]
+#[derive(Component, Clone, Copy)]
+struct HoverStyle {
+    normal: Color,
+    hover: Color,
+}
+
+#[derive(Clone)]
 enum UiAction {
     SelectEntry(usize),
+    PlayEntry(usize),
     PlaySelected,
     VerifySelected,
     PackSelected,
     RemoveSelected,
+    ToggleDevMode,
     OpenAddModal,
-    OpenNewModModal,
+    OpenCreateModal,
     ScanExamples,
     AddCandidate(PathBuf),
     ConfirmModal,
     CancelModal,
+    DismissToast,
+    OpenPauseMenu,
     ResumeGame,
     RestartGame,
     SwitchCamera,
@@ -119,65 +135,74 @@ enum UiAction {
     QuitApp,
 }
 
-// Theme palette
-const BG_ROOT: Color = Color::srgb(0.045, 0.065, 0.115);
-const BG_PANEL: Color = Color::srgb(0.075, 0.105, 0.175);
-const BG_CARD: Color = Color::srgb(0.11, 0.15, 0.235);
-const BG_CARD_SEL: Color = Color::srgb(0.14, 0.24, 0.39);
-const BG_HEADER: Color = Color::srgb(0.06, 0.085, 0.145);
-const BTN_PRIMARY: Color = Color::srgb(0.06, 0.65, 0.45);
-const BTN_ACCENT: Color = Color::srgb(0.08, 0.48, 0.78);
-const BTN_WARN: Color = Color::srgb(0.80, 0.50, 0.10);
-const BTN_PURPLE: Color = Color::srgb(0.45, 0.28, 0.78);
-const BTN_DANGER: Color = Color::srgb(0.72, 0.18, 0.22);
-const BTN_NEUTRAL: Color = Color::srgb(0.18, 0.23, 0.32);
-const TEXT_MUTED: Color = Color::srgb(0.62, 0.70, 0.82);
+// Modern dark slate theme palette
+const BG_CANVAS: Color = Color::srgb(0.043, 0.059, 0.098); // #0B0F19
+const BG_SIDEBAR: Color = Color::srgb(0.063, 0.086, 0.141); // #101624
+const BG_SURFACE: Color = Color::srgb(0.086, 0.118, 0.188); // #161E30
+const BG_CARD: Color = Color::srgb(0.106, 0.145, 0.227); // #1B253A
+const BG_CARD_HOVER: Color = Color::srgb(0.137, 0.188, 0.290); // #23304A
+const BG_CARD_SEL: Color = Color::srgb(0.133, 0.204, 0.325); // #223453
+const BORDER_SUBTLE: Color = Color::srgba(0.55, 0.65, 0.85, 0.12);
+const BORDER_ACCENT: Color = Color::srgb(0.22, 0.74, 0.97); // #38BDF8
+
+const BTN_PLAY: Color = Color::srgb(0.063, 0.725, 0.506); // #10B981
+const BTN_PLAY_HOVER: Color = Color::srgb(0.133, 0.827, 0.588);
+const BTN_PRIMARY: Color = Color::srgb(0.145, 0.545, 0.922);
+const BTN_PRIMARY_HOVER: Color = Color::srgb(0.245, 0.645, 0.980);
+const BTN_GHOST: Color = Color::srgb(0.133, 0.176, 0.267);
+const BTN_GHOST_HOVER: Color = Color::srgb(0.188, 0.243, 0.357);
+const BTN_NAV_ACTIVE: Color = Color::srgb(0.125, 0.215, 0.345);
+const BTN_DANGER: Color = Color::srgb(0.66, 0.20, 0.25);
+const BTN_DANGER_HOVER: Color = Color::srgb(0.80, 0.26, 0.31);
+const BTN_AMBER: Color = Color::srgb(0.76, 0.50, 0.12);
+const BTN_AMBER_HOVER: Color = Color::srgb(0.86, 0.60, 0.18);
+
+const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
+const TEXT_SECONDARY: Color = Color::srgb(0.64, 0.72, 0.84);
+const TEXT_DIM: Color = Color::srgb(0.46, 0.54, 0.67);
+const ACCENT_CYAN: Color = Color::srgb(0.22, 0.78, 0.98);
+const ACCENT_GREEN: Color = Color::srgb(0.20, 0.85, 0.58);
 
 fn main() {
     let args = ClientArgs::parse();
     let mut library = GameLibrary::load_or_init();
 
-    let (initial_screen, active_file, selected_idx, last_modified, toast) =
+    let (initial_screen, active_file, selected_idx, last_modified) =
         if let Some(file) = args.file {
             let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
             let sel = match library.add_path(&file) {
                 Ok((_, idx)) => Some(idx),
                 Err(_) => (!library.entries.is_empty()).then_some(0),
             };
-            (
-                AppScreen::Playing,
-                Some(file),
-                sel,
-                mtime,
-                "Loaded game from CLI".to_string(),
-            )
+            (AppScreen::Playing, Some(file), sel, mtime)
         } else {
             let sel = (!library.entries.is_empty()).then_some(0);
-            let msg = format!(
-                "Library ready — {} games/mods loaded ({})",
-                library.entries.len(),
-                library.store_path.display()
-            );
-            (AppScreen::Library, None, sel, None, msg)
+            (AppScreen::Library, None, sel, None)
         };
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "vsdbox — Desktop Launcher & Player".to_string(),
+                title: "vsdbox".to_string(),
                 resolution: (1280u32, 760u32).into(),
                 ..default()
             }),
             ..default()
         }))
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.85, 0.90, 1.0),
+            brightness: 260.0,
+            ..default()
+        })
         .insert_resource(LauncherState {
             screen: initial_screen,
             paused: false,
             modal: ModalKind::None,
+            dev_mode: false,
             input_buffer: String::new(),
             library,
             selected_idx,
-            status_toast: toast,
+            toast: None,
             ui_dirty: true,
             active_file,
             watch: args.watch,
@@ -186,14 +211,17 @@ fn main() {
         })
         .insert_resource(SimState {
             session: None,
-            status_banner: "Ready".to_string(),
+            game_title: String::new(),
+            status_error: None,
             camera_idx: 0,
             yaw: 0.0,
-            pitch: -0.10,
+            pitch: -0.08,
             is_fps: false,
         })
         .init_resource::<AssetRegistry>()
         .init_resource::<PendingUiActions>()
+        .add_observer(on_pointer_enter)
+        .add_observer(on_pointer_leave)
         .add_systems(Startup, setup_scene)
         .add_systems(
             Update,
@@ -212,6 +240,24 @@ fn main() {
         .run();
 }
 
+fn on_pointer_enter(
+    ev: On<PointerEnter>,
+    mut query: Query<(&HoverStyle, &mut BackgroundColor)>,
+) {
+    if let Ok((style, mut bg)) = query.get_mut(ev.entity) {
+        bg.0 = style.hover;
+    }
+}
+
+fn on_pointer_leave(
+    ev: On<PointerLeave>,
+    mut query: Query<(&HoverStyle, &mut BackgroundColor)>,
+) {
+    if let Ok((style, mut bg)) = query.get_mut(ev.entity) {
+        bg.0 = style.normal;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
@@ -222,28 +268,47 @@ fn setup_scene(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
     mut fixed_time: ResMut<Time<Fixed>>,
 ) {
-    clear_color.0 = BG_ROOT;
+    clear_color.0 = BG_CANVAS;
 
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(16.0, 12.0, 16.0).looking_at(Vec3::ZERO, Vec3::Y),
-        MainCamera,
-    ));
+    // Use AcesFitted tonemapping so no LUT assets (`tonemapping_luts`) are needed,
+    // avoiding the magenta fallback texture on Windows/Linux/macOS.
+    let cam_ent = commands
+        .spawn((
+            Camera3d::default(),
+            Tonemapping::AcesFitted,
+            DistanceFog {
+                color: Color::srgba(0.45, 0.68, 0.90, 1.0),
+                falloff: FogFalloff::from_visibility(180.0),
+                ..default()
+            },
+            Transform::from_xyz(16.0, 12.0, 16.0).looking_at(Vec3::ZERO, Vec3::Y),
+            MainCamera,
+        ))
+        .id();
 
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 12_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(12.0, 24.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
-        SunLight,
-    ));
+    let sun_ent = commands
+        .spawn((
+            DirectionalLight {
+                illuminance: 12_000.0,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            Transform::from_xyz(12.0, 24.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+            SunLight,
+        ))
+        .id();
 
     if launcher.screen == AppScreen::Playing {
         if let Some(file) = launcher.active_file.clone() {
+            let mut fog_out = DistanceFog::default();
+            let mut sun_out = DirectionalLight {
+                illuminance: 12_000.0,
+                shadow_maps_enabled: true,
+                ..default()
+            };
             load_game_into_scene(
                 &file,
                 &mut commands,
@@ -253,11 +318,63 @@ fn setup_scene(
                 &mut materials,
                 &mut images,
                 &mut clear_color,
+                &mut ambient,
+                &mut fog_out,
+                &mut sun_out,
                 &mut fixed_time,
             );
+            commands.entity(cam_ent).insert(fog_out);
+            commands.entity(sun_ent).insert(sun_out);
         }
     }
     launcher.ui_dirty = true;
+}
+
+fn apply_sky_atmosphere(
+    sky: &str,
+    clear_color: &mut ClearColor,
+    ambient: &mut GlobalAmbientLight,
+    fog: &mut DistanceFog,
+    sun: &mut DirectionalLight,
+) {
+    match sky {
+        "sunset" => {
+            clear_color.0 = Color::srgb(0.84, 0.50, 0.34);
+            ambient.color = Color::srgb(1.0, 0.78, 0.62);
+            ambient.brightness = 320.0;
+            sun.color = Color::srgb(1.0, 0.86, 0.68);
+            sun.illuminance = 13_500.0;
+            fog.color = Color::srgba(0.84, 0.52, 0.36, 1.0);
+            fog.falloff = FogFalloff::from_visibility(160.0);
+        }
+        "night" => {
+            clear_color.0 = Color::srgb(0.025, 0.038, 0.088);
+            ambient.color = Color::srgb(0.42, 0.56, 0.92);
+            ambient.brightness = 180.0;
+            sun.color = Color::srgb(0.55, 0.72, 1.0);
+            sun.illuminance = 3_200.0;
+            fog.color = Color::srgba(0.03, 0.045, 0.11, 1.0);
+            fog.falloff = FogFalloff::from_visibility(140.0);
+        }
+        "studio" => {
+            clear_color.0 = Color::srgb(0.24, 0.27, 0.33);
+            ambient.color = Color::srgb(0.92, 0.95, 1.0);
+            ambient.brightness = 420.0;
+            sun.color = Color::srgb(1.0, 0.98, 0.96);
+            sun.illuminance = 10_000.0;
+            fog.color = Color::srgba(0.24, 0.27, 0.33, 1.0);
+            fog.falloff = FogFalloff::from_visibility(220.0);
+        }
+        _ => {
+            clear_color.0 = Color::srgb(0.46, 0.73, 0.95);
+            ambient.color = Color::srgb(0.84, 0.92, 1.0);
+            ambient.brightness = 360.0;
+            sun.color = Color::srgb(1.0, 0.97, 0.91);
+            sun.illuminance = 15_000.0;
+            fog.color = Color::srgba(0.55, 0.78, 0.95, 1.0);
+            fog.falloff = FogFalloff::from_visibility(200.0);
+        }
+    }
 }
 
 fn clear_active_scene(
@@ -276,7 +393,8 @@ fn clear_active_scene(
     registry.player_mesh = None;
     sim.session = None;
     sim.is_fps = false;
-    clear_color.0 = BG_ROOT;
+    sim.status_error = None;
+    clear_color.0 = BG_CANVAS;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,28 +407,31 @@ fn load_game_into_scene(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     clear_color: &mut ClearColor,
+    ambient: &mut GlobalAmbientLight,
+    fog: &mut DistanceFog,
+    sun: &mut DirectionalLight,
     fixed_time: &mut Time<Fixed>,
 ) {
     clear_active_scene(commands, sim, registry, clear_color);
     sim.camera_idx = 0;
     sim.yaw = 0.0;
-    sim.pitch = -0.08;
+    sim.pitch = -0.06;
 
     let fname = path.display().to_string();
     let is_pkg = EntryKind::from_path(path) == Some(EntryKind::Vsdpkg);
 
-    let (game, pkg_badge) = if is_pkg {
+    let game = if is_pkg {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
-                sim.status_banner = format!("READ ERROR: {}", e);
+                sim.status_error = Some(format!("Could not read game file: {}", e));
                 return;
             }
         };
         match vsdbox_dsl::pkg::unpack_vsdpkg(&bytes) {
-            Ok((manifest, g, _glb)) => (g, format!("[vsdpkg {}]", manifest.verdict)),
+            Ok((_manifest, g, _glb)) => g,
             Err(e) => {
-                sim.status_banner = format!("PKG ERROR: {}", e);
+                sim.status_error = Some(format!("Could not open package: {}", e));
                 return;
             }
         }
@@ -318,18 +439,18 @@ fn load_game_into_scene(
         let src = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                sim.status_banner = format!("READ ERROR: {}", e);
+                sim.status_error = Some(format!("Could not read game file: {}", e));
                 return;
             }
         };
         match vsdbox_dsl::compile_source(&src, Some(&fname)) {
-            Ok(g) => (g, String::new()),
+            Ok(g) => g,
             Err(diags) => {
                 let first = diags
                     .first()
-                    .map(|d| format!("[{}] L{:?}: {}", d.code, d.line, d.message))
-                    .unwrap_or_else(|| "compile error".to_string());
-                sim.status_banner = format!("COMPILE ERROR: {}", first);
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "Could not compile game".to_string());
+                sim.status_error = Some(first);
                 return;
             }
         }
@@ -338,19 +459,13 @@ fn load_game_into_scene(
     let session = match LiveSession::new(&game, game.world.seed) {
         Ok(s) => s,
         Err(e) => {
-            sim.status_banner = format!("INIT ERROR [{}]: {}", e.code, e.details);
+            sim.status_error = Some(format!("Failed to start game: {}", e.details));
             return;
         }
     };
 
     fixed_time.set_timestep_hz(game.world.tick_hz.max(1) as f64);
-
-    clear_color.0 = match game.world.sky.as_str() {
-        "sunset" => Color::srgb(0.85, 0.45, 0.28),
-        "night" => Color::srgb(0.025, 0.035, 0.085),
-        "studio" => Color::srgb(0.28, 0.31, 0.36),
-        _ => Color::srgb(0.45, 0.72, 0.95),
-    };
+    apply_sky_atmosphere(&game.world.sky, clear_color, ambient, fog, sun);
 
     for (name, gm) in &game.parts {
         let subs = build_part_submeshes(gm, meshes, materials, images);
@@ -362,7 +477,7 @@ fn load_game_into_scene(
             .spawn((
                 PointLight {
                     color: Color::srgb(l.color[0], l.color[1], l.color[2]),
-                    intensity: l.intensity * 60_000.0,
+                    intensity: l.intensity * 9_000.0,
                     range: l.radius,
                     shadow_maps_enabled: false,
                     ..default()
@@ -384,11 +499,116 @@ fn load_game_into_scene(
         registry.player_mesh = Some(build_part_submeshes(&pm, meshes, materials, images));
     }
 
-    sim.status_banner = format!(
-        "{} ({} Hz) {}",
-        game.world.title, game.world.tick_hz, pkg_badge
-    );
+    sim.game_title = game.world.title.clone();
+    sim.status_error = None;
     sim.session = Some(session);
+}
+
+// ============================================================================
+// VISUAL HELPERS FOR MODERN END-USER LAUNCHER
+// ============================================================================
+
+fn sky_palette(sky: &str, title: &str) -> (Color, Color, &'static str) {
+    let hash = title
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    match sky {
+        "night" => (
+            Color::srgb(0.08, 0.13, 0.28),
+            Color::srgb(0.18, 0.84, 0.98),
+            "Night World",
+        ),
+        "sunset" => (
+            Color::srgb(0.32, 0.15, 0.16),
+            Color::srgb(0.98, 0.58, 0.24),
+            "Sunset World",
+        ),
+        "studio" => (
+            Color::srgb(0.16, 0.20, 0.28),
+            Color::srgb(0.62, 0.74, 0.96),
+            "Arena",
+        ),
+        _ => {
+            if hash % 2 == 0 {
+                (
+                    Color::srgb(0.09, 0.22, 0.34),
+                    Color::srgb(0.24, 0.82, 0.68),
+                    "Daylight World",
+                )
+            } else {
+                (
+                    Color::srgb(0.12, 0.20, 0.36),
+                    Color::srgb(0.34, 0.72, 0.98),
+                    "Daylight World",
+                )
+            }
+        }
+    }
+}
+
+fn title_monogram(title: &str) -> String {
+    let words: Vec<&str> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.len() {
+        0 => "VS".to_string(),
+        1 => words[0]
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_uppercase(),
+        _ => {
+            let a = words[0].chars().next().unwrap_or('V');
+            let b = words[1].chars().next().unwrap_or('S');
+            format!("{}{}", a, b).to_uppercase()
+        }
+    }
+}
+
+fn friendly_candidate_name(path: &PathBuf) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Game");
+    let stripped = stem
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-');
+    let base = if stripped.is_empty() { stem } else { stripped };
+    base.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chs = w.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn humanize_hud_key(key: &str) -> String {
+    key.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chs = w.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn entry_friendly_status(entry: &LibraryEntry) -> (&'static str, Color) {
+    if entry.last_error.is_some() || entry.verdict.as_deref() == Some("FAIL") {
+        ("Needs attention", Color::srgb(0.96, 0.45, 0.45))
+    } else if entry.verdict.as_deref() == Some("PASS") {
+        ("Verified", ACCENT_GREEN)
+    } else {
+        ("Ready to play", TEXT_SECONDARY)
+    }
 }
 
 // ============================================================================
@@ -416,25 +636,37 @@ fn rebuild_ui_when_dirty(
     }
 }
 
-fn spawn_button(
+#[allow(clippy::too_many_arguments)]
+fn spawn_pill_button(
     parent: &mut ChildSpawnerCommands,
     label: &str,
     bg: Color,
+    hover_bg: Color,
+    text_color: Color,
     action: UiAction,
     font_size: f32,
+    pad_x: f32,
+    pad_y: f32,
+    radius: f32,
 ) {
     parent
         .spawn((
             Node {
-                padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)),
+                padding: UiRect::axes(Val::Px(pad_x), Val::Px(pad_y)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(Val::Px(radius)),
                 ..default()
             },
             BackgroundColor(bg),
+            HoverStyle {
+                normal: bg,
+                hover: hover_bg,
+            },
         ))
         .observe(
-            move |_: On<PointerClick>, mut pending: ResMut<PendingUiActions>| {
+            move |mut ev: On<PointerClick>, mut pending: ResMut<PendingUiActions>| {
+                ev.propagate(false);
                 pending.0.push(action.clone());
             },
         )
@@ -445,387 +677,737 @@ fn spawn_button(
                     font_size: FontSize::Px(font_size),
                     ..default()
                 },
-                TextColor(Color::WHITE),
+                TextColor(text_color),
+                Pickable::IGNORE,
+            ));
+        });
+}
+
+fn spawn_nav_item(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    active: bool,
+    action: UiAction,
+) {
+    let normal = if active { BTN_NAV_ACTIVE } else { Color::NONE };
+    let hover = if active {
+        BTN_NAV_ACTIVE
+    } else {
+        BG_CARD
+    };
+    let txt_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let border = if active {
+        BorderColor::all(Color::srgba(0.22, 0.74, 0.97, 0.35))
+    } else {
+        BorderColor::all(Color::NONE)
+    };
+
+    parent
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(14.0), Val::Px(11.0)),
+                justify_content: JustifyContent::FlexStart,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(10.0)),
+                ..default()
+            },
+            BackgroundColor(normal),
+            border,
+            HoverStyle { normal, hover },
+        ))
+        .observe(
+            move |_: On<PointerClick>, mut pending: ResMut<PendingUiActions>| {
+                pending.0.push(action.clone());
+            },
+        )
+        .with_children(|row| {
+            row.spawn((
+                Text::new(label),
+                TextFont {
+                    font_size: FontSize::Px(15.0),
+                    ..default()
+                },
+                TextColor(txt_col),
+                Pickable::IGNORE,
             ));
         });
 }
 
 fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
-    let total = launcher.library.entries.len();
+    let selected_entry = launcher
+        .selected_idx
+        .and_then(|i| launcher.library.entries.get(i));
 
     commands
         .spawn((
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
+                flex_direction: FlexDirection::Row,
                 ..default()
             },
-            BackgroundColor(BG_ROOT),
+            BackgroundColor(BG_CANVAS),
             UiRoot,
         ))
         .with_children(|root| {
-            // 1. Top Header Bar
+            // ================================================================
+            // 1. LEFT SIDEBAR
+            // ================================================================
             root.spawn((
                 Node {
-                    width: Val::Percent(100.0),
-                    padding: UiRect::axes(Val::Px(20.0), Val::Px(14.0)),
+                    width: Val::Px(225.0),
+                    height: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
                     justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
+                    padding: UiRect::all(Val::Px(18.0)),
+                    border: UiRect::right(Val::Px(1.0)),
                     ..default()
                 },
-                BackgroundColor(BG_HEADER),
+                BackgroundColor(BG_SIDEBAR),
+                BorderColor::all(BORDER_SUBTLE),
             ))
-            .with_children(|hdr| {
-                hdr.spawn(Node {
+            .with_children(|side| {
+                // Top brand + primary navigation
+                side.spawn(Node {
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(2.0),
+                    row_gap: Val::Px(22.0),
                     ..default()
                 })
-                .with_children(|brand| {
-                    brand.spawn((
-                        Text::new("VSDBOX  |  DESKTOP LAUNCHER"),
-                        TextFont {
-                            font_size: FontSize::Px(22.0),
-                            ..default()
-                        },
-                        TextColor(Color::srgb(0.22, 0.78, 0.98)),
-                    ));
-                    brand.spawn((
-                        Text::new(format!(
-                            "{} games & mods in library  •  Deterministic 3D Sandbox",
-                            total
-                        )),
-                        TextFont {
-                            font_size: FontSize::Px(13.0),
-                            ..default()
-                        },
-                        TextColor(TEXT_MUTED),
-                    ));
+                .with_children(|top| {
+                    // Brand
+                    top.spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(3.0),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        ..default()
+                    })
+                    .with_children(|brand| {
+                        brand.spawn((
+                            Text::new("vsdbox"),
+                            TextFont {
+                                font_size: FontSize::Px(26.0),
+                                ..default()
+                            },
+                            TextColor(TEXT_PRIMARY),
+                            Pickable::IGNORE,
+                        ));
+                        brand.spawn((
+                            Text::new("3D Games & Worlds"),
+                            TextFont {
+                                font_size: FontSize::Px(12.0),
+                                ..default()
+                            },
+                            TextColor(ACCENT_CYAN),
+                            Pickable::IGNORE,
+                        ));
+                    });
+
+                    // Navigation links
+                    top.spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(6.0),
+                        ..default()
+                    })
+                    .with_children(|nav| {
+                        spawn_nav_item(
+                            nav,
+                            "My Library",
+                            launcher.modal == ModalKind::None,
+                            UiAction::CancelModal,
+                        );
+                        spawn_nav_item(
+                            nav,
+                            "+ Add Game",
+                            launcher.modal == ModalKind::AddGame,
+                            UiAction::OpenAddModal,
+                        );
+                        spawn_nav_item(
+                            nav,
+                            "+ Create World",
+                            launcher.modal == ModalKind::CreateWorld,
+                            UiAction::OpenCreateModal,
+                        );
+                    });
                 });
 
-                hdr.spawn(Node {
-                    column_gap: Val::Px(10.0),
-                    align_items: AlignItems::Center,
+                // Bottom utility items
+                side.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(8.0),
                     ..default()
                 })
-                .with_children(|btns| {
-                    spawn_button(btns, "+ Add Game / Mod", BTN_ACCENT, UiAction::OpenAddModal, 14.0);
-                    spawn_button(btns, "+ New Mod", BTN_PURPLE, UiAction::OpenNewModModal, 14.0);
-                    spawn_button(btns, "Scan examples/", BTN_NEUTRAL, UiAction::ScanExamples, 14.0);
-                    spawn_button(btns, "Quit", BTN_DANGER, UiAction::QuitApp, 14.0);
+                .with_children(|bot| {
+                    let dev_label = if launcher.dev_mode {
+                        "Developer Mode: ON"
+                    } else {
+                        "Developer Mode: OFF"
+                    };
+                    let dev_bg = if launcher.dev_mode {
+                        BTN_NAV_ACTIVE
+                    } else {
+                        BG_SURFACE
+                    };
+                    spawn_pill_button(
+                        bot,
+                        dev_label,
+                        dev_bg,
+                        BG_CARD_HOVER,
+                        if launcher.dev_mode {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_DIM
+                        },
+                        UiAction::ToggleDevMode,
+                        12.0,
+                        12.0,
+                        9.0,
+                        8.0,
+                    );
+                    spawn_pill_button(
+                        bot,
+                        "Quit",
+                        BG_SURFACE,
+                        BTN_DANGER,
+                        TEXT_SECONDARY,
+                        UiAction::QuitApp,
+                        13.0,
+                        12.0,
+                        9.0,
+                        8.0,
+                    );
                 });
             });
 
-            // 2. Main 2-Column Body
+            // ================================================================
+            // 2. MAIN CONTENT AREA
+            // ================================================================
             root.spawn(Node {
-                width: Val::Percent(100.0),
                 flex_grow: 1.0,
-                padding: UiRect::all(Val::Px(18.0)),
-                column_gap: Val::Px(18.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(26.0)),
+                row_gap: Val::Px(20.0),
+                overflow: Overflow::clip_y(),
                 ..default()
             })
-            .with_children(|body| {
-                // Left column: Games & Mods List
-                body.spawn((
-                    Node {
-                        width: Val::Percent(52.0),
-                        height: Val::Percent(100.0),
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(Val::Px(14.0)),
-                        row_gap: Val::Px(8.0),
-                        overflow: Overflow::clip_y(),
-                        ..default()
-                    },
-                    BackgroundColor(BG_PANEL),
-                ))
-                .with_children(|list| {
-                    list.spawn((
-                        Text::new("GAMES & MODS LIBRARY"),
-                        TextFont {
-                            font_size: FontSize::Px(14.0),
-                            ..default()
-                        },
-                        TextColor(TEXT_MUTED),
-                    ));
-
-                    if launcher.library.entries.is_empty() {
-                        list.spawn((
-                            Text::new("No games or mods yet. Click '+ Add Game / Mod', '+ New Mod', or 'Scan examples/'."),
-                            TextFont {
-                                font_size: FontSize::Px(15.0),
+            .with_children(|main_col| {
+                // Optional unobtrusive notification toast
+                if let Some(msg) = &launcher.toast {
+                    main_col
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(10.0)),
                                 ..default()
                             },
-                            TextColor(TEXT_MUTED),
-                        ));
-                    } else {
-                        for (idx, entry) in launcher.library.entries.iter().enumerate() {
-                            let is_sel = launcher.selected_idx == Some(idx);
-                            let card_bg = if is_sel { BG_CARD_SEL } else { BG_CARD };
-                            let (badge_txt, badge_col) = match entry.verdict.as_deref() {
-                                Some("PASS") => ("[PASS]", Color::srgb(0.20, 0.85, 0.55)),
-                                Some("FAIL") => ("[FAIL]", Color::srgb(0.95, 0.35, 0.35)),
-                                _ => ("[NEW]", TEXT_MUTED),
-                            };
-                            let file_name = entry
-                                .path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("game.vsd");
+                            BackgroundColor(Color::srgb(0.08, 0.16, 0.26)),
+                            BorderColor::all(Color::srgba(0.22, 0.74, 0.97, 0.35)),
+                        ))
+                        .with_children(|bar| {
+                            bar.spawn((
+                                Text::new(msg.clone()),
+                                TextFont {
+                                    font_size: FontSize::Px(13.0),
+                                    ..default()
+                                },
+                                TextColor(TEXT_PRIMARY),
+                                Pickable::IGNORE,
+                            ));
+                            spawn_pill_button(
+                                bar,
+                                "Dismiss",
+                                Color::srgba(1.0, 1.0, 1.0, 0.08),
+                                Color::srgba(1.0, 1.0, 1.0, 0.16),
+                                TEXT_SECONDARY,
+                                UiAction::DismissToast,
+                                12.0,
+                                10.0,
+                                5.0,
+                                6.0,
+                            );
+                        });
+                }
 
-                            list.spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    align_items: AlignItems::Center,
-                                    ..default()
-                                },
-                                BackgroundColor(card_bg),
-                            ))
-                            .observe(
-                                move |_: On<PointerClick>,
-                                      mut pending: ResMut<PendingUiActions>| {
-                                    pending.0.push(UiAction::SelectEntry(idx));
-                                },
-                            )
-                            .with_children(|row| {
-                                row.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(2.0),
-                                    ..default()
-                                })
-                                .with_children(|col| {
-                                    col.spawn((
-                                        Text::new(entry.title.clone()),
+                // ------------------------------------------------------------
+                // FEATURED HERO BANNER (Selected Game)
+                // ------------------------------------------------------------
+                if let Some(entry) = selected_entry {
+                    let (cover_bg, accent_col, world_tag) = sky_palette(&entry.sky, &entry.title);
+                    let (status_txt, status_col) = entry_friendly_status(entry);
+
+                    main_col
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::all(Val::Px(22.0)),
+                                column_gap: Val::Px(22.0),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(16.0)),
+                                ..default()
+                            },
+                            BackgroundColor(BG_SURFACE),
+                            BorderColor::all(BORDER_SUBTLE),
+                        ))
+                        .with_children(|hero| {
+                            // Left: Stylized Cover Emblem + Title + Actions
+                            hero.spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: Val::Px(20.0),
+                                flex_grow: 1.0,
+                                ..default()
+                            })
+                            .with_children(|left| {
+                                // Emblem Tile
+                                left.spawn((
+                                    Node {
+                                        width: Val::Px(104.0),
+                                        height: Val::Px(104.0),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        border: UiRect::all(Val::Px(2.0)),
+                                        border_radius: BorderRadius::all(Val::Px(16.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(cover_bg),
+                                    BorderColor::all(accent_col),
+                                    Pickable::IGNORE,
+                                ))
+                                .with_children(|em| {
+                                    em.spawn((
+                                        Text::new(title_monogram(&entry.title)),
                                         TextFont {
-                                            font_size: FontSize::Px(16.0),
+                                            font_size: FontSize::Px(34.0),
                                             ..default()
                                         },
-                                        TextColor(Color::WHITE),
-                                    ));
-                                    col.spawn((
-                                        Text::new(format!(
-                                            "{}  •  {}  •  {} parts  •  {} Hz",
-                                            file_name,
-                                            entry.kind.label(),
-                                            entry.parts_count,
-                                            entry.tick_hz
-                                        )),
-                                        TextFont {
-                                            font_size: FontSize::Px(12.0),
-                                            ..default()
-                                        },
-                                        TextColor(TEXT_MUTED),
+                                        TextColor(accent_col),
+                                        Pickable::IGNORE,
                                     ));
                                 });
 
-                                row.spawn((
-                                    Text::new(badge_txt),
-                                    TextFont {
-                                        font_size: FontSize::Px(13.0),
-                                        ..default()
-                                    },
-                                    TextColor(badge_col),
-                                ));
-                            });
-                        }
-                    }
-                });
-
-                // Right column: Selected Game Inspector & Actions
-                body.spawn((
-                    Node {
-                        width: Val::Percent(48.0),
-                        height: Val::Percent(100.0),
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(Val::Px(20.0)),
-                        row_gap: Val::Px(14.0),
-                        ..default()
-                    },
-                    BackgroundColor(BG_PANEL),
-                ))
-                .with_children(|detail| {
-                    if let Some(entry) = launcher
-                        .selected_idx
-                        .and_then(|i| launcher.library.entries.get(i))
-                    {
-                        detail.spawn((
-                            Text::new(entry.title.clone()),
-                            TextFont {
-                                font_size: FontSize::Px(24.0),
-                                ..default()
-                            },
-                            TextColor(Color::WHITE),
-                        ));
-                        detail.spawn((
-                            Text::new(format!("Path: {}", entry.path.display())),
-                            TextFont {
-                                font_size: FontSize::Px(13.0),
-                                ..default()
-                            },
-                            TextColor(TEXT_MUTED),
-                        ));
-
-                        // Metadata box
-                        detail
-                            .spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
+                                // Title, friendly tags, and buttons
+                                left.spawn(Node {
                                     flex_direction: FlexDirection::Column,
-                                    padding: UiRect::all(Val::Px(14.0)),
-                                    row_gap: Val::Px(6.0),
+                                    row_gap: Val::Px(10.0),
+                                    flex_grow: 1.0,
                                     ..default()
-                                },
-                                BackgroundColor(BG_CARD),
-                            ))
-                            .with_children(|meta| {
-                                meta.spawn((
-                                    Text::new(format!(
-                                        "Format: {}   |   Tick Rate: {} Hz   |   Sky: {}",
-                                        entry.kind.label(),
-                                        entry.tick_hz,
-                                        entry.sky
-                                    )),
-                                    TextFont {
-                                        font_size: FontSize::Px(14.0),
-                                        ..default()
-                                    },
-                                    TextColor(Color::WHITE),
-                                ));
-                                meta.spawn((
-                                    Text::new(format!(
-                                        "3D Parts: {}   |   Entities: {}   |   WASM: {} bytes",
-                                        entry.parts_count, entry.entities_count, entry.wasm_bytes
-                                    )),
-                                    TextFont {
-                                        font_size: FontSize::Px(14.0),
-                                        ..default()
-                                    },
-                                    TextColor(TEXT_MUTED),
-                                ));
-                                let ver_line = match (&entry.verdict, &entry.last_verify_summary) {
-                                    (_, Some(sum)) => format!("Verification: {}", sum),
-                                    (Some(v), None) => format!("Verification: {}", v),
-                                    (None, None) => "Verification: Not run yet (click VERIFY)".to_string(),
-                                };
-                                meta.spawn((
-                                    Text::new(ver_line),
-                                    TextFont {
-                                        font_size: FontSize::Px(14.0),
-                                        ..default()
-                                    },
-                                    TextColor(match entry.verdict.as_deref() {
-                                        Some("PASS") => Color::srgb(0.25, 0.90, 0.58),
-                                        Some("FAIL") => Color::srgb(0.95, 0.40, 0.40),
-                                        _ => Color::srgb(0.90, 0.80, 0.40),
-                                    }),
-                                ));
-                                if let Some(err) = &entry.last_error {
-                                    meta.spawn((
-                                        Text::new(format!("Last error: {}", err)),
+                                })
+                                .with_children(|info| {
+                                    info.spawn((
+                                        Text::new(entry.title.clone()),
                                         TextFont {
-                                            font_size: FontSize::Px(13.0),
+                                            font_size: FontSize::Px(26.0),
                                             ..default()
                                         },
-                                        TextColor(Color::srgb(0.98, 0.48, 0.48)),
+                                        TextColor(TEXT_PRIMARY),
+                                        Pickable::IGNORE,
                                     ));
-                                }
-                            });
 
-                        // Primary Action Row
-                        detail
-                            .spawn(Node {
-                                column_gap: Val::Px(10.0),
-                                flex_wrap: FlexWrap::Wrap,
-                                row_gap: Val::Px(10.0),
+                                    // Friendly tags row
+                                    info.spawn(Node {
+                                        column_gap: Val::Px(10.0),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|tags| {
+                                        tags.spawn((
+                                            Node {
+                                                padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
+                                                border_radius: BorderRadius::all(Val::Px(99.0)),
+                                                ..default()
+                                            },
+                                            BackgroundColor(cover_bg),
+                                            Pickable::IGNORE,
+                                        ))
+                                        .with_children(|p| {
+                                            p.spawn((
+                                                Text::new(world_tag),
+                                                TextFont {
+                                                    font_size: FontSize::Px(12.0),
+                                                    ..default()
+                                                },
+                                                TextColor(accent_col),
+                                                Pickable::IGNORE,
+                                            ));
+                                        });
+
+                                        tags.spawn((
+                                            Text::new(status_txt),
+                                            TextFont {
+                                                font_size: FontSize::Px(13.0),
+                                                ..default()
+                                            },
+                                            TextColor(status_col),
+                                            Pickable::IGNORE,
+                                        ));
+                                    });
+
+                                    // Action buttons row
+                                    info.spawn(Node {
+                                        column_gap: Val::Px(10.0),
+                                        row_gap: Val::Px(8.0),
+                                        flex_wrap: FlexWrap::Wrap,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|acts| {
+                                        spawn_pill_button(
+                                            acts,
+                                            "Play Now",
+                                            BTN_PLAY,
+                                            BTN_PLAY_HOVER,
+                                            Color::srgb(0.03, 0.08, 0.07),
+                                            UiAction::PlaySelected,
+                                            16.0,
+                                            26.0,
+                                            11.0,
+                                            10.0,
+                                        );
+
+                                        if launcher.dev_mode {
+                                            spawn_pill_button(
+                                                acts,
+                                                "Verify",
+                                                BTN_AMBER,
+                                                BTN_AMBER_HOVER,
+                                                TEXT_PRIMARY,
+                                                UiAction::VerifySelected,
+                                                13.0,
+                                                14.0,
+                                                10.0,
+                                                8.0,
+                                            );
+                                            if entry.kind == EntryKind::Vsd {
+                                                spawn_pill_button(
+                                                    acts,
+                                                    "Export .vsdpkg",
+                                                    BTN_PRIMARY,
+                                                    BTN_PRIMARY_HOVER,
+                                                    TEXT_PRIMARY,
+                                                    UiAction::PackSelected,
+                                                    13.0,
+                                                    14.0,
+                                                    10.0,
+                                                    8.0,
+                                                );
+                                            }
+                                        }
+
+                                        spawn_pill_button(
+                                            acts,
+                                            "Remove",
+                                            BTN_GHOST,
+                                            BTN_DANGER_HOVER,
+                                            TEXT_SECONDARY,
+                                            UiAction::RemoveSelected,
+                                            13.0,
+                                            14.0,
+                                            10.0,
+                                            8.0,
+                                        );
+                                    });
+
+                                    // Optional Developer Metadata strip (hidden for normal users)
+                                    if launcher.dev_mode {
+                                        info.spawn((
+                                            Text::new(format!(
+                                                "{}  •  {}  •  {} parts  •  {} entities  •  {} bytes WASM",
+                                                entry.path.display(),
+                                                entry.kind.label(),
+                                                entry.parts_count,
+                                                entry.entities_count,
+                                                entry.wasm_bytes,
+                                            )),
+                                            TextFont {
+                                                font_size: FontSize::Px(11.0),
+                                                ..default()
+                                            },
+                                            TextColor(TEXT_DIM),
+                                            Pickable::IGNORE,
+                                        ));
+                                        if let Some(sum) = &entry.last_verify_summary {
+                                            info.spawn((
+                                                Text::new(format!("Verification: {}", sum)),
+                                                TextFont {
+                                                    font_size: FontSize::Px(11.0),
+                                                    ..default()
+                                                },
+                                                TextColor(TEXT_SECONDARY),
+                                                Pickable::IGNORE,
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                // ------------------------------------------------------------
+                // LIBRARY SECTION HEADER
+                // ------------------------------------------------------------
+                main_col
+                    .spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|hdr| {
+                        hdr.spawn((
+                            Text::new(format!(
+                                "Your Games ({})",
+                                launcher.library.entries.len()
+                            )),
+                            TextFont {
+                                font_size: FontSize::Px(18.0),
                                 ..default()
-                            })
-                            .with_children(|acts| {
-                                spawn_button(acts, "  PLAY  ", BTN_PRIMARY, UiAction::PlaySelected, 17.0);
-                                spawn_button(acts, "VERIFY", BTN_WARN, UiAction::VerifySelected, 15.0);
-                                if entry.kind == EntryKind::Vsd {
-                                    spawn_button(
-                                        acts,
-                                        "PACK .vsdpkg",
-                                        BTN_PURPLE,
-                                        UiAction::PackSelected,
-                                        15.0,
+                            },
+                            TextColor(TEXT_PRIMARY),
+                            Pickable::IGNORE,
+                        ));
+                        hdr.spawn((
+                            Text::new("Click a game to select, or press Enter to play"),
+                            TextFont {
+                                font_size: FontSize::Px(12.0),
+                                ..default()
+                            },
+                            TextColor(TEXT_DIM),
+                            Pickable::IGNORE,
+                        ));
+                    });
+
+                // ------------------------------------------------------------
+                // GAME CARDS GRID
+                // ------------------------------------------------------------
+                if launcher.library.entries.is_empty() {
+                    main_col
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::all(Val::Px(42.0)),
+                                row_gap: Val::Px(14.0),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(16.0)),
+                                ..default()
+                            },
+                            BackgroundColor(BG_SURFACE),
+                            BorderColor::all(BORDER_SUBTLE),
+                        ))
+                        .with_children(|empty| {
+                            empty.spawn((
+                                Text::new("Your library is empty"),
+                                TextFont {
+                                    font_size: FontSize::Px(20.0),
+                                    ..default()
+                                },
+                                TextColor(TEXT_PRIMARY),
+                                Pickable::IGNORE,
+                            ));
+                            empty.spawn((
+                                Text::new("Add games from disk or create your own 3D world to start playing."),
+                                TextFont {
+                                    font_size: FontSize::Px(14.0),
+                                    ..default()
+                                },
+                                TextColor(TEXT_SECONDARY),
+                                Pickable::IGNORE,
+                            ));
+                            empty
+                                .spawn(Node {
+                                    column_gap: Val::Px(10.0),
+                                    ..default()
+                                })
+                                .with_children(|row| {
+                                    spawn_pill_button(
+                                        row,
+                                        "+ Add Game",
+                                        BTN_PRIMARY,
+                                        BTN_PRIMARY_HOVER,
+                                        TEXT_PRIMARY,
+                                        UiAction::OpenAddModal,
+                                        14.0,
+                                        18.0,
+                                        10.0,
+                                        10.0,
                                     );
-                                }
-                                spawn_button(acts, "REMOVE", BTN_DANGER, UiAction::RemoveSelected, 15.0);
-                            });
+                                    spawn_pill_button(
+                                        row,
+                                        "Load Example Games",
+                                        BTN_GHOST,
+                                        BTN_GHOST_HOVER,
+                                        TEXT_PRIMARY,
+                                        UiAction::ScanExamples,
+                                        14.0,
+                                        18.0,
+                                        10.0,
+                                        10.0,
+                                    );
+                                });
+                        });
+                } else {
+                    main_col
+                        .spawn(Node {
+                            width: Val::Percent(100.0),
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(14.0),
+                            row_gap: Val::Px(14.0),
+                            ..default()
+                        })
+                        .with_children(|grid| {
+                            for (idx, entry) in launcher.library.entries.iter().enumerate() {
+                                let is_sel = launcher.selected_idx == Some(idx);
+                                let card_bg = if is_sel { BG_CARD_SEL } else { BG_CARD };
+                                let border_col = if is_sel {
+                                    BORDER_ACCENT
+                                } else {
+                                    BORDER_SUBTLE
+                                };
+                                let (cover_bg, accent_col, world_tag) =
+                                    sky_palette(&entry.sky, &entry.title);
 
-                        // Controls cheatsheet
-                        detail.spawn((
-                            Text::new(
-                                "In-Game Controls:\n  WASD / Arrows: Move   |   Space: Jump\n  Left Click / F: Fire   |   Right Drag / Arrows: Aim\n  E: Use / Defuse   |   Q: Switch Weapon / Alt\n  C: Switch Camera   |   R: Restart   |   ESC: Pause / Library",
-                            ),
-                            TextFont {
-                                font_size: FontSize::Px(13.0),
-                                ..default()
-                            },
-                            TextColor(TEXT_MUTED),
-                        ));
-                    } else {
-                        detail.spawn((
-                            Text::new("Select a game or mod from the list to inspect, verify, pack, or play."),
-                            TextFont {
-                                font_size: FontSize::Px(16.0),
-                                ..default()
-                            },
-                            TextColor(TEXT_MUTED),
-                        ));
-                    }
-                });
+                                grid.spawn((
+                                    Node {
+                                        width: Val::Px(220.0),
+                                        flex_direction: FlexDirection::Column,
+                                        padding: UiRect::all(Val::Px(12.0)),
+                                        row_gap: Val::Px(10.0),
+                                        border: UiRect::all(Val::Px(if is_sel { 2.0 } else { 1.0 })),
+                                        border_radius: BorderRadius::all(Val::Px(14.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(card_bg),
+                                    BorderColor::all(border_col),
+                                    HoverStyle {
+                                        normal: card_bg,
+                                        hover: BG_CARD_HOVER,
+                                    },
+                                ))
+                                .observe(
+                                    move |_: On<PointerClick>,
+                                          mut pending: ResMut<PendingUiActions>| {
+                                        pending.0.push(UiAction::SelectEntry(idx));
+                                    },
+                                )
+                                .with_children(|card| {
+                                    // Cover Banner
+                                    card.spawn((
+                                        Node {
+                                            width: Val::Percent(100.0),
+                                            height: Val::Px(78.0),
+                                            justify_content: JustifyContent::SpaceBetween,
+                                            align_items: AlignItems::FlexEnd,
+                                            padding: UiRect::all(Val::Px(10.0)),
+                                            border_radius: BorderRadius::all(Val::Px(10.0)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(cover_bg),
+                                        Pickable::IGNORE,
+                                    ))
+                                    .with_children(|cov| {
+                                        cov.spawn((
+                                            Text::new(title_monogram(&entry.title)),
+                                            TextFont {
+                                                font_size: FontSize::Px(26.0),
+                                                ..default()
+                                            },
+                                            TextColor(accent_col),
+                                            Pickable::IGNORE,
+                                        ));
+                                        cov.spawn((
+                                            Text::new(world_tag),
+                                            TextFont {
+                                                font_size: FontSize::Px(11.0),
+                                                ..default()
+                                            },
+                                            TextColor(TEXT_SECONDARY),
+                                            Pickable::IGNORE,
+                                        ));
+                                    });
+
+                                    // Title
+                                    card.spawn((
+                                        Text::new(entry.title.clone()),
+                                        TextFont {
+                                            font_size: FontSize::Px(15.0),
+                                            ..default()
+                                        },
+                                        TextColor(TEXT_PRIMARY),
+                                        Pickable::IGNORE,
+                                    ));
+
+                                    // Footer row with quick Play button
+                                    card.spawn(Node {
+                                        width: Val::Percent(100.0),
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|ftr| {
+                                        let (st_txt, st_col) = entry_friendly_status(entry);
+                                        ftr.spawn((
+                                            Text::new(st_txt),
+                                            TextFont {
+                                                font_size: FontSize::Px(11.0),
+                                                ..default()
+                                            },
+                                            TextColor(st_col),
+                                            Pickable::IGNORE,
+                                        ));
+                                        spawn_pill_button(
+                                            ftr,
+                                            "Play",
+                                            if is_sel { BTN_PLAY } else { BTN_GHOST },
+                                            BTN_PLAY_HOVER,
+                                            if is_sel {
+                                                Color::srgb(0.03, 0.08, 0.07)
+                                            } else {
+                                                TEXT_PRIMARY
+                                            },
+                                            UiAction::PlayEntry(idx),
+                                            12.0,
+                                            12.0,
+                                            5.0,
+                                            7.0,
+                                        );
+                                    });
+                                });
+                            }
+                        });
+                }
             });
 
-            // 3. Footer Status Bar
-            root.spawn((
-                Node {
-                    width: Val::Percent(100.0),
-                    padding: UiRect::axes(Val::Px(20.0), Val::Px(10.0)),
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    ..default()
-                },
-                BackgroundColor(BG_HEADER),
-            ))
-            .with_children(|ftr| {
-                ftr.spawn((
-                    Text::new(launcher.status_toast.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(13.0),
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.85, 0.92, 1.0)),
-                ));
-                ftr.spawn((
-                    Text::new("Up/Down: Select  |  Enter: Play  |  A: Add  |  N: New Mod"),
-                    TextFont {
-                        font_size: FontSize::Px(12.0),
-                        ..default()
-                    },
-                    TextColor(TEXT_MUTED),
-                ));
-            });
-
-            // 4. Optional Modal Overlay (Add Game/Mod or Create New Mod)
+            // ================================================================
+            // 3. MODAL OVERLAY (Add Game / Create World)
+            // ================================================================
             if launcher.modal != ModalKind::None {
-                let (title, hint, confirm_lbl) = match launcher.modal {
-                    ModalKind::AddPath => (
-                        "Add Game or Mod (.vsd / .vsdpkg / folder)",
-                        "Type a file or folder path (e.g. examples/07_cs_dust_tactical.vsd) and press Enter:",
-                        "Add to Library",
+                let (title, subtitle, placeholder_hint, confirm_lbl) = match launcher.modal {
+                    ModalKind::AddGame => (
+                        "Add a Game",
+                        "Pick a discovered game below or type a file/folder path.",
+                        "Path (e.g. examples/07_cs_dust_tactical.vsd)",
+                        "Add Game",
                     ),
-                    ModalKind::NewMod => (
-                        "Create New Starter Mod",
-                        "Enter a title for your new verified .vsd mod (saved in ~/.vsdbox/mods/):",
-                        "Create & Verify",
+                    ModalKind::CreateWorld => (
+                        "Create a New World",
+                        "Give your new playable 3D world a name.",
+                        "World name (e.g. Sunset Island)",
+                        "Create & Add",
                     ),
                     ModalKind::None => unreachable!(),
                 };
-                let candidates = if launcher.modal == ModalKind::AddPath {
+                let candidates = if launcher.modal == ModalKind::AddGame {
                     launcher.library.discover_unadded_candidates()
                 } else {
                     Vec::new()
@@ -840,95 +1422,166 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
                         align_items: AlignItems::Center,
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.80)),
+                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.78)),
                 ))
                 .with_children(|overlay| {
                     overlay
                         .spawn((
                             Node {
-                                width: Val::Px(620.0),
+                                width: Val::Px(560.0),
                                 flex_direction: FlexDirection::Column,
-                                padding: UiRect::all(Val::Px(22.0)),
-                                row_gap: Val::Px(12.0),
+                                padding: UiRect::all(Val::Px(26.0)),
+                                row_gap: Val::Px(14.0),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(16.0)),
                                 ..default()
                             },
-                            BackgroundColor(BG_PANEL),
+                            BackgroundColor(BG_SURFACE),
+                            BorderColor::all(BORDER_SUBTLE),
                         ))
-                        .with_children(|box_ui| {
-                            box_ui.spawn((
+                        .with_children(|card| {
+                            card.spawn((
                                 Text::new(title),
                                 TextFont {
-                                    font_size: FontSize::Px(20.0),
+                                    font_size: FontSize::Px(22.0),
                                     ..default()
                                 },
-                                TextColor(Color::WHITE),
+                                TextColor(TEXT_PRIMARY),
+                                Pickable::IGNORE,
                             ));
-                            box_ui.spawn((
-                                Text::new(hint),
+                            card.spawn((
+                                Text::new(subtitle),
                                 TextFont {
                                     font_size: FontSize::Px(13.0),
                                     ..default()
                                 },
-                                TextColor(TEXT_MUTED),
+                                TextColor(TEXT_SECONDARY),
+                                Pickable::IGNORE,
                             ));
 
-                            // Live text input box
-                            box_ui
-                                .spawn((
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        padding: UiRect::all(Val::Px(12.0)),
+                            // Input box
+                            card.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    padding: UiRect::axes(Val::Px(14.0), Val::Px(12.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    border_radius: BorderRadius::all(Val::Px(10.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(BG_CANVAS),
+                                BorderColor::all(BORDER_ACCENT),
+                                Pickable::IGNORE,
+                            ))
+                            .with_children(|inp| {
+                                let (display_text, display_col) = if launcher.input_buffer.is_empty()
+                                {
+                                    (placeholder_hint.to_string(), TEXT_DIM)
+                                } else {
+                                    (format!("{}|", launcher.input_buffer), TEXT_PRIMARY)
+                                };
+                                inp.spawn((
+                                    Text::new(display_text),
+                                    TextFont {
+                                        font_size: FontSize::Px(14.0),
                                         ..default()
                                     },
-                                    BackgroundColor(BG_ROOT),
-                                ))
-                                .with_children(|inp| {
-                                    inp.spawn((
-                                        Text::new(format!("{}_", launcher.input_buffer)),
-                                        TextFont {
-                                            font_size: FontSize::Px(15.0),
-                                            ..default()
-                                        },
-                                        TextColor(Color::srgb(0.38, 0.88, 1.0)),
-                                    ));
-                                });
+                                    TextColor(display_col),
+                                    Pickable::IGNORE,
+                                ));
+                            });
 
-                            // Quick-add discovered files on disk
+                            // Quick-add discovered games
                             if !candidates.is_empty() {
-                                box_ui.spawn((
-                                    Text::new("Discovered on disk (click to add immediately):"),
+                                card.spawn((
+                                    Text::new("Found on your computer (click to add):"),
                                     TextFont {
                                         font_size: FontSize::Px(12.0),
                                         ..default()
                                     },
-                                    TextColor(TEXT_MUTED),
+                                    TextColor(TEXT_SECONDARY),
+                                    Pickable::IGNORE,
                                 ));
-                                for cand in candidates.into_iter().take(6) {
-                                    let lbl = cand
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("file")
-                                        .to_string();
-                                    spawn_button(
-                                        box_ui,
-                                        &format!("+ {}", lbl),
-                                        BG_CARD,
-                                        UiAction::AddCandidate(cand),
-                                        13.0,
-                                    );
-                                }
-                            }
-
-                            box_ui
-                                .spawn(Node {
-                                    column_gap: Val::Px(10.0),
-                                    justify_content: JustifyContent::FlexEnd,
+                                card.spawn(Node {
+                                    flex_wrap: FlexWrap::Wrap,
+                                    column_gap: Val::Px(8.0),
+                                    row_gap: Val::Px(8.0),
                                     ..default()
                                 })
-                                .with_children(|row| {
-                                    spawn_button(row, "Cancel (ESC)", BTN_NEUTRAL, UiAction::CancelModal, 14.0);
-                                    spawn_button(row, confirm_lbl, BTN_PRIMARY, UiAction::ConfirmModal, 14.0);
+                                .with_children(|chips| {
+                                    for cand in candidates.into_iter().take(6) {
+                                        let lbl = format!("+ {}", friendly_candidate_name(&cand));
+                                        spawn_pill_button(
+                                            chips,
+                                            &lbl,
+                                            BG_CARD,
+                                            BG_CARD_HOVER,
+                                            TEXT_PRIMARY,
+                                            UiAction::AddCandidate(cand),
+                                            13.0,
+                                            12.0,
+                                            8.0,
+                                            8.0,
+                                        );
+                                    }
                                 });
+                            }
+
+                            // Modal footer actions
+                            card.spawn(Node {
+                                width: Val::Percent(100.0),
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            })
+                            .with_children(|row| {
+                                if launcher.modal == ModalKind::AddGame {
+                                    spawn_pill_button(
+                                        row,
+                                        "Scan Examples",
+                                        BTN_GHOST,
+                                        BTN_GHOST_HOVER,
+                                        TEXT_SECONDARY,
+                                        UiAction::ScanExamples,
+                                        13.0,
+                                        14.0,
+                                        9.0,
+                                        8.0,
+                                    );
+                                } else {
+                                    row.spawn(Node::default());
+                                }
+
+                                row.spawn(Node {
+                                    column_gap: Val::Px(10.0),
+                                    ..default()
+                                })
+                                .with_children(|right_btns| {
+                                    spawn_pill_button(
+                                        right_btns,
+                                        "Cancel",
+                                        BTN_GHOST,
+                                        BTN_GHOST_HOVER,
+                                        TEXT_PRIMARY,
+                                        UiAction::CancelModal,
+                                        14.0,
+                                        16.0,
+                                        9.0,
+                                        8.0,
+                                    );
+                                    spawn_pill_button(
+                                        right_btns,
+                                        confirm_lbl,
+                                        BTN_PLAY,
+                                        BTN_PLAY_HOVER,
+                                        Color::srgb(0.03, 0.08, 0.07),
+                                        UiAction::ConfirmModal,
+                                        14.0,
+                                        18.0,
+                                        9.0,
+                                        8.0,
+                                    );
+                                });
+                            });
                         });
                 });
             }
@@ -943,54 +1596,77 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                 height: Val::Percent(100.0),
                 ..default()
             },
+            Pickable::IGNORE,
             UiRoot,
         ))
         .with_children(|root| {
-            // Top-left live HUD
+            // Compact Top-Left HUD Card
             root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    top: Val::Px(12.0),
-                    left: Val::Px(12.0),
-                    padding: UiRect::all(Val::Px(10.0)),
+                    top: Val::Px(14.0),
+                    left: Val::Px(14.0),
+                    padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(12.0)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.05, 0.07, 0.12, 0.78)),
+                BackgroundColor(Color::srgba(0.05, 0.08, 0.14, 0.72)),
+                BorderColor::all(BORDER_SUBTLE),
+                Pickable::IGNORE,
             ))
             .with_children(|hud| {
                 hud.spawn((
-                    Text::new("vsdbox loading..."),
+                    Text::new("Loading..."),
                     TextFont {
-                        font_size: FontSize::Px(15.0),
+                        font_size: FontSize::Px(14.0),
                         ..default()
                     },
-                    TextColor(Color::WHITE),
+                    TextColor(TEXT_PRIMARY),
+                    Pickable::IGNORE,
                     HudText,
                 ));
             });
 
-            // Top-right quick Back to Library button
-            root.spawn(Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(12.0),
-                right: Val::Px(12.0),
-                column_gap: Val::Px(8.0),
-                ..default()
-            })
+            // Top-Right Menu Button (clickable!)
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(14.0),
+                    right: Val::Px(14.0),
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                },
+                Pickable::IGNORE,
+            ))
             .with_children(|top_r| {
-                spawn_button(top_r, "Library (ESC)", BTN_NEUTRAL, UiAction::BackToLibrary, 13.0);
+                spawn_pill_button(
+                    top_r,
+                    "Menu (ESC)",
+                    Color::srgba(0.08, 0.12, 0.20, 0.85),
+                    BG_CARD_HOVER,
+                    TEXT_PRIMARY,
+                    UiAction::OpenPauseMenu,
+                    13.0,
+                    14.0,
+                    8.0,
+                    9.0,
+                );
             });
 
-            // Minimal FPS Crosshair in center of screen
+            // Minimal FPS Crosshair (Pickable::IGNORE so it never blocks clicks)
             if sim.is_fps && !launcher.paused {
-                root.spawn(Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    ..default()
-                })
+                root.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
                 .with_children(|ch| {
                     ch.spawn((
                         Text::new("+"),
@@ -999,7 +1675,44 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                             ..default()
                         },
                         TextColor(Color::srgba(0.25, 0.95, 0.65, 0.85)),
+                        Pickable::IGNORE,
                     ));
+                });
+            }
+
+            // Subtle Bottom Controls Hint
+            if !launcher.paused {
+                root.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: Val::Px(14.0),
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|bar| {
+                    bar.spawn((
+                        Node {
+                            padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
+                            border_radius: BorderRadius::all(Val::Px(99.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.05, 0.08, 0.14, 0.60)),
+                        Pickable::IGNORE,
+                    ))
+                    .with_children(|pill| {
+                        pill.spawn((
+                            Text::new("WASD Move  •  Space Jump  •  Click Fire  •  Right-Drag Aim  •  C Camera  •  ESC Menu"),
+                            TextFont {
+                                font_size: FontSize::Px(12.0),
+                                ..default()
+                            },
+                            TextColor(TEXT_SECONDARY),
+                            Pickable::IGNORE,
+                        ));
+                    });
                 });
             }
 
@@ -1014,34 +1727,93 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                         align_items: AlignItems::Center,
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.72)),
+                    BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
                 ))
                 .with_children(|ov| {
                     ov.spawn((
                         Node {
-                            width: Val::Px(340.0),
+                            width: Val::Px(320.0),
                             flex_direction: FlexDirection::Column,
-                            padding: UiRect::all(Val::Px(22.0)),
+                            padding: UiRect::all(Val::Px(24.0)),
                             row_gap: Val::Px(10.0),
                             align_items: AlignItems::Stretch,
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(16.0)),
                             ..default()
                         },
-                        BackgroundColor(BG_PANEL),
+                        BackgroundColor(BG_SURFACE),
+                        BorderColor::all(BORDER_SUBTLE),
                     ))
                     .with_children(|menu| {
                         menu.spawn((
-                            Text::new("PAUSED"),
+                            Text::new("Paused"),
                             TextFont {
-                                font_size: FontSize::Px(22.0),
+                                font_size: FontSize::Px(24.0),
                                 ..default()
                             },
-                            TextColor(Color::WHITE),
+                            TextColor(TEXT_PRIMARY),
+                            Pickable::IGNORE,
                         ));
-                        spawn_button(menu, "Resume (ESC)", BTN_PRIMARY, UiAction::ResumeGame, 15.0);
-                        spawn_button(menu, "Restart (R)", BTN_ACCENT, UiAction::RestartGame, 15.0);
-                        spawn_button(menu, "Switch Camera (C)", BTN_NEUTRAL, UiAction::SwitchCamera, 15.0);
-                        spawn_button(menu, "Back to Library", BTN_WARN, UiAction::BackToLibrary, 15.0);
-                        spawn_button(menu, "Quit", BTN_DANGER, UiAction::QuitApp, 15.0);
+                        spawn_pill_button(
+                            menu,
+                            "Resume",
+                            BTN_PLAY,
+                            BTN_PLAY_HOVER,
+                            Color::srgb(0.03, 0.08, 0.07),
+                            UiAction::ResumeGame,
+                            15.0,
+                            16.0,
+                            11.0,
+                            10.0,
+                        );
+                        spawn_pill_button(
+                            menu,
+                            "Restart",
+                            BTN_PRIMARY,
+                            BTN_PRIMARY_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::RestartGame,
+                            15.0,
+                            16.0,
+                            10.0,
+                            10.0,
+                        );
+                        spawn_pill_button(
+                            menu,
+                            "Switch Camera",
+                            BTN_GHOST,
+                            BTN_GHOST_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::SwitchCamera,
+                            15.0,
+                            16.0,
+                            10.0,
+                            10.0,
+                        );
+                        spawn_pill_button(
+                            menu,
+                            "Back to Library",
+                            BTN_GHOST,
+                            BTN_AMBER_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::BackToLibrary,
+                            15.0,
+                            16.0,
+                            10.0,
+                            10.0,
+                        );
+                        spawn_pill_button(
+                            menu,
+                            "Quit",
+                            BTN_GHOST,
+                            BTN_DANGER_HOVER,
+                            TEXT_SECONDARY,
+                            UiAction::QuitApp,
+                            14.0,
+                            16.0,
+                            10.0,
+                            10.0,
+                        );
                     });
                 });
             }
@@ -1097,11 +1869,16 @@ fn handle_ui_buttons(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut fog_q: Query<&mut DistanceFog, With<MainCamera>>,
+    mut sun_q: Query<&mut DirectionalLight, With<SunLight>>,
     mut fixed_time: ResMut<Time<Fixed>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let actions: Vec<UiAction> = pending.0.drain(..).collect();
     for action in actions {
+        let mut fog = fog_q.single_mut().ok();
+        let mut sun = sun_q.single_mut().ok();
         execute_action(
             action,
             &mut commands,
@@ -1112,69 +1889,39 @@ fn handle_ui_buttons(
             &mut materials,
             &mut images,
             &mut clear_color,
+            &mut ambient,
+            fog.as_deref_mut(),
+            sun.as_deref_mut(),
             &mut fixed_time,
             &mut exit,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
-    mut commands: Commands,
     mut launcher: ResMut<LauncherState>,
-    mut sim: ResMut<SimState>,
-    mut registry: ResMut<AssetRegistry>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    mut clear_color: ResMut<ClearColor>,
-    mut fixed_time: ResMut<Time<Fixed>>,
-    mut exit: MessageWriter<AppExit>,
+    mut pending: ResMut<PendingUiActions>,
 ) {
     match launcher.screen {
         AppScreen::Library => {
             if launcher.modal != ModalKind::None {
                 if keys.just_pressed(KeyCode::Escape) {
-                    execute_action(
-                        UiAction::CancelModal,
-                        &mut commands,
-                        &mut launcher,
-                        &mut sim,
-                        &mut registry,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        &mut clear_color,
-                        &mut fixed_time,
-                        &mut exit,
-                    );
+                    pending.0.push(UiAction::CancelModal);
                 } else if keys.just_pressed(KeyCode::Enter) {
-                    execute_action(
-                        UiAction::ConfirmModal,
-                        &mut commands,
-                        &mut launcher,
-                        &mut sim,
-                        &mut registry,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        &mut clear_color,
-                        &mut fixed_time,
-                        &mut exit,
-                    );
+                    pending.0.push(UiAction::ConfirmModal);
                 }
                 return;
             }
 
             let count = launcher.library.entries.len();
             if count > 0 {
-                if keys.just_pressed(KeyCode::ArrowDown) {
+                if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowDown) {
                     let next = launcher.selected_idx.map(|i| (i + 1) % count).unwrap_or(0);
                     launcher.selected_idx = Some(next);
                     launcher.ui_dirty = true;
                 }
-                if keys.just_pressed(KeyCode::ArrowUp) {
+                if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::ArrowUp) {
                     let prev = launcher
                         .selected_idx
                         .map(|i| (i + count - 1) % count)
@@ -1183,50 +1930,8 @@ fn handle_shortcuts(
                     launcher.ui_dirty = true;
                 }
                 if keys.just_pressed(KeyCode::Enter) {
-                    execute_action(
-                        UiAction::PlaySelected,
-                        &mut commands,
-                        &mut launcher,
-                        &mut sim,
-                        &mut registry,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        &mut clear_color,
-                        &mut fixed_time,
-                        &mut exit,
-                    );
+                    pending.0.push(UiAction::PlaySelected);
                 }
-            }
-            if keys.just_pressed(KeyCode::KeyA) {
-                execute_action(
-                    UiAction::OpenAddModal,
-                    &mut commands,
-                    &mut launcher,
-                    &mut sim,
-                    &mut registry,
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                    &mut clear_color,
-                    &mut fixed_time,
-                    &mut exit,
-                );
-            }
-            if keys.just_pressed(KeyCode::KeyN) {
-                execute_action(
-                    UiAction::OpenNewModModal,
-                    &mut commands,
-                    &mut launcher,
-                    &mut sim,
-                    &mut registry,
-                    &mut meshes,
-                    &mut materials,
-                    &mut images,
-                    &mut clear_color,
-                    &mut fixed_time,
-                    &mut exit,
-                );
             }
         }
         AppScreen::Playing => {
@@ -1236,34 +1941,10 @@ fn handle_shortcuts(
             }
             if !launcher.paused {
                 if keys.just_pressed(KeyCode::KeyC) {
-                    execute_action(
-                        UiAction::SwitchCamera,
-                        &mut commands,
-                        &mut launcher,
-                        &mut sim,
-                        &mut registry,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        &mut clear_color,
-                        &mut fixed_time,
-                        &mut exit,
-                    );
+                    pending.0.push(UiAction::SwitchCamera);
                 }
                 if keys.just_pressed(KeyCode::KeyR) {
-                    execute_action(
-                        UiAction::RestartGame,
-                        &mut commands,
-                        &mut launcher,
-                        &mut sim,
-                        &mut registry,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        &mut clear_color,
-                        &mut fixed_time,
-                        &mut exit,
-                    );
+                    pending.0.push(UiAction::RestartGame);
                 }
             }
         }
@@ -1281,22 +1962,30 @@ fn execute_action(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     clear_color: &mut ClearColor,
+    ambient: &mut GlobalAmbientLight,
+    fog: Option<&mut DistanceFog>,
+    sun: Option<&mut DirectionalLight>,
     fixed_time: &mut Time<Fixed>,
     exit: &mut MessageWriter<AppExit>,
 ) {
+    let mut fallback_fog = DistanceFog::default();
+    let mut fallback_sun = DirectionalLight::default();
+    let fog_ref = fog.unwrap_or(&mut fallback_fog);
+    let sun_ref = sun.unwrap_or(&mut fallback_sun);
+
     match action {
         UiAction::SelectEntry(idx) => {
-            launcher.selected_idx = Some(idx);
-            launcher.ui_dirty = true;
+            if launcher.selected_idx != Some(idx) {
+                launcher.selected_idx = Some(idx);
+                launcher.ui_dirty = true;
+            }
         }
-        UiAction::PlaySelected => {
-            if let Some(entry) = launcher
-                .selected_idx
-                .and_then(|i| launcher.library.entries.get(i))
-                .cloned()
-            {
+        UiAction::PlayEntry(idx) => {
+            launcher.selected_idx = Some(idx);
+            if let Some(entry) = launcher.library.entries.get(idx).cloned() {
                 launcher.active_file = Some(entry.path.clone());
-                launcher.last_modified = std::fs::metadata(&entry.path).and_then(|m| m.modified()).ok();
+                launcher.last_modified =
+                    std::fs::metadata(&entry.path).and_then(|m| m.modified()).ok();
                 launcher.screen = AppScreen::Playing;
                 launcher.paused = false;
                 load_game_into_scene(
@@ -1308,16 +1997,45 @@ fn execute_action(
                     materials,
                     images,
                     clear_color,
+                    ambient,
+                    fog_ref,
+                    sun_ref,
                     fixed_time,
                 );
                 launcher.ui_dirty = true;
             }
         }
+        UiAction::PlaySelected => {
+            if let Some(idx) = launcher.selected_idx {
+                if let Some(entry) = launcher.library.entries.get(idx).cloned() {
+                    launcher.active_file = Some(entry.path.clone());
+                    launcher.last_modified =
+                        std::fs::metadata(&entry.path).and_then(|m| m.modified()).ok();
+                    launcher.screen = AppScreen::Playing;
+                    launcher.paused = false;
+                    load_game_into_scene(
+                        &entry.path,
+                        commands,
+                        sim,
+                        registry,
+                        meshes,
+                        materials,
+                        images,
+                        clear_color,
+                        ambient,
+                        fog_ref,
+                        sun_ref,
+                        fixed_time,
+                    );
+                    launcher.ui_dirty = true;
+                }
+            }
+        }
         UiAction::VerifySelected => {
             if let Some(idx) = launcher.selected_idx {
                 match launcher.library.verify_entry(idx) {
-                    Ok(summary) => launcher.status_toast = format!("Verified: {}", summary),
-                    Err(e) => launcher.status_toast = format!("Verify error: {}", e),
+                    Ok(summary) => launcher.toast = Some(format!("Verified: {}", summary)),
+                    Err(e) => launcher.toast = Some(format!("Verify error: {}", e)),
                 }
                 launcher.ui_dirty = true;
             }
@@ -1326,9 +2044,9 @@ fn execute_action(
             if let Some(idx) = launcher.selected_idx {
                 match launcher.library.pack_entry(idx) {
                     Ok(out) => {
-                        launcher.status_toast = format!("Packed & added: {}", out.display());
+                        launcher.toast = Some(format!("Exported package: {}", out.display()));
                     }
-                    Err(e) => launcher.status_toast = format!("Pack error: {}", e),
+                    Err(e) => launcher.toast = Some(format!("Export error: {}", e)),
                 }
                 launcher.ui_dirty = true;
             }
@@ -1336,7 +2054,7 @@ fn execute_action(
         UiAction::RemoveSelected => {
             if let Some(idx) = launcher.selected_idx {
                 if let Some(rem) = launcher.library.remove_entry(idx) {
-                    launcher.status_toast = format!("Removed '{}' from library", rem.title);
+                    launcher.toast = Some(format!("Removed '{}' from your library", rem.title));
                     if launcher.library.entries.is_empty() {
                         launcher.selected_idx = None;
                     } else {
@@ -1346,13 +2064,17 @@ fn execute_action(
                 }
             }
         }
+        UiAction::ToggleDevMode => {
+            launcher.dev_mode = !launcher.dev_mode;
+            launcher.ui_dirty = true;
+        }
         UiAction::OpenAddModal => {
-            launcher.modal = ModalKind::AddPath;
+            launcher.modal = ModalKind::AddGame;
             launcher.input_buffer.clear();
             launcher.ui_dirty = true;
         }
-        UiAction::OpenNewModModal => {
-            launcher.modal = ModalKind::NewMod;
+        UiAction::OpenCreateModal => {
+            launcher.modal = ModalKind::CreateWorld;
             launcher.input_buffer.clear();
             launcher.ui_dirty = true;
         }
@@ -1362,50 +2084,67 @@ fn execute_action(
             if launcher.selected_idx.is_none() && !launcher.library.entries.is_empty() {
                 launcher.selected_idx = Some(0);
             }
-            launcher.status_toast = format!("Scanned examples/: {} new game(s) added", added);
+            launcher.modal = ModalKind::None;
+            launcher.toast = Some(if added > 0 {
+                format!("Added {} game(s) to your library", added)
+            } else {
+                "All example games are already in your library".to_string()
+            });
             launcher.ui_dirty = true;
         }
         UiAction::AddCandidate(path) => {
             match launcher.library.add_path(&path) {
                 Ok((_, idx)) => {
+                    let title = launcher.library.entries[idx].title.clone();
                     launcher.selected_idx = Some(idx);
                     launcher.modal = ModalKind::None;
-                    launcher.status_toast = format!("Added '{}'", path.display());
+                    launcher.toast = Some(format!("Added '{}'", title));
                 }
-                Err(e) => launcher.status_toast = e,
+                Err(e) => launcher.toast = Some(e),
             }
             launcher.ui_dirty = true;
         }
         UiAction::ConfirmModal => {
             let text = launcher.input_buffer.trim().to_string();
             match launcher.modal {
-                ModalKind::AddPath => match launcher.library.add_path(&PathBuf::from(&text)) {
+                ModalKind::AddGame => match launcher.library.add_path(&PathBuf::from(&text)) {
                     Ok((cnt, idx)) => {
+                        let title = launcher.library.entries[idx].title.clone();
                         launcher.selected_idx = Some(idx);
                         launcher.modal = ModalKind::None;
-                        launcher.status_toast = if cnt > 1 {
-                            format!("Added {} games/mods from '{}'", cnt, text)
+                        launcher.toast = Some(if cnt > 1 {
+                            format!("Added {} games to your library", cnt)
                         } else {
-                            format!("Added '{}'", text)
-                        };
+                            format!("Added '{}'", title)
+                        });
                     }
-                    Err(e) => launcher.status_toast = e,
+                    Err(e) => launcher.toast = Some(e),
                 },
-                ModalKind::NewMod => match launcher.library.create_new_mod(&text) {
+                ModalKind::CreateWorld => match launcher.library.create_new_mod(&text) {
                     Ok(idx) => {
-                        let p = launcher.library.entries[idx].path.display().to_string();
+                        let title = launcher.library.entries[idx].title.clone();
                         launcher.selected_idx = Some(idx);
                         launcher.modal = ModalKind::None;
-                        launcher.status_toast = format!("Created & verified new mod: {}", p);
+                        launcher.toast = Some(format!("Created '{}' — ready to play!", title));
                     }
-                    Err(e) => launcher.status_toast = e,
+                    Err(e) => launcher.toast = Some(e),
                 },
                 ModalKind::None => {}
             }
             launcher.ui_dirty = true;
         }
         UiAction::CancelModal => {
-            launcher.modal = ModalKind::None;
+            if launcher.modal != ModalKind::None {
+                launcher.modal = ModalKind::None;
+                launcher.ui_dirty = true;
+            }
+        }
+        UiAction::DismissToast => {
+            launcher.toast = None;
+            launcher.ui_dirty = true;
+        }
+        UiAction::OpenPauseMenu => {
+            launcher.paused = true;
             launcher.ui_dirty = true;
         }
         UiAction::ResumeGame => {
@@ -1424,6 +2163,9 @@ fn execute_action(
                     materials,
                     images,
                     clear_color,
+                    ambient,
+                    fog_ref,
+                    sun_ref,
                     fixed_time,
                 );
                 launcher.ui_dirty = true;
@@ -1436,6 +2178,8 @@ fn execute_action(
                 .map(|s| s.game().cameras.len() + 1)
                 .unwrap_or(1);
             sim.camera_idx = (sim.camera_idx + 1) % cam_count.max(1);
+            launcher.paused = false;
+            launcher.ui_dirty = true;
         }
         UiAction::BackToLibrary => {
             clear_active_scene(commands, sim, registry, clear_color);
@@ -1464,6 +2208,9 @@ fn poll_hot_reload(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut fog_q: Query<&mut DistanceFog, With<MainCamera>>,
+    mut sun_q: Query<&mut DirectionalLight, With<SunLight>>,
     mut fixed_time: ResMut<Time<Fixed>>,
 ) {
     if launcher.screen != AppScreen::Playing || !launcher.watch {
@@ -1478,6 +2225,10 @@ fn poll_hot_reload(
     if let Ok(mtime) = std::fs::metadata(&file).and_then(|m| m.modified()) {
         if launcher.last_modified != Some(mtime) {
             launcher.last_modified = Some(mtime);
+            let mut fallback_fog = DistanceFog::default();
+            let mut fallback_sun = DirectionalLight::default();
+            let mut fog = fog_q.single_mut().ok();
+            let mut sun = sun_q.single_mut().ok();
             load_game_into_scene(
                 &file,
                 &mut commands,
@@ -1487,6 +2238,9 @@ fn poll_hot_reload(
                 &mut materials,
                 &mut images,
                 &mut clear_color,
+                &mut ambient,
+                fog.as_deref_mut().unwrap_or(&mut fallback_fog),
+                sun.as_deref_mut().unwrap_or(&mut fallback_sun),
                 &mut fixed_time,
             );
         }
@@ -1523,7 +2277,7 @@ fn step_simulation_and_sync(
     mouse: Res<ButtonInput<MouseButton>>,
     mut sim: ResMut<SimState>,
     mut registry: ResMut<AssetRegistry>,
-    mut transforms: Query<&mut Transform, With<SimVisualEntity>>,
+    mut visuals: Query<(&mut Transform, &mut Visibility, &SimVisualEntity)>,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
@@ -1553,12 +2307,13 @@ fn step_simulation_and_sync(
             return;
         };
         if let Err(err) = session.step(&frame) {
-            sim.status_banner = format!("RUNTIME ERROR [{}]: {}", err.code, err.details);
+            sim.status_error = Some(format!("Game paused: {}", err.details));
             return;
         }
         session.snapshot()
     };
 
+    let hide_fps_player = sim.is_fps && sim.camera_idx == 0;
     let mut alive = HashSet::with_capacity(snap.entities.len());
     for ent in &snap.entities {
         alive.insert(ent.entity_id);
@@ -1569,11 +2324,17 @@ fn step_simulation_and_sync(
             ent.rotation[2],
             ent.rotation[3],
         );
+        let target_vis = if ent.is_player && hide_fps_player {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
 
         if let Some(&bevy_ent) = registry.spawned.get(&ent.entity_id) {
-            if let Ok(mut tf) = transforms.get_mut(bevy_ent) {
+            if let Ok((mut tf, mut vis, _)) = visuals.get_mut(bevy_ent) {
                 tf.translation = pos;
                 tf.rotation = rot;
+                *vis = target_vis;
             }
         } else {
             let visual = match &ent.part_name {
@@ -1589,6 +2350,7 @@ fn step_simulation_and_sync(
                             Mesh3d(mesh_h),
                             MeshMaterial3d(mat_h),
                             Transform::from_translation(pos).with_rotation(rot),
+                            target_vis,
                             SimVisualEntity,
                         ))
                         .id();
@@ -1597,7 +2359,7 @@ fn step_simulation_and_sync(
                     let parent = commands
                         .spawn((
                             Transform::from_translation(pos).with_rotation(rot),
-                            Visibility::default(),
+                            target_vis,
                             SimVisualEntity,
                         ))
                         .with_children(|cb| {
@@ -1648,7 +2410,7 @@ fn update_camera(
             let rot = Quat::from_xyzw(p_rot[0], p_rot[1], p_rot[2], p_rot[3]);
             match pl.mode {
                 PlayerMode::Fps => {
-                    let eye = pos + Vec3::new(0.0, pl.height * 0.35, 0.0);
+                    let eye = pos + Vec3::new(0.0, pl.height * 0.38, 0.0);
                     let look_rot = Quat::from_euler(EulerRot::YXZ, sim.yaw, sim.pitch, 0.0);
                     *cam_tf = Transform::from_translation(eye).with_rotation(look_rot);
                     return;
@@ -1687,27 +2449,27 @@ fn update_hud(
     let Ok(mut text) = hud_q.single_mut() else {
         return;
     };
-    let mut lines = vec![
-        format!(
-            "{} {}",
-            sim.status_banner,
-            if launcher.watch { "[WATCH]" } else { "" }
-        ),
-        "WASD move | Space jump | F/LClick fire | RClick aim | E use | Q alt | C cam | ESC menu"
-            .to_string(),
-    ];
+
+    if let Some(err) = &sim.status_error {
+        text.0 = err.clone();
+        return;
+    }
+
+    let mut lines = vec![sim.game_title.clone()];
     if let Some(session) = sim.session.as_ref() {
         let snap = session.snapshot();
-        lines.push(format!("tick: {}", snap.tick));
+        if launcher.dev_mode {
+            lines.push(format!("Tick: {}", snap.tick));
+        }
         for (k, v) in snap.hud {
             let val_s = match v {
                 TelemetryValue::I32(x) => x.to_string(),
-                TelemetryValue::F32(x) => format!("{:.2}", x),
-                TelemetryValue::Bool(b) => b.to_string(),
+                TelemetryValue::F32(x) => format!("{:.1}", x),
+                TelemetryValue::Bool(b) => if b { "Yes".to_string() } else { "No".to_string() },
                 TelemetryValue::Str(s) => s,
-                TelemetryValue::Vec3(a) => format!("({:.1}, {:.1}, {:.1})", a[0], a[1], a[2]),
+                TelemetryValue::Vec3(a) => format!("{:.1}, {:.1}, {:.1}", a[0], a[1], a[2]),
             };
-            lines.push(format!("  {}: {}", k, val_s));
+            lines.push(format!("{}: {}", humanize_hud_key(&k), val_s));
         }
     }
     text.0 = lines.join("\n");
@@ -1760,12 +2522,12 @@ fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> Standard
         (None, None)
     };
     let emissive_color = if emissive_tex.is_some() {
-        LinearRgba::rgb(1.8, 1.8, 1.8)
+        LinearRgba::rgb(1.35, 1.35, 1.35)
     } else {
         LinearRgba::rgb(
-            m.color[0] * m.emissive * 2.4,
-            m.color[1] * m.emissive * 2.4,
-            m.color[2] * m.emissive * 2.4,
+            m.color[0] * m.emissive * 1.35,
+            m.color[1] * m.emissive * 1.35,
+            m.color[2] * m.emissive * 1.35,
         )
     };
     StandardMaterial {

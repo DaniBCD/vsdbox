@@ -78,15 +78,11 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 > Al abrir un archivo directamente desde CLI, también se añade automáticamente a tu biblioteca.
 
 ### Qué puedes hacer dentro del Launcher
-- **Biblioteca persistente:** se guarda automáticamente en `~/.vsdbox/library.json` (Windows: `%USERPROFILE%\.vsdbox\library.json`). La primera vez auto-descubre los 7 ejemplos de `examples/` y cualquier archivo en `~/.vsdbox/mods/`.
-- **`+ Add Game / Mod` (`A`):** añade un archivo `.vsd`, un cartucho `.vsdpkg` o una carpeta completa escribiendo su ruta (o haciendo click en los archivos detectados en disco).
-- **`+ New Mod` (`N`):** crea un nuevo mod funcional desde plantilla en `~/.vsdbox/mods/<nombre>.vsd`, lo compila, lo verifica en `PASS` y lo añade a la biblioteca.
-- **`Scan examples/`:** vuelve a escanear la carpeta `examples/` para incorporar juegos nuevos.
-- **Panel inspector (al seleccionar un juego):**
-  - **`PLAY` (`Enter`):** inicia el juego en la misma ventana.
-  - **`VERIFY`:** ejecuta la verificación estática + simulación headless (Capa 1 + Capa 2) y actualiza el badge (`PASS` / `FAIL`) con el resumen de escenarios y *fuzzing*.
-  - **`PACK .vsdpkg`:** empaqueta un `.vsd` verificado como cartucho `.vsdpkg` junto al archivo original y lo registra en la biblioteca.
-  - **`REMOVE`:** quita la entrada de la biblioteca (sin borrar el archivo del disco).
+- **Diseño limpio orientado a jugadores:** barra lateral de navegación (`My Library`, `+ Add Game`, `+ Create World`), banner destacado del juego seleccionado y cuadrícula visual de tarjetas con portadas temáticas y botón **Play** directo.
+- **Biblioteca persistente:** se guarda automáticamente en `~/.vsdbox/library.json` (Windows: `%USERPROFILE%\.vsdbox\library.json`). La primera vez auto-descubre los ejemplos de `examples/` y tus mundos en `~/.vsdbox/mods/`.
+- **`+ Add Game`:** añade juegos detectados automáticamente en un clic, escanea `examples/` o indica la ruta a un `.vsd`, `.vsdpkg` o carpeta.
+- **`+ Create World`:** crea un nuevo mundo 3D jugable dándole solo un nombre y lo añade listo para jugar.
+- **`Developer Mode` (desactivado por defecto):** interruptor en la barra lateral que muestra herramientas avanzadas para creadores (ruta del archivo, métricas técnicas, botón **`Verify`** y **`Export .vsdpkg`**).
 
 ### Controles
 
@@ -94,10 +90,9 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 
 | Tecla / Acción | Función |
 |---|---|
-| `↑` / `↓` o Click | Seleccionar juego / mod |
-| `Enter` o botón `PLAY` | Iniciar el juego seleccionado |
-| `A` | Abrir modal para añadir archivo o carpeta |
-| `N` | Abrir modal para crear un nuevo mod |
+| Click o `←`/`→`/`↑`/`↓` | Seleccionar juego en la biblioteca |
+| Botón `Play Now` / `Play` o `Enter` | Iniciar el juego |
+| Barra lateral (`+ Add Game`, `+ Create World`) | Añadir juegos o crear un mundo nuevo |
 | `ESC` | Cerrar modal abierto |
 
 **Dentro del juego:**
