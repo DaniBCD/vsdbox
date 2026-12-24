@@ -612,5 +612,61 @@ state {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn multifile_semantic_errors_point_to_exact_imported_file_and_line() {
+    use vsdbox_dsl::compile_file;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "vsdbox_multifile_err_loc_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Case 1: unknown prefab on line 4 of arena.vsd
+    std::fs::write(
+        tmp.join("arena.vsd"),
+        "// line 1\npart floor_m = box(10.0, 0.5, 10.0)\nprefab floor_p { mesh: floor_m, body: static, collider: box }\nentity broken: missing_prefab at (0, 0, 0)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("rules.vsd"),
+        "// line 1\n// line 2\nstate { @hud score: i32 = 0 }\non_tick(dt) {\n  state.score = ghost_var + 1\n}\n",
+    )
+    .unwrap();
+    let main_path = tmp.join("main.vsd");
+    std::fs::write(
+        &main_path,
+        "world { title: \"ErrLoc\" }\nimport \"arena.vsd\"\nimport \"rules.vsd\"\n",
+    )
+    .unwrap();
+
+    let diags = compile_file(&main_path).expect_err("should fail with semantic errors");
+    let arena_err = diags
+        .iter()
+        .find(|d| d.code == "E_UNKNOWN_PREFAB")
+        .expect("expected E_UNKNOWN_PREFAB");
+    assert!(
+        arena_err.file.as_deref().unwrap_or("").ends_with("arena.vsd"),
+        "expected file ending in arena.vsd, got {:?}",
+        arena_err.file
+    );
+    assert_eq!(arena_err.line, Some(4), "expected line 4 in arena.vsd, got {:?}", arena_err);
+
+    let rules_err = diags
+        .iter()
+        .find(|d| d.code == "E_UNKNOWN_IDENT")
+        .expect("expected E_UNKNOWN_IDENT");
+    assert!(
+        rules_err.file.as_deref().unwrap_or("").ends_with("rules.vsd"),
+        "expected file ending in rules.vsd, got {:?}",
+        rules_err.file
+    );
+    assert_eq!(rules_err.line, Some(5), "expected line 5 in rules.vsd, got {:?}", rules_err);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
 
 

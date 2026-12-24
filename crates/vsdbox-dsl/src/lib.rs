@@ -92,6 +92,7 @@ pub fn compile_file(path: &Path) -> Result<CompiledGame, Vec<Diagnostic>> {
 /// of all files loaded (root + all transitive `import`s) for hot-reload / dependency tracking.
 pub fn compile_file_with_deps(path: &Path) -> Result<(CompiledGame, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut merged_items = Vec::new();
+    let mut merged_item_files = Vec::new();
     let mut loaded = HashSet::new();
     let mut active_stack = Vec::new();
     let mut dep_order = Vec::new();
@@ -100,13 +101,20 @@ pub fn compile_file_with_deps(path: &Path) -> Result<(CompiledGame, Vec<PathBuf>
         path,
         None,
         &mut merged_items,
+        &mut merged_item_files,
         &mut loaded,
         &mut active_stack,
         &mut dep_order,
     )?;
 
     let root_label = path.display().to_string();
-    let game = compile_program(Program { items: merged_items }, Some(&root_label))?;
+    let game = compile_program(
+        Program {
+            items: merged_items,
+            item_files: merged_item_files,
+        },
+        Some(&root_label),
+    )?;
     Ok((game, dep_order))
 }
 
@@ -126,22 +134,24 @@ fn resolve_import_path(base_dir: &Path, raw: &str) -> PathBuf {
 
 fn load_module_recursive(
     path: &Path,
-    import_site: Option<(&Path, usize, usize)>,
+    import_site: Option<(&str, usize, usize)>,
     out_items: &mut Vec<TopItem>,
+    out_item_files: &mut Vec<Option<String>>,
     loaded: &mut HashSet<PathBuf>,
     active_stack: &mut Vec<PathBuf>,
     dep_order: &mut Vec<PathBuf>,
 ) -> Result<(), Vec<Diagnostic>> {
+    let display_path = path.display().to_string();
     let canonical = match std::fs::canonicalize(path) {
         Ok(c) => c,
         Err(e) => {
             let (file, line, col) = match import_site {
-                Some((f, l, c)) => (Some(f.display().to_string()), Some(l), Some(c)),
-                None => (Some(path.display().to_string()), None, None),
+                Some((f, l, c)) => (Some(f.to_string()), Some(l), Some(c)),
+                None => (Some(display_path.clone()), None, None),
             };
             let mut diag = Diagnostic::error(
                 "E_IMPORT_NOT_FOUND",
-                format!("cannot open '{}': {}", path.display(), e),
+                format!("cannot open '{}': {}", display_path, e),
                 line,
                 col,
                 Some("Check that the imported file path exists relative to the importing `.vsd` file".to_string()),
@@ -158,8 +168,8 @@ fn load_module_recursive(
             .collect();
         chain.push(canonical.display().to_string());
         let (file, line, col) = match import_site {
-            Some((f, l, c)) => (Some(f.display().to_string()), Some(l), Some(c)),
-            None => (Some(canonical.display().to_string()), None, None),
+            Some((f, l, c)) => (Some(f.to_string()), Some(l), Some(c)),
+            None => (Some(display_path.clone()), None, None),
         };
         let mut diag = Diagnostic::error(
             "E_IMPORT_CYCLE",
@@ -177,10 +187,9 @@ fn load_module_recursive(
         return Ok(());
     }
 
-    let file_str = canonical.display().to_string();
     let attach_file = |mut d: Diagnostic| {
         if d.file.is_none() {
-            d.file = Some(file_str.clone());
+            d.file = Some(display_path.clone());
         }
         d
     };
@@ -188,7 +197,7 @@ fn load_module_recursive(
     let src = std::fs::read_to_string(&canonical).map_err(|e| {
         vec![attach_file(Diagnostic::error(
             "E_IMPORT_READ",
-            format!("failed to read '{}': {}", canonical.display(), e),
+            format!("failed to read '{}': {}", display_path, e),
             None,
             None,
             None,
@@ -203,7 +212,7 @@ fn load_module_recursive(
     loaded.insert(canonical.clone());
     dep_order.push(canonical.clone());
 
-    let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
     for item in program.items {
         match item {
@@ -220,14 +229,18 @@ fn load_module_recursive(
                 let target = resolve_import_path(base_dir, &imp.path);
                 load_module_recursive(
                     &target,
-                    Some((&canonical, imp.span.line, imp.span.col)),
+                    Some((&display_path, imp.span.line, imp.span.col)),
                     out_items,
+                    out_item_files,
                     loaded,
                     active_stack,
                     dep_order,
                 )?;
             }
-            other => out_items.push(other),
+            other => {
+                out_items.push(other);
+                out_item_files.push(Some(display_path.clone()));
+            }
         }
     }
 

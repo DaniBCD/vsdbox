@@ -17,7 +17,10 @@ impl Parser {
         while !self.is_eof() {
             items.push(self.parse_top_item()?);
         }
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            item_files: Vec::new(),
+        })
     }
 
     fn peek(&self) -> &Token {

@@ -78,9 +78,20 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         warnings: Vec::new(),
     };
 
+    let tag_item_file = |errs: &mut [Diagnostic], file: Option<&str>| {
+        if let Some(f) = file {
+            for d in errs {
+                if d.file.is_none() {
+                    d.file = Some(f.to_string());
+                }
+            }
+        }
+    };
+
     // Pass 1: World & Parts (Geometry)
     let mut seen_world = false;
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
+        let err_start = errors.len();
         match item {
             TopItem::World(w) => {
                 if seen_world {
@@ -127,11 +138,13 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             },
             _ => {}
         }
+        tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
     }
 
     // Pass 2: Prefabs
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let TopItem::Prefab(pf) = item {
+            let err_start = errors.len();
             let id = (checked.prefabs.len() + 1) as u32;
             match eval_prefab(id, pf, &mut checked) {
                 Ok(cfg) => {
@@ -140,12 +153,14 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 }
                 Err(d) => errors.push(d),
             }
+            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
         }
     }
 
     // Pass 3: Entities & Player (entity IDs start at 1; 0 is reserved for `none`)
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let TopItem::Entity(e) = item {
+            let err_start = errors.len();
             let id = (checked.entities.len() + 1) as u32;
             let Some(&prefab_id) = checked.prefab_ids.get(&e.prefab) else {
                 errors.push(Diagnostic::error(
@@ -155,6 +170,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                     Some(e.span.col),
                     Some(format!("Define `prefab {} {{ ... }}` before entity '{}'", e.prefab, e.name)),
                 ));
+                tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
                 continue;
             };
             let pos = match eval_const_vec3(&e.at) {
@@ -182,12 +198,14 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 position: pos,
                 rotation_deg: rot,
             });
+            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
         }
     }
 
     // Player gets its own entity ID (for FPS/TPS) or binds to vehicle target
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let TopItem::Player(pl) = item {
+            let err_start = errors.len();
             let entity_id = (checked.entities.len() + 1) as u32;
             match eval_player(entity_id, pl, &checked.entity_ids, &checked.parts) {
                 Ok(cfg) => {
@@ -196,12 +214,15 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 }
                 Err(d) => errors.push(d),
             }
+            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
         }
     }
 
     // Pass 4: Joints & Cameras & Lights & State & Function Signatures
     let mut state_offset = mem_layout::STATE_BASE;
-    for item in &program.items {
+    let mut fn_locs: HashMap<String, (Option<String>, Span)> = HashMap::new();
+    for (idx, item) in program.items.iter().enumerate() {
+        let err_start = errors.len();
         match item {
             TopItem::Joint(j) => {
                 let id = (checked.joints.len() + 1) as u32;
@@ -251,8 +272,8 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                         }
                     };
                     let size = slot_ty.byte_size();
-                    let idx = checked.state_slots.len();
-                    checked.state_index.insert(f.name.clone(), idx);
+                    let slot_idx = checked.state_slots.len();
+                    checked.state_index.insert(f.name.clone(), slot_idx);
                     checked.state_slots.push(StateSlot {
                         name: f.name.clone(),
                         hud: f.hud,
@@ -266,9 +287,14 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             TopItem::Fn(f) => {
                 let params: Vec<TypeExpr> = f.params.iter().map(|(_, t, _)| t.clone()).collect();
                 checked.fn_sigs.insert(f.name.clone(), (params, f.ret_ty.clone()));
+                fn_locs.insert(
+                    f.name.clone(),
+                    (program.file_for_item(idx).map(|s| s.to_string()), f.span),
+                );
             }
             _ => {}
         }
+        tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
     }
 
     // Pass 5: Static spatial checks (detect near-touch gaps & heavy overlaps between initial entities)
@@ -276,7 +302,8 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
 
     // Pass 6: Type-check functions, enforce totality (no recursion), check contract purity, events, invariants
     let mut call_graph: HashMap<String, HashSet<String>> = HashMap::new();
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
+        let err_start = errors.len();
         match item {
             TopItem::Fn(f) => {
                 let mut env = HashMap::new();
@@ -389,17 +416,24 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             }
             _ => {}
         }
+        tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
     }
 
     // Recursion detection (totality check)
     if let Some(cycle_fn) = find_recursion(&call_graph) {
-        errors.push(Diagnostic::error(
+        let (file, line, col) = match fn_locs.get(&cycle_fn) {
+            Some((f, sp)) => (f.clone(), Some(sp.line), Some(sp.col)),
+            None => (None, None, None),
+        };
+        let mut diag = Diagnostic::error(
             "E_RECURSION_FORBIDDEN",
             format!("recursive call cycle involving function '{}' is forbidden for deterministic termination", cycle_fn),
-            None,
-            None,
+            line,
+            col,
             Some("Replace recursion with a bounded `for i in 0..N` loop".to_string()),
-        ));
+        );
+        diag.file = file;
+        errors.push(diag);
     }
 
     if errors.is_empty() {
