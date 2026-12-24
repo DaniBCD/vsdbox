@@ -1140,6 +1140,7 @@ impl<'a> FnBuilder<'a> {
                 Ok(tt)
             }
             Expr::Pipe { span, .. } => Err(Diagnostic::error("E_CODEGEN_PIPE", "pipe expr not allowed in WASM code", Some(span.line), Some(span.col), None)),
+            Expr::List(_, span) | Expr::Vec2(_, _, span) => Err(Diagnostic::error("E_CODEGEN_GEOM_LIT", "geometry literal not allowed in WASM code", Some(span.line), Some(span.col), None)),
         }
     }
 

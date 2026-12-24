@@ -137,6 +137,7 @@ impl Parser {
             "joint" => Ok(TopItem::Joint(self.parse_joint()?)),
             "player" => Ok(TopItem::Player(self.parse_player()?)),
             "camera" => Ok(TopItem::Camera(self.parse_camera()?)),
+            "light" => Ok(TopItem::Light(self.parse_light()?)),
             "state" => Ok(TopItem::State(self.parse_state()?)),
             "fn" => Ok(TopItem::Fn(self.parse_fn()?)),
             "invariant" => Ok(TopItem::Invariant(self.parse_invariant()?)),
@@ -265,6 +266,13 @@ impl Parser {
         let (name, _) = self.expect_ident("camera name")?;
         let props = self.parse_prop_block()?;
         Ok(CameraDecl { name, props, span })
+    }
+
+    fn parse_light(&mut self) -> Result<LightDecl, Diagnostic> {
+        let span = self.expect_kw("light")?;
+        let (name, _) = self.expect_ident("light name")?;
+        let props = self.parse_prop_block()?;
+        Ok(LightDecl { name, props, span })
     }
 
     fn parse_prop_block(&mut self) -> Result<Vec<(String, PropValue, Span)>, Diagnostic> {
@@ -1294,23 +1302,37 @@ impl Parser {
             }
             TokenKind::LBracket => {
                 self.advance();
-                self.expect(&TokenKind::RBracket, "']' for empty list literal `[]`")?;
-                Ok(Expr::EmptyList(tok.span))
+                if self.eat(&TokenKind::RBracket) {
+                    return Ok(Expr::EmptyList(tok.span));
+                }
+                let mut items = Vec::new();
+                while !self.check(&TokenKind::RBracket) && !self.is_eof() {
+                    items.push(self.parse_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "']'")?;
+                Ok(Expr::List(items, tok.span))
             }
             TokenKind::LParen => {
                 self.advance();
                 let first = self.parse_expr()?;
                 if self.eat(&TokenKind::Comma) {
                     let second = self.parse_expr()?;
-                    self.expect(&TokenKind::Comma, "',' for vec3 literal")?;
-                    let third = self.parse_expr()?;
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    Ok(Expr::Vec3(
-                        Box::new(first),
-                        Box::new(second),
-                        Box::new(third),
-                        tok.span,
-                    ))
+                    if self.eat(&TokenKind::Comma) {
+                        let third = self.parse_expr()?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        Ok(Expr::Vec3(
+                            Box::new(first),
+                            Box::new(second),
+                            Box::new(third),
+                            tok.span,
+                        ))
+                    } else {
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        Ok(Expr::Vec2(Box::new(first), Box::new(second), tok.span))
+                    }
                 } else {
                     self.expect(&TokenKind::RParen, "')'")?;
                     Ok(first)

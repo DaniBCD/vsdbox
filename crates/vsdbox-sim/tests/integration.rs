@@ -327,3 +327,91 @@ invariant bad_inv {
     assert_eq!(err[0].code, "E_IMPURE_CONTRACT");
 }
 
+#[test]
+fn aaa_graphics_and_complex_geometry_end_to_end() {
+    let src = r##"
+world { title: "AAA_Geom" tick_hz: 60 gravity: (0, -9.81, 0) sky: "night" }
+
+part floor_p = box(20.0, 0.5, 20.0)
+  | mat("#182032", roughness=0.4, pattern="asphalt", scale=0.8)
+
+part carved_arch = box(4.0, 4.0, 2.0)
+  | cut(box(2.0, 2.5, 3.0) | at(0, -0.5, 0))
+  | mat("#1e293b", metallic=0.8, roughness=0.3, pattern="hex", scale=1.0)
+  | add(torus(1.0, 0.15, segs=20, tube_segs=8) | at(0, 2.4, 0) | mat("#ec4899", emissive=1.2))
+
+part intersected_prism = box(2.0, 2.0, 2.0)
+  | intersect(box(2.0, 2.0, 2.0) | at(1.0, 0.0, 0.0))
+  | mat("#38bdf8", metallic=0.6, pattern="grid")
+
+part custom_avatar = extrude([(0.0, -0.8), (0.6, 0.5), (-0.6, 0.5)], 0.3)
+  | mat("#e2e8f0", metallic=0.9, pattern="carbon", scale=2.0)
+  | add(revolve([(0.2, -0.2), (0.15, 0.2)], segs=12) | at(0, 0.25, 0) | mat("#22d3ee", emissive=1.0))
+
+part cable_arch = tube([(-3.0, 0.0, 0.0), (-2.0, 3.0, 0.0), (2.0, 3.0, 0.0), (3.0, 0.0, 0.0)], 0.2, segs=10)
+  | mat("#a855f7", emissive=1.0)
+
+prefab ground_pf { mesh: floor_p, body: static, collider: box }
+prefab arch_pf   { mesh: carved_arch, body: decorative, tags: ["deco"] }
+prefab cable_pf  { mesh: cable_arch, body: decorative }
+prefab prism_pf  { mesh: intersected_prism, body: kinematic, collider: box }
+
+entity ground: ground_pf at (0, -0.25, 0)
+entity arch:   arch_pf   at (0, 2.0, -6.0)
+entity cable:  cable_pf  at (0, 0.0, -3.0)
+entity prism:  prism_pf  at (3.0, 1.0, -5.0)
+
+light neon_spot { at: (0, 4.0, -4.0), color: "#ec4899", intensity: 20.0, radius: 24.0 }
+
+player runner {
+  mode: tps
+  mesh: custom_avatar
+  spawn: (0, 1.0, 0.0)
+  speed: 8.0
+  jump: 7.0
+}
+
+state {
+  @hud deco_moved: bool = false
+  @hud passed_through_deco: bool = false
+}
+
+on_tick(dt) {
+  set_rot(arch, (0.0, 45.0, 0.0))
+  if abs(rot(arch).y - 45.0) < 0.1 && has_tag(arch, "deco") {
+    state.deco_moved = true
+  }
+  // Decorative entities have NO collider, so raycast straight at arch passes through!
+  if let h = raycast((0.0, 2.0, 0.0), (0.0, 0.0, -1.0), 15.0) {
+    state.passed_through_deco = false
+  } else {
+    state.passed_through_deco = true
+  }
+}
+
+scenario check_aaa {
+  seed: 123
+  ticks: 10
+  expect: [
+    within 10 => state.deco_moved && state.passed_through_deco
+  ]
+}
+"##;
+    let game = compile_source(src, Some("aaa.vsd")).expect("AAA geometry & visual features must compile");
+    assert_eq!(game.lights.len(), 1);
+    assert_eq!(
+        game.player.as_ref().and_then(|p| p.mesh_part.as_deref()),
+        Some("custom_avatar")
+    );
+    assert_eq!(game.parts["carved_arch"].materials.len(), 2);
+    assert!((game.parts["intersected_prism"].volume() - 4.0).abs() < 0.05);
+    assert!(game.parts["carved_arch"].is_watertight());
+    assert!(game.parts["cable_arch"].is_watertight());
+
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "AAA test failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+

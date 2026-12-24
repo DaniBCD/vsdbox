@@ -85,18 +85,19 @@ part wheel_mesh = cyl(0.42, 0.28, segs=24)
   | mat("#222222", roughness=0.85)
 ```
 
-**Primitivas v0.1:**
-- `box(w, h, d)` — Caja centrada en origen.
-- `cyl(r, h, segs=24)` — Cilindro a lo largo del eje Y.
-- `sphere(r, segs=24)` — Esfera centrada en origen.
-- `cone(r, h, segs=24)` — Cono con base en `-h/2` y punta en `+h/2`.
-- `plane(w, d)` — Plano estático (solo válido para colliders estáticos/suelos).
+**Primitivas v0.2:**
+- Básicas: `box(w, h, d)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
+- Avanzadas (sólidos *watertight*):
+  - `torus(major_r, minor_r, segs=24, tube_segs=14)` — toroide en plano XZ.
+  - `extrude([(x0, z0), ...], height)` — extrusión de polígono 2D arbitrario (cóncavo o convexo) con triangulación *ear-clipping*.
+  - `revolve([(r0, y0), ...], segs=24)` — torneado de perfil 2D alrededor del eje Y con tapas cerradas.
+  - `tube([(x0, y0, z0), ...], radius, segs=12)` — barrido tubular sobre polilínea 3D con marcos de transporte paralelo (Bishop).
 
 **Operaciones pipe (`|`):**
 - Transformaciones: `at(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`.
-- Booleanas y composición: `add(part)`, `cut(part)`, `intersect(part)`, `join(part)` (fusión rápida sin booleana), `mirror(x|y|z)`, `array(n, step=(dx, dy, dz))`.
-- Detalle: `bevel(all|vertical|top|bottom, r, segs=4)`, `inset(face, border, depth=...)`.
-- Material PBR: `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0)`.
+- Booleanas y composición: `add(part)` / `join(part)` (conservan los materiales independientes de cada sub-pieza), `cut(part)` / `intersect(part)` (CSG booleano exacto en `f64` con resolución de *T-junctions* y estanqueidad garantizada), `mirror(x|y|z)`, `array(n, step=(dx, dy, dz))`.
+- Detalle: `bevel(all|vertical|top|bottom, r, segs=4)`.
+- Material PBR + texturas procedurales: `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)` con patrones `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`.
 
 **Checks geométricos automáticos (Capa 1):**
 Cada `part` evaluado reporta automáticamente en JSON:
@@ -110,7 +111,7 @@ Cada `part` evaluado reporta automáticamente en JSON:
 ```vsd
 prefab crate {
   mesh: crate_part
-  body: dynamic(mass=25.0)         // static | dynamic(mass=...) | kinematic
+  body: dynamic(mass=25.0)         // static | dynamic(mass=...) | kinematic | decorative
   collider: box                    // auto | box | sphere | capsule | convex | trimesh
   friction: 0.7
   restitution: 0.1
@@ -123,8 +124,8 @@ prefab crate {
 entity box_1: crate at (4, 1.5, -8) rot (0, 15, 0)
 ```
 
-**Zonas sensoras (`trigger`):**
-Un prefab con `trigger: true` no genera respuesta de colisión física, pero dispara `on_trigger(zone, other)`.
+- **Decoración (`body: decorative`):** entidad puramente visual y opaca sin collider físico (coste cero en Rapier3D; sigue soportando `pos`, `rot`, `set_pos`, `set_rot`, `spawn`, `despawn` y `has_tag`).
+- **Zonas sensoras (`trigger: true`):** no genera respuesta de colisión física, pero dispara `on_trigger(zone, other)`.
 
 ### 4.4 `joint` — Articulaciones y Vehículos
 
@@ -143,16 +144,24 @@ joint wheel_fl: wheel {
 ```
 Tipos de joint v0.1: `fixed`, `hinge`, `ball`, `slider`, `wheel`.
 
-### 4.5 `player` y `camera`
+### 4.5 `player`, `light` y `camera`
 
 ```vsd
 player hero {
   mode: fps                        // fps | tps | vehicle(target=car_body)
+  mesh: hero_ship                  // opcional: `part` visual personalizado para el jugador
   spawn: (0, 1.2, 0)
   speed: 7.0
   jump: 6.8
   height: 1.8
   radius: 0.35
+}
+
+light gate_glow {
+  at: (0, 8.5, -12)
+  color: "#ec4899"
+  intensity: 26.0
+  radius: 32.0
 }
 
 camera overview {
@@ -161,7 +170,7 @@ camera overview {
   fov: 55
 }
 ```
-Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`.
+Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales y bloom.
 
 ---
 

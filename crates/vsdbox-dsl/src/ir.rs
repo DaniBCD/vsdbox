@@ -34,6 +34,7 @@ pub enum BodyKind {
     Static,
     Dynamic { mass: f32 },
     Kinematic,
+    Decorative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +103,8 @@ pub struct PlayerConfig {
     pub jump: f32,
     pub height: f32,
     pub radius: f32,
+    #[serde(default)]
+    pub mesh_part: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +113,15 @@ pub struct CameraConfig {
     pub at: Vec3,
     pub look: Vec3,
     pub fov: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightConfig {
+    pub name: String,
+    pub at: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +247,8 @@ pub struct CompiledGame {
     pub joints: Vec<WheelJointConfig>,
     pub player: Option<PlayerConfig>,
     pub cameras: Vec<CameraConfig>,
+    #[serde(default)]
+    pub lights: Vec<LightConfig>,
     pub state_slots: Vec<StateSlot>,
     pub strings: Vec<String>,
     pub contracts: Vec<ContractMeta>,
