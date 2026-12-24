@@ -1,21 +1,23 @@
 use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use clap::Parser;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use vsdbox_abi::{InputFrame, TelemetryValue};
 use vsdbox_dsl::ir::{CompiledGame, PlayerMode};
-use vsdbox_geom::GeomMesh;
+use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
 use vsdbox_sim::LiveSession;
 
 #[derive(Parser)]
 #[command(name = "vsdbox-client", version, about = "Native Desktop Bevy player for .vsd games")]
 struct ClientArgs {
-    /// Path to the .vsd source file
+    /// Path to the .vsd or .vsdpkg source file
     file: PathBuf,
-    /// Watch the .vsd file and hot-reload on save
+    /// Watch the file and hot-reload on save
     #[arg(long)]
     watch: bool,
 }
@@ -39,9 +41,11 @@ struct SimState {
 
 #[derive(Resource, Default)]
 struct AssetRegistry {
-    part_meshes: HashMap<String, (Handle<Mesh>, Handle<StandardMaterial>)>,
-    player_mesh: Option<(Handle<Mesh>, Handle<StandardMaterial>)>,
+    /// Each `part` can contain multiple material sub-meshes.
+    part_meshes: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    player_mesh: Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     spawned: HashMap<u32, Entity>,
+    spawned_lights: Vec<Entity>,
 }
 
 #[derive(Component)]
@@ -92,6 +96,7 @@ fn main() {
         .run();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_scene(
     mut commands: Commands,
     cfg: Res<ClientConfig>,
@@ -99,6 +104,7 @@ fn setup_scene(
     mut registry: ResMut<AssetRegistry>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
     mut fixed_time: ResMut<Time<Fixed>>,
 ) {
@@ -149,6 +155,7 @@ fn setup_scene(
         &mut registry,
         &mut meshes,
         &mut materials,
+        &mut images,
         &mut clear_color,
         &mut fixed_time,
     );
@@ -162,12 +169,16 @@ fn reload_game(
     registry: &mut AssetRegistry,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
     clear_color: &mut ClearColor,
     fixed_time: &mut Time<Fixed>,
 ) {
-    // Despawn previous visual entities
+    // Despawn previous visual entities and point lights
     for (_, ent) in registry.spawned.drain() {
         commands.entity(ent).despawn();
+    }
+    for l_ent in registry.spawned_lights.drain(..) {
+        commands.entity(l_ent).despawn();
     }
     registry.part_meshes.clear();
 
@@ -232,46 +243,43 @@ fn reload_game(
     // Apply sky color preset
     clear_color.0 = match game.world.sky.as_str() {
         "sunset" => Color::srgb(0.85, 0.45, 0.28),
-        "night" => Color::srgb(0.04, 0.07, 0.14),
+        "night" => Color::srgb(0.025, 0.035, 0.085),
         "studio" => Color::srgb(0.28, 0.31, 0.36),
         _ => Color::srgb(0.45, 0.72, 0.95),
     };
 
-    // Build GPU meshes & PBR materials for every `part`
+    // Build GPU multi-material sub-meshes & procedural PBR materials for every `part`
     for (name, gm) in &game.parts {
-        let bevy_mesh = geom_mesh_to_bevy(gm);
-        let mesh_h = meshes.add(bevy_mesh);
-        let m = &gm.material;
-        let alpha_mode = if m.opacity < 0.99 {
-            AlphaMode::Blend
-        } else {
-            AlphaMode::Opaque
-        };
-        let mat_h = materials.add(StandardMaterial {
-            base_color: Color::srgba(m.color[0], m.color[1], m.color[2], m.opacity),
-            metallic: m.metallic,
-            perceptual_roughness: m.roughness.clamp(0.08, 1.0),
-            emissive: LinearRgba::rgb(
-                m.color[0] * m.emissive * 2.0,
-                m.color[1] * m.emissive * 2.0,
-                m.color[2] * m.emissive * 2.0,
-            ),
-            alpha_mode,
-            ..default()
-        });
-        registry.part_meshes.insert(name.clone(), (mesh_h, mat_h));
+        let subs = build_part_submeshes(gm, meshes, materials, images);
+        registry.part_meshes.insert(name.clone(), subs);
     }
 
-    // Optional player proxy mesh for third-person / overview views
+    // Spawn scene point lights from `light { ... }` blocks
+    for l in &game.lights {
+        let ent = commands
+            .spawn((
+                PointLight {
+                    color: Color::srgb(l.color[0], l.color[1], l.color[2]),
+                    intensity: l.intensity * 60_000.0,
+                    range: l.radius,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_xyz(l.at.x, l.at.y, l.at.z),
+            ))
+            .id();
+        registry.spawned_lights.push(ent);
+    }
+
+    // Optional fallback player proxy mesh (when `player` has no custom `mesh:`)
     if let Some(pl) = &game.player {
-        let pm = GeomMesh::make_cylinder(pl.radius, pl.height, 16);
-        let mesh_h = meshes.add(geom_mesh_to_bevy(&pm));
-        let mat_h = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.82, 0.78),
-            perceptual_roughness: 0.45,
-            ..default()
+        let mut pm = GeomMesh::make_cylinder(pl.radius, pl.height, 16);
+        pm.apply_material(Material {
+            color: [0.18, 0.82, 0.78],
+            roughness: 0.45,
+            ..Default::default()
         });
-        registry.player_mesh = Some((mesh_h, mat_h));
+        registry.player_mesh = Some(build_part_submeshes(&pm, meshes, materials, images));
     }
 
     sim.status_banner = format!(
@@ -281,24 +289,103 @@ fn reload_game(
     sim.session = Some(session);
 }
 
-fn geom_mesh_to_bevy(gm: &GeomMesh) -> Mesh {
-    // Expand per-triangle vertices with flat face normals for crisp architectural/faceted shading
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(gm.triangles.len() * 3);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(gm.triangles.len() * 3);
-    let mut indices: Vec<u32> = Vec::with_capacity(gm.triangles.len() * 3);
+fn build_part_submeshes(
+    gm: &GeomMesh,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
+    let palette = gm.material_palette();
+    let mut buckets: Vec<Vec<[u32; 3]>> = vec![Vec::new(); palette.len()];
+    for (ti, &tri) in gm.triangles.iter().enumerate() {
+        let mi = (gm.tri_materials.get(ti).copied().unwrap_or(0) as usize).min(palette.len() - 1);
+        buckets[mi].push(tri);
+    }
 
-    for &[i0, i1, i2] in &gm.triangles {
-        let p0 = Vec3::from_array(gm.positions[i0 as usize]);
-        let p1 = Vec3::from_array(gm.positions[i1 as usize]);
-        let p2 = Vec3::from_array(gm.positions[i2 as usize]);
-        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero().to_array();
+    let mut out = Vec::new();
+    for (mi, tris) in buckets.into_iter().enumerate() {
+        if tris.is_empty() {
+            continue;
+        }
+        let m = &palette[mi];
+        let bevy_mesh = tris_to_bevy_mesh(&gm.positions, &tris, m.pattern_scale);
+        let mesh_h = meshes.add(bevy_mesh);
+        let mat_h = materials.add(build_standard_material(m, images));
+        out.push((mesh_h, mat_h));
+    }
+    out
+}
+
+fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> StandardMaterial {
+    let alpha_mode = if m.opacity < 0.99 {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
+    let (base_tex, emissive_tex) = if m.pattern != SurfacePattern::Solid {
+        let (albedo_img, em_img) = bake_pattern_textures(m.pattern);
+        (
+            Some(images.add(albedo_img)),
+            em_img.map(|img| images.add(img)),
+        )
+    } else {
+        (None, None)
+    };
+    let emissive_color = if emissive_tex.is_some() {
+        LinearRgba::rgb(1.8, 1.8, 1.8)
+    } else {
+        LinearRgba::rgb(
+            m.color[0] * m.emissive * 2.4,
+            m.color[1] * m.emissive * 2.4,
+            m.color[2] * m.emissive * 2.4,
+        )
+    };
+    StandardMaterial {
+        base_color: Color::srgba(m.color[0], m.color[1], m.color[2], m.opacity),
+        base_color_texture: base_tex,
+        metallic: m.metallic,
+        perceptual_roughness: m.roughness.clamp(0.08, 1.0),
+        emissive: emissive_color,
+        emissive_texture: emissive_tex,
+        alpha_mode,
+        ..default()
+    }
+}
+
+fn tris_to_bevy_mesh(positions_src: &[[f32; 3]], tris: &[[u32; 3]], uv_scale: f32) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(tris.len() * 3);
+    let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+    let sc = uv_scale.max(0.05) * 0.25;
+
+    for &[i0, i1, i2] in tris {
+        let p0 = Vec3::from_array(positions_src[i0 as usize]);
+        let p1 = Vec3::from_array(positions_src[i1 as usize]);
+        let p2 = Vec3::from_array(positions_src[i2 as usize]);
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let n_arr = n.to_array();
         let base = positions.len() as u32;
-        positions.push(p0.to_array());
-        positions.push(p1.to_array());
-        positions.push(p2.to_array());
-        normals.push(n);
-        normals.push(n);
-        normals.push(n);
+
+        // Box-projected triplanar UVs so procedural textures tile seamlessly without distortion
+        let ax = n.x.abs();
+        let ay = n.y.abs();
+        let az = n.z.abs();
+        let proj = |p: Vec3| -> [f32; 2] {
+            if ay >= ax && ay >= az {
+                [p.x * sc, p.z * sc]
+            } else if ax >= az {
+                [p.z * sc, p.y * sc]
+            } else {
+                [p.x * sc, p.y * sc]
+            }
+        };
+
+        for p in [p0, p1, p2] {
+            positions.push(p.to_array());
+            normals.push(n_arr);
+            uvs.push(proj(p));
+        }
         indices.push(base);
         indices.push(base + 1);
         indices.push(base + 2);
@@ -307,10 +394,174 @@ fn geom_mesh_to_bevy(gm: &GeomMesh) -> Mesh {
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_indices(Indices::U32(indices));
     mesh
 }
 
+fn make_repeating_rgba_image(size: u32, data: Vec<u8>) -> Image {
+    let mut img = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..default()
+    });
+    img
+}
+
+fn hash2(x: i32, y: i32) -> f32 {
+    let mut n = (x.wrapping_mul(374761393)).wrapping_add(y.wrapping_mul(668265263)) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    n ^= n >> 16;
+    (n as f32) / (u32::MAX as f32)
+}
+
+/// Bake deterministic tileable 256x256 procedural textures matching `vsdbox-render`.
+fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
+    const S: u32 = 256;
+    let mut albedo = vec![255u8; (S * S * 4) as usize];
+    let mut emissive = if matches!(pattern, SurfacePattern::Windows | SurfacePattern::Grid) {
+        Some(vec![0u8; (S * S * 4) as usize])
+    } else {
+        None
+    };
+
+    for y in 0..S {
+        for x in 0..S {
+            let u = x as f32 / S as f32;
+            let v = y as f32 / S as f32;
+            let idx = ((y * S + x) * 4) as usize;
+            let (mut r, mut g, mut b) = (1.0f32, 1.0f32, 1.0f32);
+            let mut em = [0.0f32; 3];
+
+            match pattern {
+                SurfacePattern::Asphalt => {
+                    let h = hash2(x as i32, y as i32);
+                    let f = 0.72 + 0.36 * h;
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Grid => {
+                    let fx = (u * 4.0).fract();
+                    let fy = (v * 4.0).fract();
+                    let d = fx.min(1.0 - fx).min(fy.min(1.0 - fy));
+                    if d < 0.04 {
+                        r = 1.0;
+                        g = 1.0;
+                        b = 1.0;
+                        em = [0.2, 0.85, 1.0];
+                    } else {
+                        r = 0.72;
+                        g = 0.72;
+                        b = 0.78;
+                    }
+                }
+                SurfacePattern::Windows => {
+                    let cx = (u * 8.0).floor() as i32;
+                    let cy = (v * 8.0).floor() as i32;
+                    let fx = (u * 8.0).fract();
+                    let fy = (v * 8.0).fract();
+                    if fx > 0.16 && fx < 0.84 && fy > 0.22 && fy < 0.78 {
+                        let h = hash2(cx, cy);
+                        if h > 0.62 {
+                            em = if h > 0.88 {
+                                [1.0, 0.28, 0.68]
+                            } else if h > 0.75 {
+                                [0.22, 0.88, 1.0]
+                            } else {
+                                [1.0, 0.78, 0.35]
+                            };
+                            r = 0.9;
+                            g = 0.9;
+                            b = 0.95;
+                        } else {
+                            r = 0.45;
+                            g = 0.48;
+                            b = 0.55;
+                        }
+                    } else {
+                        r = 0.78;
+                        g = 0.80;
+                        b = 0.85;
+                    }
+                }
+                SurfacePattern::BrushedMetal => {
+                    let s = hash2((x / 8) as i32, y as i32);
+                    let seam = (u * 2.0).fract() < 0.02 || (v * 2.0).fract() < 0.02;
+                    let f = if seam { 0.55 } else { 0.84 + 0.22 * s };
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Carbon => {
+                    let w = (((x / 4) + (y / 4)) & 1) == 0;
+                    let f = if w { 1.0 } else { 0.62 };
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Checker => {
+                    let w = (((x / 32) + (y / 32)) & 1) == 0;
+                    let f = if w { 1.0 } else { 0.38 };
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Concrete => {
+                    let h = hash2((x / 2) as i32, (y / 2) as i32);
+                    let seam = (u * 2.0).fract() < 0.015 || (v * 2.0).fract() < 0.015;
+                    let f = if seam { 0.65 } else { 0.80 + 0.24 * h };
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Hex => {
+                    let hx = u * 6.0;
+                    let hy = v * 6.0;
+                    let row = (hy * 1.1547).floor();
+                    let rx = (hx + if (row as i32 & 1) != 0 { 0.5 } else { 0.0 }).fract() - 0.5;
+                    let ry = (hy * 1.1547).fract() - 0.5;
+                    let d = (rx.abs() * 1.15 + ry.abs() * 0.65).max(rx.abs());
+                    let f = if d > 0.44 { 0.48 } else { 0.96 };
+                    r = f;
+                    g = f;
+                    b = f;
+                }
+                SurfacePattern::Solid => {}
+            }
+
+            albedo[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[idx + 3] = 255;
+
+            if let Some(ref mut ebuf) = emissive {
+                ebuf[idx] = (em[0].clamp(0.0, 1.0) * 255.0) as u8;
+                ebuf[idx + 1] = (em[1].clamp(0.0, 1.0) * 255.0) as u8;
+                ebuf[idx + 2] = (em[2].clamp(0.0, 1.0) * 255.0) as u8;
+                ebuf[idx + 3] = 255;
+            }
+        }
+    }
+
+    (
+        make_repeating_rgba_image(S, albedo),
+        emissive.map(|buf| make_repeating_rgba_image(S, buf)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_utility_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
@@ -319,6 +570,7 @@ fn handle_utility_keys(
     mut registry: ResMut<AssetRegistry>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
     mut fixed_time: ResMut<Time<Fixed>>,
 ) {
@@ -338,11 +590,11 @@ fn handle_utility_keys(
             &mut registry,
             &mut meshes,
             &mut materials,
+            &mut images,
             &mut clear_color,
             &mut fixed_time,
         );
     }
-    // Keyboard yaw turning with Left/Right arrows when not using WASD
     if keys.pressed(KeyCode::ArrowLeft) {
         sim.yaw += 0.04;
     }
@@ -360,6 +612,7 @@ fn poll_hot_reload(
     mut registry: ResMut<AssetRegistry>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     mut clear_color: ResMut<ClearColor>,
     mut fixed_time: ResMut<Time<Fixed>>,
 ) {
@@ -380,6 +633,7 @@ fn poll_hot_reload(
                 &mut registry,
                 &mut meshes,
                 &mut materials,
+                &mut images,
                 &mut clear_color,
                 &mut fixed_time,
             );
@@ -448,16 +702,33 @@ fn step_simulation_and_sync(
                 None if ent.is_player => registry.player_mesh.clone(),
                 None => None,
             };
-            if let Some((mesh_h, mat_h)) = visual {
-                let bevy_ent = commands
-                    .spawn((
-                        Mesh3d(mesh_h),
-                        MeshMaterial3d(mat_h),
-                        Transform::from_translation(pos).with_rotation(rot),
-                        SimVisualEntity,
-                    ))
-                    .id();
-                registry.spawned.insert(ent.entity_id, bevy_ent);
+            if let Some(subs) = visual {
+                if subs.len() == 1 {
+                    let (mesh_h, mat_h) = subs[0].clone();
+                    let bevy_ent = commands
+                        .spawn((
+                            Mesh3d(mesh_h),
+                            MeshMaterial3d(mat_h),
+                            Transform::from_translation(pos).with_rotation(rot),
+                            SimVisualEntity,
+                        ))
+                        .id();
+                    registry.spawned.insert(ent.entity_id, bevy_ent);
+                } else if !subs.is_empty() {
+                    let parent = commands
+                        .spawn((
+                            Transform::from_translation(pos).with_rotation(rot),
+                            Visibility::default(),
+                            SimVisualEntity,
+                        ))
+                        .with_children(|cb| {
+                            for (mesh_h, mat_h) in subs {
+                                cb.spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h)));
+                            }
+                        })
+                        .id();
+                    registry.spawned.insert(ent.entity_id, parent);
+                }
             }
         }
     }

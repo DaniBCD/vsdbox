@@ -3,7 +3,7 @@ use crate::ir::*;
 use crate::lexer::Span;
 use std::collections::{HashMap, HashSet};
 use vsdbox_abi::{mem_layout, Diagnostic, GeomPartReport, InputFrame, Vec3};
-use vsdbox_geom::{parse_hex_color, Aabb, GeomMesh};
+use vsdbox_geom::{parse_hex_color, Aabb, GeomMesh, Material, SurfacePattern};
 
 pub struct CheckedProgram {
     pub program: Program,
@@ -21,6 +21,7 @@ pub struct CheckedProgram {
     pub joint_ids: HashMap<String, u32>,
     pub player: Option<PlayerConfig>,
     pub cameras: Vec<CameraConfig>,
+    pub lights: Vec<LightConfig>,
     pub state_slots: Vec<StateSlot>,
     pub state_index: HashMap<String, usize>,
     pub strings: Vec<String>,
@@ -64,6 +65,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         joint_ids: HashMap::new(),
         player: None,
         cameras: Vec::new(),
+        lights: Vec::new(),
         state_slots: Vec::new(),
         state_index: HashMap::new(),
         strings: vec!["".to_string()],
@@ -173,7 +175,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
     for item in &program.items {
         if let TopItem::Player(pl) = item {
             let entity_id = (checked.entities.len() + 1) as u32;
-            match eval_player(entity_id, pl, &checked.entity_ids) {
+            match eval_player(entity_id, pl, &checked.entity_ids, &checked.parts) {
                 Ok(cfg) => {
                     checked.entity_ids.insert(cfg.name.clone(), cfg.entity_id);
                     checked.player = Some(cfg);
@@ -183,7 +185,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         }
     }
 
-    // Pass 4: Joints & Cameras & State & Function Signatures
+    // Pass 4: Joints & Cameras & Lights & State & Function Signatures
     for item in &program.items {
         match item {
             TopItem::Joint(j) => {
@@ -198,6 +200,10 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             }
             TopItem::Camera(c) => match eval_camera(c) {
                 Ok(cfg) => checked.cameras.push(cfg),
+                Err(d) => errors.push(d),
+            },
+            TopItem::Light(l) => match eval_light(l) {
+                Ok(cfg) => checked.lights.push(cfg),
                 Err(d) => errors.push(d),
             },
             TopItem::State(st) => {
@@ -529,6 +535,9 @@ fn check_initial_spatial_layout(checked: &mut CheckedProgram) {
         let Some(prefab) = checked.prefabs.iter().find(|p| p.id == ent.prefab_id) else {
             continue;
         };
+        if matches!(prefab.body, BodyKind::Decorative) {
+            continue;
+        }
         let Some(part_bb) = checked.part_aabbs.get(&prefab.part_name) else {
             continue;
         };
@@ -670,6 +679,38 @@ fn eval_primitive(
             let d = arg_f32(&call.args, 1, None, call.span)?;
             Ok(GeomMesh::make_plane(w, d))
         }
+        "torus" => {
+            let major_r = arg_f32(&call.args, 0, Some("major"), call.span)?;
+            let minor_r = arg_f32(&call.args, 1, Some("minor"), call.span)?;
+            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(24.0) as u32;
+            let tube_segs = opt_arg_f32(&call.args, 3, Some("tube_segs")).unwrap_or(14.0) as u32;
+            Ok(GeomMesh::make_torus(major_r, minor_r, segs, tube_segs))
+        }
+        "extrude" => {
+            let pts_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error("E_GEOM_ARG", "extrude([(x,z), ...], height) requires a 2D point list", Some(call.span.line), Some(call.span.col), None)
+            })?;
+            let pts = eval_const_vec2_list(&pts_arg.value)?;
+            let h = arg_f32(&call.args, 1, Some("height"), call.span)?;
+            Ok(GeomMesh::make_extrude(&pts, h))
+        }
+        "revolve" => {
+            let pts_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error("E_GEOM_ARG", "revolve([(r,y), ...], segs=24) requires a 2D profile list", Some(call.span.line), Some(call.span.col), None)
+            })?;
+            let pts = eval_const_vec2_list(&pts_arg.value)?;
+            let segs = opt_arg_f32(&call.args, 1, Some("segs")).unwrap_or(24.0) as u32;
+            Ok(GeomMesh::make_revolve(&pts, segs))
+        }
+        "tube" => {
+            let pts_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error("E_GEOM_ARG", "tube([(x,y,z), ...], radius, segs=12) requires a 3D point list", Some(call.span.line), Some(call.span.col), None)
+            })?;
+            let pts = eval_const_vec3_list(&pts_arg.value)?;
+            let radius = arg_f32(&call.args, 1, Some("radius"), call.span)?;
+            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(12.0) as u32;
+            Ok(GeomMesh::make_tube(&pts, radius, segs))
+        }
         other => {
             if let Some(m) = existing_parts.get(other) {
                 Ok(m.clone())
@@ -679,7 +720,7 @@ fn eval_primitive(
                     format!("unknown geometry primitive '{}'", other),
                     Some(call.span.line),
                     Some(call.span.col),
-                    Some("Valid primitives: box(w,h,d), cyl(r,h,segs=24), sphere(r,segs=24), cone(r,h,segs=24), plane(w,d)".to_string()),
+                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube".to_string()),
                 ))
             }
         }
@@ -711,7 +752,7 @@ fn eval_mesh_expr(
         }),
         other => Err(Diagnostic::error(
             "E_BAD_GEOM_ARG",
-            "expected a geometry expression (box/cyl/sphere/cone/part)",
+            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/part)",
             Some(other.span().line),
             Some(other.span().col),
             None,
@@ -760,14 +801,18 @@ fn apply_pipe_op(
             mesh.merge_with(&other, &op.name);
         }
         "cut" => {
-            // In v0.1, validate tool geometry and record cut bounding box check (full exact CSG lands in v0.2)
             let first = op.args.first().ok_or_else(|| {
                 Diagnostic::error("E_PIPE_ARG", "cut() requires a tool part argument", Some(op.span.line), Some(op.span.col), None)
             })?;
             let tool = eval_mesh_expr(&first.value, existing_parts)?;
-            if mesh.aabb().overlap_depth(&tool.aabb()) <= 0.0 {
-                mesh.warnings.push("cut() tool does not intersect target part bounding box".to_string());
-            }
+            mesh.csg_subtract(&tool);
+        }
+        "intersect" => {
+            let first = op.args.first().ok_or_else(|| {
+                Diagnostic::error("E_PIPE_ARG", "intersect() requires a tool part argument", Some(op.span.line), Some(op.span.col), None)
+            })?;
+            let tool = eval_mesh_expr(&first.value, existing_parts)?;
+            mesh.csg_intersect(&tool);
         }
         "mirror" => {
             let axis = match op.args.first().map(|a| &a.value) {
@@ -788,29 +833,53 @@ fn apply_pipe_op(
             mesh.array(n, step.to_array());
         }
         "mat" => {
+            let mut mat = if mesh.has_explicit_mat {
+                mesh.material.clone()
+            } else {
+                Material::default()
+            };
             if let Some(first) = op.args.first() {
                 if first.name.is_none() {
                     if let Expr::Str(hex, sp) = &first.value {
-                        mesh.material.color = parse_hex_color(hex).map_err(|msg| {
+                        mat.color = parse_hex_color(hex).map_err(|msg| {
                             Diagnostic::error("E_BAD_COLOR", msg, Some(sp.line), Some(sp.col), Some("Use hex format \"#rrggbb\"".to_string()))
                         })?;
                     } else if let Ok(v) = eval_const_vec3(&first.value) {
-                        mesh.material.color = v.to_array();
+                        mat.color = v.to_array();
                     }
                 }
             }
             if let Some(v) = opt_arg_f32(&op.args, 99, Some("metallic")) {
-                mesh.material.metallic = v;
+                mat.metallic = v;
             }
             if let Some(v) = opt_arg_f32(&op.args, 99, Some("roughness")) {
-                mesh.material.roughness = v;
+                mat.roughness = v;
             }
             if let Some(v) = opt_arg_f32(&op.args, 99, Some("emissive")) {
-                mesh.material.emissive = v;
+                mat.emissive = v;
             }
             if let Some(v) = opt_arg_f32(&op.args, 99, Some("opacity")) {
-                mesh.material.opacity = v;
+                mat.opacity = v;
             }
+            if let Some(p_arg) = op.args.iter().find(|a| a.name.as_deref() == Some("pattern")) {
+                let name = match &p_arg.value {
+                    Expr::Str(s, _) | Expr::Ident(s, _) => s.as_str(),
+                    _ => "",
+                };
+                mat.pattern = SurfacePattern::parse(name).ok_or_else(|| {
+                    Diagnostic::error(
+                        "E_BAD_PATTERN",
+                        format!("unknown surface pattern '{}'", name),
+                        Some(p_arg.span.line),
+                        Some(p_arg.span.col),
+                        Some("Valid patterns: solid, asphalt, grid, windows, metal, carbon, checker, concrete, hex".to_string()),
+                    )
+                })?;
+            }
+            if let Some(v) = opt_arg_f32(&op.args, 99, Some("scale")) {
+                mat.pattern_scale = v.max(0.05);
+            }
+            mesh.apply_material(mat);
         }
         other => {
             return Err(Diagnostic::error(
@@ -818,7 +887,7 @@ fn apply_pipe_op(
                 format!("unknown pipe operation '{}'", other),
                 Some(op.span.line),
                 Some(op.span.col),
-                Some("Valid ops: at, rot, scale, bevel, add, cut, join, mirror, array, mat".to_string()),
+                Some("Valid ops: at, rot, scale, bevel, add, cut, intersect, join, mirror, array, mat".to_string()),
             ));
         }
     }
@@ -859,6 +928,7 @@ fn eval_prefab(
             "body" => match v {
                 PropValue::Expr(Expr::Ident(s, _)) if s == "static" => body = BodyKind::Static,
                 PropValue::Expr(Expr::Ident(s, _)) if s == "kinematic" => body = BodyKind::Kinematic,
+                PropValue::Expr(Expr::Ident(s, _)) if s == "decorative" => body = BodyKind::Decorative,
                 PropValue::Call { name, args } if name == "dynamic" => {
                     let mass = opt_arg_f32(args, 0, Some("mass")).unwrap_or(10.0);
                     if mass <= 0.0 {
@@ -875,7 +945,7 @@ fn eval_prefab(
                 _ => {
                     return Err(Diagnostic::error(
                         "E_BAD_BODY",
-                        "body must be `static`, `kinematic`, or `dynamic(mass=...)`",
+                        "body must be `static`, `kinematic`, `decorative`, or `dynamic(mass=...)`",
                         Some(span.line),
                         Some(span.col),
                         None,
@@ -980,6 +1050,7 @@ fn eval_player(
     entity_id: u32,
     pl: &PlayerDecl,
     entity_ids: &HashMap<String, u32>,
+    parts: &HashMap<String, GeomMesh>,
 ) -> Result<PlayerConfig, Diagnostic> {
     let mut mode = PlayerMode::Fps;
     let mut spawn = Vec3::new(0.0, 1.1, 0.0);
@@ -987,6 +1058,7 @@ fn eval_player(
     let mut jump = 6.5;
     let mut height = 1.8;
     let mut radius = 0.35;
+    let mut mesh_part: Option<String> = None;
 
     for (k, v, span) in &pl.props {
         match k.as_str() {
@@ -1019,6 +1091,20 @@ fn eval_player(
                     return Err(Diagnostic::error("E_PLAYER_MODE", "mode must be fps, tps, or vehicle(target=...)", Some(span.line), Some(span.col), None));
                 }
             },
+            "mesh" => {
+                if let PropValue::Expr(Expr::Ident(n, _)) = v {
+                    if !parts.contains_key(n) {
+                        return Err(Diagnostic::error(
+                            "E_UNKNOWN_PART",
+                            format!("player '{}' references unknown part '{}'", pl.name, n),
+                            Some(span.line),
+                            Some(span.col),
+                            Some(format!("Define `part {} = ...` before player '{}'", n, pl.name)),
+                        ));
+                    }
+                    mesh_part = Some(n.clone());
+                }
+            }
             "spawn" => {
                 if let PropValue::Expr(e) = v {
                     spawn = eval_const_vec3(e)?;
@@ -1062,6 +1148,7 @@ fn eval_player(
         jump,
         height,
         radius,
+        mesh_part,
     })
 }
 
@@ -1180,6 +1267,125 @@ fn eval_camera(c: &CameraDecl) -> Result<CameraConfig, Diagnostic> {
         look,
         fov,
     })
+}
+
+fn eval_light(l: &LightDecl) -> Result<LightConfig, Diagnostic> {
+    let mut at = Vec3::new(0.0, 5.0, 0.0);
+    let mut color = [1.0f32, 1.0, 1.0];
+    let mut intensity = 12.0f32;
+    let mut radius = 24.0f32;
+    for (k, v, span) in &l.props {
+        match k.as_str() {
+            "at" => {
+                if let PropValue::Expr(e) = v {
+                    at = eval_const_vec3(e)?;
+                }
+            }
+            "color" => {
+                if let PropValue::Expr(Expr::Str(hex, sp)) = v {
+                    color = parse_hex_color(hex).map_err(|msg| {
+                        Diagnostic::error("E_BAD_COLOR", msg, Some(sp.line), Some(sp.col), None)
+                    })?;
+                } else if let PropValue::Expr(e) = v {
+                    color = eval_const_vec3(e)?.to_array();
+                }
+            }
+            "intensity" => {
+                if let PropValue::Expr(e) = v {
+                    intensity = eval_const_f32(e)?.max(0.0);
+                }
+            }
+            "radius" | "range" => {
+                if let PropValue::Expr(e) = v {
+                    radius = eval_const_f32(e)?.max(0.5);
+                }
+            }
+            other => {
+                return Err(Diagnostic::error(
+                    "E_LIGHT_PROP",
+                    format!("unknown light property '{}'", other),
+                    Some(span.line),
+                    Some(span.col),
+                    Some("Valid light properties: at, color, intensity, radius".to_string()),
+                ));
+            }
+        }
+    }
+    Ok(LightConfig {
+        name: l.name.clone(),
+        at,
+        color,
+        intensity,
+        radius,
+    })
+}
+
+fn eval_const_vec2_list(expr: &Expr) -> Result<Vec<[f32; 2]>, Diagnostic> {
+    let Expr::List(items, span) = expr else {
+        let sp = expr.span();
+        return Err(Diagnostic::error(
+            "E_BAD_POINT_LIST",
+            "expected list of 2D points `[(x0, y0), (x1, y1), ...]`",
+            Some(sp.line),
+            Some(sp.col),
+            None,
+        ));
+    };
+    if items.len() < 2 {
+        return Err(Diagnostic::error(
+            "E_BAD_POINT_LIST",
+            "point list must contain at least 2 points",
+            Some(span.line),
+            Some(span.col),
+            None,
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        match it {
+            Expr::Vec2(x, y, _) => {
+                out.push([eval_const_f32(x)?, eval_const_f32(y)?]);
+            }
+            other => {
+                let sp = other.span();
+                return Err(Diagnostic::error(
+                    "E_BAD_POINT_LIST",
+                    "expected 2D tuple `(x, y)` in point list",
+                    Some(sp.line),
+                    Some(sp.col),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn eval_const_vec3_list(expr: &Expr) -> Result<Vec<[f32; 3]>, Diagnostic> {
+    let Expr::List(items, span) = expr else {
+        let sp = expr.span();
+        return Err(Diagnostic::error(
+            "E_BAD_POINT_LIST",
+            "expected list of 3D points `[(x0, y0, z0), ...]`",
+            Some(sp.line),
+            Some(sp.col),
+            None,
+        ));
+    };
+    if items.len() < 2 {
+        return Err(Diagnostic::error(
+            "E_BAD_POINT_LIST",
+            "3D path must contain at least 2 points",
+            Some(span.line),
+            Some(span.col),
+            None,
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        out.push(eval_const_vec3(it)?.to_array());
+    }
+    Ok(out)
 }
 
 fn eval_state_default(
@@ -1739,6 +1945,13 @@ fn check_expr(
             Some(span.line),
             Some(span.col),
             None,
+        )),
+        Expr::List(_, span) | Expr::Vec2(_, _, span) => Err(Diagnostic::error(
+            "E_GEOM_LITERAL_IN_LOGIC",
+            "2D tuples and non-empty list literals are only supported in geometry expressions (extrude/revolve/tube)",
+            Some(span.line),
+            Some(span.col),
+            Some("For runtime lists, declare `list<T, N> = []` in `state` and use `.push()`".to_string()),
         )),
     }
 }

@@ -1,7 +1,8 @@
-// Micro-game 06: NEON HORIZON — Endless Cyberpunk Multi-Sector Runner
-// Built via the standard AI agent workflow (`vsdbox spec` -> `check` -> `verify` -> `render` -> `pack`).
-// Features: multi-part stylized sci-fi skyline, neon highway gantries, 3-lane endless obstacle recycling,
-// sector/level progression, combo multiplier, shield + i-frames, EMP overdrive pulse, and full contracts.
+// Micro-game 06: NEON HORIZON — Endless Cyberpunk Multi-Sector Runner (AAA Visuals + DSL v0.2)
+// Showcases: multi-material parts, procedural PBR patterns (asphalt/windows/metal/carbon/hex),
+// advanced procedural geometry (torus, extrude, revolve, tube) + exact CSG cut(),
+// `body: decorative` (opaque zero-collider architecture), `player { mesh: ship_hull }`,
+// point lights (`light { ... }`) + shadows + bloom, bounded state lists, raycast radar, and contracts.
 
 world {
   title: "NEON HORIZON: Endless Cyber Runner"
@@ -14,154 +15,140 @@ world {
 }
 
 // ============================================================================
-// 1. ARCHITECTURAL & HERO 3D GEOMETRY (Pipe-DSL)
+// 1. MULTI-MATERIAL PROCEDURAL & CSG 3D GEOMETRY
 // ============================================================================
 
-// Main obsidian cyber-highway deck with raised side curbs
+// Wet rain-slicked obsidian cyber-highway with brushed titanium curbs & glowing cyan lane strips
 part highway_deck = box(14.0, 0.6, 170.0)
-  | add(box(0.7, 0.9, 170.0) | at(-7.1, 0.35, 0))
-  | add(box(0.7, 0.9, 170.0) | at( 7.1, 0.35, 0))
-  | mat("#0f172a", metallic=0.65, roughness=0.35)
+  | mat("#141c2f", metallic=0.35, roughness=0.42, pattern="asphalt", scale=0.6)
+  | add(box(0.85, 0.95, 170.0) | at(-7.1, 0.35, 0) | mat("#334155", metallic=0.85, roughness=0.28, pattern="metal", scale=0.4))
+  | add(box(0.85, 0.95, 170.0) | at( 7.1, 0.35, 0) | mat("#334155", metallic=0.85, roughness=0.28, pattern="metal", scale=0.4))
+  | add(box(0.18, 0.10, 170.0) | at(-6.5, 0.36, 0) | mat("#06b6d4", emissive=1.15, roughness=0.15))
+  | add(box(0.18, 0.10, 170.0) | at( 6.5, 0.36, 0) | mat("#06b6d4", emissive=1.15, roughness=0.15))
+  | add(box(0.10, 0.06, 170.0) | at(-2.2, 0.34, 0) | mat("#22d3ee", emissive=0.95, roughness=0.15))
+  | add(box(0.10, 0.06, 170.0) | at( 2.2, 0.34, 0) | mat("#22d3ee", emissive=0.95, roughness=0.15))
 
-// Glowing cyan lane guide rails & side strips (2 outer rails + 2 lane dividers)
-part neon_rails = box(0.16, 0.08, 170.0) | at(-6.5, 0.34, 0)
-  | add(box(0.16, 0.08, 170.0) | at( 6.5, 0.34, 0))
-  | add(box(0.08, 0.04, 170.0) | at(-2.2, 0.32, 0))
-  | add(box(0.08, 0.04, 170.0) | at( 2.2, 0.32, 0))
-  | mat("#06b6d4", emissive=0.95, roughness=0.2)
-
-// Repeating overhead cyberpunk structural gantry arches (dark titanium frame)
-part gantry_frame = box(0.9, 10.5, 1.1) | at(-7.8, 5.2, 0)
-  | add(box(0.9, 10.5, 1.1) | at( 7.8, 5.2, 0))
-  | add(box(17.2, 1.0, 1.3) | at( 0.0, 10.4, 0))
-  | add(box(2.2, 0.6, 1.2) | rot(0, 0, -35) | at(-6.6, 9.2, 0))
-  | add(box(2.2, 0.6, 1.2) | rot(0, 0,  35) | at( 6.6, 9.2, 0))
+// Swept architectural cyberpunk highway arches built with `tube(...)` + multi-material neon ribs
+part cyber_gantries = tube([(-8.0, 0.0, 0.0), (-7.8, 7.6, 0.0), (-4.8, 10.8, 0.0), (4.8, 10.8, 0.0), (7.8, 7.6, 0.0), (8.0, 0.0, 0.0)], 0.52, segs=10)
+  | mat("#1e293b", metallic=0.88, roughness=0.25, pattern="metal", scale=0.5)
+  | add(tube([(-7.25, 0.4, 0.52), (-7.1, 7.3, 0.52), (-4.5, 10.1, 0.52), (4.5, 10.1, 0.52), (7.1, 7.3, 0.52), (7.25, 0.4, 0.52)], 0.16, segs=8)
+      | mat("#ec4899", emissive=1.25, roughness=0.15))
+  | add(box(1.1, 0.6, 1.4) | at(-7.9, 0.3, 0.0) | mat("#0f172a", metallic=0.8, roughness=0.35))
+  | add(box(1.1, 0.6, 1.4) | at( 7.9, 0.3, 0.0) | mat("#0f172a", metallic=0.8, roughness=0.35))
   | array(8, step=(0, 0, -20.0))
-  | mat("#1e293b", metallic=0.85, roughness=0.3)
 
-// Glowing magenta neon accents along every overhead gantry
-part gantry_neon = box(14.8, 0.22, 0.35) | at(0.0, 9.85, 0.55)
-  | add(box(0.22, 8.8, 0.35) | at(-7.25, 4.8, 0.55))
-  | add(box(0.22, 8.8, 0.35) | at( 7.25, 4.8, 0.55))
-  | array(8, step=(0, 0, -20.0))
-  | mat("#ec4899", emissive=1.0, roughness=0.15)
+// Illuminated cyberpunk megastructure skyscrapers (`pattern="windows"`) flanking the highway
+part skyline_left = box(12.0, 46.0, 14.0) | at(-22.0, 20.0, -15.0)
+  | add(box(10.0, 62.0, 13.0) | at(-25.0, 28.0, -45.0))
+  | add(box(14.0, 38.0, 16.0) | at(-23.0, 16.0, -78.0))
+  | add(box(11.0, 74.0, 13.0) | at(-26.0, 34.0, -112.0))
+  | mat("#151e32", metallic=0.55, roughness=0.40, pattern="windows", scale=1.15)
+  | add(cone(2.2, 16.0, segs=8) | at(-26.0, 79.0, -112.0) | mat("#38bdf8", emissive=0.85, roughness=0.2))
+  | add(box(0.45, 34.0, 0.7) | at(-15.8, 22.0, -12.0) | mat("#38bdf8", emissive=1.15, roughness=0.15))
+  | add(box(0.45, 46.0, 0.7) | at(-19.8, 30.0, -42.0) | mat("#ec4899", emissive=1.10, roughness=0.15))
 
-// Brutalist sci-fi megastructure skyline towers flanking the highway
-part skyline_left = box(12.0, 42.0, 14.0) | at(-22.0, 18.0, -15.0)
-  | add(box(9.0, 56.0, 12.0)  | at(-25.0, 25.0, -45.0))
-  | add(box(14.0, 34.0, 16.0) | at(-23.0, 14.0, -78.0))
-  | add(box(10.0, 68.0, 12.0) | at(-26.0, 31.0, -112.0))
-  | add(cone(2.5, 14.0, segs=8) | at(-26.0, 72.0, -112.0))
-  | mat("#111827", metallic=0.7, roughness=0.45)
+part skyline_right = box(13.0, 52.0, 14.0) | at(23.0, 23.0, -22.0)
+  | add(box(10.5, 68.0, 13.0) | at(25.0, 31.0, -56.0))
+  | add(box(14.0, 42.0, 15.0) | at(22.0, 18.0, -90.0))
+  | add(box(12.0, 78.0, 13.0) | at(26.0, 36.0, -124.0))
+  | mat("#151e32", metallic=0.55, roughness=0.40, pattern="windows", scale=1.15)
+  | add(cone(2.5, 18.0, segs=8) | at(26.0, 84.0, -124.0) | mat("#f43f5e", emissive=0.85, roughness=0.2))
+  | add(box(0.45, 38.0, 0.7) | at(16.2, 26.0, -19.0) | mat("#06b6d4", emissive=1.15, roughness=0.15))
+  | add(box(0.45, 48.0, 0.7) | at(19.6, 33.0, -53.0) | mat("#a855f7", emissive=1.10, roughness=0.15))
 
-part skyline_right = box(13.0, 48.0, 14.0) | at(23.0, 21.0, -22.0)
-  | add(box(10.0, 62.0, 13.0) | at(25.0, 28.0, -56.0))
-  | add(box(14.0, 38.0, 15.0) | at(22.0, 16.0, -90.0))
-  | add(box(11.0, 72.0, 13.0) | at(26.0, 33.0, -124.0))
-  | add(cone(2.8, 16.0, segs=8) | at(26.0, 77.0, -124.0))
-  | mat("#111827", metallic=0.7, roughness=0.45)
+// Monumental Horizon Citadel with CSG-carved glowing reactor spire & halo ring (`torus`)
+part horizon_citadel = box(30.0, 86.0, 18.0) | at(0, 40.0, -155.0)
+  | cut(box(10.0, 56.0, 22.0) | at(0, 28.0, -155.0))
+  | mat("#0e1526", metallic=0.75, roughness=0.32, pattern="windows", scale=0.95)
+  | add(box(14.0, 110.0, 10.0) | at(0, 52.0, -162.0) | mat("#0b1120", metallic=0.82, roughness=0.3, pattern="hex", scale=0.25))
+  | add(box(2.6, 82.0, 1.4) | at(0, 44.0, -150.0) | mat("#f43f5e", emissive=1.35, roughness=0.12))
+  | add(torus(11.0, 0.75, segs=28, tube_segs=10) | rot(90, 0, 0) | at(0, 62.0, -146.0) | mat("#ec4899", emissive=1.25, roughness=0.15))
 
-// Glowing skyscraper window strips & skyline beacons
-part skyline_lights = box(0.4, 28.0, 0.8) | at(-15.9, 20.0, -12.0)
-  | add(box(0.4, 38.0, 0.8) | at(-20.4, 28.0, -42.0))
-  | add(box(0.4, 44.0, 0.8) | at(-20.9, 34.0, -108.0))
-  | add(box(0.4, 34.0, 0.8) | at( 16.4, 24.0, -19.0))
-  | add(box(0.4, 42.0, 0.8) | at( 19.9, 31.0, -53.0))
-  | add(box(0.4, 48.0, 0.8) | at( 20.4, 36.0, -120.0))
-  | mat("#38bdf8", emissive=0.95, roughness=0.2)
+// Sculpted multi-material Cyber-Hovercraft (`extrude` delta wings + `revolve` twin thrusters + cockpit + neon trim)
+part ship_hull = extrude([(0.0, -1.95), (1.42, 0.65), (1.12, 1.35), (0.38, 1.10), (-0.38, 1.10), (-1.12, 1.35), (-1.42, 0.65)], 0.34)
+  | mat("#cbd5e1", metallic=0.88, roughness=0.20, pattern="carbon", scale=2.2)
+  | add(box(0.72, 0.34, 1.45) | bevel(top, 0.08, segs=3) | at(0, 0.28, -0.05) | mat("#0ea5e9", metallic=0.2, roughness=0.10, emissive=0.55, opacity=0.88))
+  | add(revolve([(0.24, -0.35), (0.28, 0.05), (0.19, 0.40)], segs=14) | rot(90, 0, 0) | at(-0.62, 0.0, 1.25) | mat("#334155", metallic=0.92, roughness=0.22))
+  | add(revolve([(0.24, -0.35), (0.28, 0.05), (0.19, 0.40)], segs=14) | rot(90, 0, 0) | at( 0.62, 0.0, 1.25) | mat("#334155", metallic=0.92, roughness=0.22))
+  | add(cone(0.18, 0.48, segs=12) | rot(90, 0, 0) | at(-0.62, 0.0, 1.72) | mat("#22d3ee", emissive=1.65, roughness=0.1))
+  | add(cone(0.18, 0.48, segs=12) | rot(90, 0, 0) | at( 0.62, 0.0, 1.72) | mat("#22d3ee", emissive=1.65, roughness=0.1))
+  | add(box(0.10, 0.10, 1.65) | rot(0, -28, 0) | at(-0.92, 0.18, 0.0) | mat("#38bdf8", emissive=1.25, roughness=0.15))
+  | add(box(0.10, 0.10, 1.65) | rot(0,  28, 0) | at( 0.92, 0.18, 0.0) | mat("#38bdf8", emissive=1.25, roughness=0.15))
 
-// Horizon citadel monolith (focal landmark in the distance)
-part horizon_citadel = box(28.0, 82.0, 18.0) | at(0, 38.0, -155.0)
-  | add(box(16.0, 105.0, 14.0) | at(0, 50.0, -158.0))
-  | add(cone(6.0, 24.0, segs=8) | at(0, 114.0, -158.0))
-  | mat("#0b1120", metallic=0.8, roughness=0.35)
+// Multi-material crimson laser barrier (titanium pylons + glowing plasma laser beams)
+part laser_barrier = box(0.50, 2.1, 0.85) | at(-1.85, 0.3, 0)
+  | add(box(0.50, 2.1, 0.85) | at(1.85, 0.3, 0))
+  | mat("#334155", metallic=0.88, roughness=0.28, pattern="metal", scale=1.2)
+  | add(box(3.5, 0.32, 0.24) | at(0, 0.65, 0) | mat("#ef4444", emissive=1.35, roughness=0.12))
+  | add(box(3.5, 0.32, 0.24) | at(0, -0.15, 0) | mat("#ef4444", emissive=1.35, roughness=0.12))
 
-part citadel_core = box(3.2, 76.0, 1.0) | at(0, 42.0, -145.5)
-  | add(box(18.0, 1.8, 1.0) | at(0, 62.0, -145.5))
-  | mat("#f43f5e", emissive=1.0, roughness=0.15)
+// Heavy hex-armored monolith with CSG-carved glowing amber core window
+part cyber_pillar = box(3.2, 3.6, 2.4)
+  | cut(box(1.5, 1.8, 2.8) | at(0, 0.2, 0))
+  | mat("#1e293b", metallic=0.80, roughness=0.30, pattern="hex", scale=1.1)
+  | add(box(3.45, 0.32, 2.65) | at(0, 1.75, 0) | mat("#f97316", emissive=0.95, roughness=0.2))
+  | add(cyl(0.45, 1.7, segs=12) | at(0, 0.2, 0) | mat("#fb923c", emissive=1.30, roughness=0.15))
 
-// Sculpted multi-part player Cyber-Hovercraft (visual craft tracking runner)
-part ship_hull = box(1.3, 0.42, 2.8) | bevel(all, 0.08, segs=3)
-  | add(box(2.5, 0.16, 1.2) | at(0, -0.05, 0.35))
-  | add(box(0.65, 0.32, 1.1) | at(0, 0.30, 0.15))
-  | add(cyl(0.24, 0.7, segs=12) | rot(90, 0, 0) | at(-0.75, 0.0, 1.35))
-  | add(cyl(0.24, 0.7, segs=12) | rot(90, 0, 0) | at( 0.75, 0.0, 1.35))
-  | mat("#e2e8f0", metallic=0.85, roughness=0.22)
+// Collectible Energy Core crystal surrounded by an angled cyan gyroscope torus
+part energy_core = sphere(0.55, segs=16)
+  | mat("#facc15", metallic=0.65, roughness=0.18, emissive=1.25)
+  | add(torus(0.92, 0.11, segs=22, tube_segs=10) | rot(35, 0, 20) | mat("#22d3ee", emissive=1.15, roughness=0.15))
 
-// Sculpted crimson laser barrier hazard (pylons + plasma beam)
-part laser_barrier = box(3.6, 1.4, 0.55) | bevel(all, 0.06, segs=3)
-  | add(box(0.45, 2.1, 0.85) | at(-1.85, 0.3, 0))
-  | add(box(0.45, 2.1, 0.85) | at( 1.85, 0.3, 0))
-  | mat("#ef4444", metallic=0.3, roughness=0.25, emissive=0.85)
-
-// Heavy armored monolith obstacle (taller, must dodge laterally)
-part cyber_pillar = box(3.2, 3.6, 2.4) | bevel(vertical, 0.18, segs=4)
-  | add(box(3.5, 0.35, 2.6) | at(0, 1.7, 0))
-  | mat("#f97316", metallic=0.6, roughness=0.3, emissive=0.45)
-
-// Collectible Energy Core crystal (golden-cyan glowing beacon)
-part energy_core = sphere(0.65, segs=16)
-  | add(cyl(0.95, 0.14, segs=20))
-  | mat("#facc15", metallic=0.7, roughness=0.2, emissive=0.95)
-
-// Breakable Security Drone (can be destroyed with `fire` plasma bolt!)
-part security_drone = sphere(0.85, segs=18)
-  | add(box(2.2, 0.22, 0.35))
-  | add(box(0.35, 0.22, 2.2))
-  | mat("#a855f7", metallic=0.75, roughness=0.25, emissive=0.75)
+// Armored Security Drone (metallic shell + glowing cyclops eye + purple hover rotor torus)
+part security_drone = sphere(0.75, segs=16)
+  | mat("#1e293b", metallic=0.90, roughness=0.22, pattern="hex", scale=2.0)
+  | add(sphere(0.32, segs=12) | at(0, 0.0, 0.62) | mat("#f43f5e", emissive=1.45, roughness=0.12))
+  | add(torus(1.18, 0.13, segs=24, tube_segs=10) | mat("#a855f7", emissive=1.20, roughness=0.18))
 
 // Player plasma bolt projectile
-part plasma_bolt = cyl(0.16, 1.6, segs=10) | rot(90, 0, 0)
-  | mat("#22d3ee", emissive=1.0, roughness=0.1)
+part plasma_bolt = cyl(0.15, 1.8, segs=10) | rot(90, 0, 0)
+  | mat("#22d3ee", emissive=1.55, roughness=0.1)
 
 // ============================================================================
-// 2. PREFABS & SCENE ENTITIES
+// 2. PREFABS, LIGHTS & SCENE ENTITIES
 // ============================================================================
 
-prefab deck_p      { mesh: highway_deck,    body: static,    collider: box, friction: 0.4 }
-prefab deco_rail_p { mesh: neon_rails,      body: static,    collider: box, trigger: true }
-prefab gantry_p    { mesh: gantry_frame,    body: static,    collider: trimesh }
-prefab g_neon_p    { mesh: gantry_neon,     body: static,    collider: trimesh }
-prefab sky_l_p     { mesh: skyline_left,    body: static,    collider: box }
-prefab sky_r_p     { mesh: skyline_right,   body: static,    collider: box }
-prefab sky_lit_p   { mesh: skyline_lights,  body: static,    collider: trimesh }
-prefab citadel_p   { mesh: horizon_citadel, body: static,    collider: box }
-prefab cit_core_p  { mesh: citadel_core,    body: static,    collider: box }
+prefab deck_p      { mesh: highway_deck,    body: static,     collider: box, friction: 0.4 }
+prefab gantry_p    { mesh: cyber_gantries,  body: decorative }
+prefab sky_l_p     { mesh: skyline_left,    body: decorative }
+prefab sky_r_p     { mesh: skyline_right,   body: decorative }
+prefab citadel_p   { mesh: horizon_citadel, body: decorative }
 
-prefab ship_p      { mesh: ship_hull,       body: kinematic, collider: box, trigger: true }
 prefab barrier_p   { mesh: laser_barrier,   body: kinematic, collider: box, trigger: true, tags: ["hazard"] }
 prefab pillar_p    { mesh: cyber_pillar,    body: kinematic, collider: box, trigger: true, tags: ["hazard"] }
 prefab core_p      { mesh: energy_core,     body: kinematic, collider: sphere, trigger: true, tags: ["core"] }
 prefab drone_p     { mesh: security_drone,  body: kinematic, collider: sphere, tags: ["drone"] }
 prefab bolt_p      { mesh: plasma_bolt,     body: dynamic(mass=0.4), collider: sphere, tags: ["bolt"] }
 
-// Static world environment
+// Static highway + zero-collider opaque decorative cyberpunk architecture
 entity road:       deck_p      at (0, -0.3, -68.0)
-entity rails:      deco_rail_p at (0, -0.3, -68.0)
 entity gantries:   gantry_p    at (0,  0.0,  -8.0)
-entity g_lights:   g_neon_p    at (0,  0.0,  -8.0)
 entity city_l:     sky_l_p     at (0,  0.0,   0.0)
 entity city_r:     sky_r_p     at (0,  0.0,   0.0)
-entity city_glow:  sky_lit_p   at (0,  0.0,   0.0)
 entity citadel:    citadel_p   at (0,  0.0,   0.0)
-entity cit_glow:   cit_core_p  at (0,  0.0,   0.0)
 
-// Visual hover-ship synced to player runner (banks dynamically on lane changes)
-entity hero_ship:  ship_p      at (0, 0.7, 0.0)
+// Atmospheric neon highway lights illuminating the wet asphalt & hover-ship hull
+light hero_rim   { at: ( 0.0, 3.8,   4.5), color: "#38bdf8", intensity: 16.0, radius: 24.0 }
+light gate_l1    { at: ( 0.0, 8.6,  -8.0), color: "#ec4899", intensity: 28.0, radius: 34.0 }
+light gate_l2    { at: ( 0.0, 8.6, -28.0), color: "#06b6d4", intensity: 28.0, radius: 34.0 }
+light gate_l3    { at: ( 0.0, 8.6, -48.0), color: "#ec4899", intensity: 28.0, radius: 34.0 }
+light gate_l4    { at: ( 0.0, 8.6, -68.0), color: "#a855f7", intensity: 26.0, radius: 34.0 }
 
+// Player directly renders using the custom sculpted multi-material `ship_hull` mesh!
 player pilot {
   mode: tps
-  spawn: (0, 1.1, 0.0)
+  mesh: ship_hull
+  spawn: (0, 1.0, 0.0)
   speed: 11.0
   jump: 11.0
-  height: 1.6
+  height: 1.4
   radius: 0.4
 }
 
 // Cinematic cameras for visual inspection
-camera chase_cam     { at: (0.0, 4.8, 10.5),   look: (0.0, 2.2, -32.0), fov: 62 }
-camera city_hero_cam { at: (9.5, 6.2, 11.0),   look: (0.0, 3.0, -30.0), fov: 58 }
-camera low_angle_cam { at: (-5.8, 2.4, 7.5),   look: (0.0, 3.8, -42.0), fov: 65 }
+camera chase_cam     { at: (0.0, 4.4, 9.2),    look: (0.0, 2.0, -32.0), fov: 62 }
+camera city_hero_cam { at: (9.2, 5.8, 10.2),   look: (0.0, 2.8, -30.0), fov: 58 }
+camera low_angle_cam { at: (-5.4, 2.2, 7.2),   look: (0.0, 3.6, -42.0), fov: 65 }
 
 // ============================================================================
 // 3. STATE, PURE CONTRACT FUNCTIONS & ENDLESS GAME LOGIC (DSL v0.2)
@@ -261,14 +248,14 @@ on_input(inp) {
     return
   }
 
-  // Clamp player strictly to the highway corridor (no walking off the front/back)
+  // Clamp player strictly to the highway corridor
   let pp = pos(pilot)
   let cx = clamp(pp.x, -5.4, 5.4)
   set_pos(pilot, (cx, pp.y, 0.0))
 
   // Plasma cannon (`fire`) to blast approaching security drones
   if inp.fire && state.fire_cd <= 0.0 {
-    let origin = (cx, pp.y + 0.35, -1.8)
+    let origin = (cx, pp.y + 0.35, -2.2)
     if let b = spawn(bolt_p, origin, (0, 0, 0)) {
       set_vel(b, (0.0, 1.5, -55.0))
       state.fire_cd = 0.30
@@ -318,7 +305,6 @@ on_collide(a, b, impulse) {
     despawn(a)
     state.score = state.score + 150 * state.combo
     state.combo = next_combo(state.combo, 1)
-    // Recycle drone far ahead in endless loop
     let lx = pick_lane_x(rand_f32())
     set_pos(b, (lx, 1.50, -92.0))
   }
@@ -352,19 +338,17 @@ on_tick(dt) {
     state.score = state.score + 100 * state.level
   }
 
-  // Keep pilot locked to Z = 0 corridor and sync sculpted hover-ship with dynamic banking
+  // Keep pilot locked to Z = 0 corridor and apply dynamic hover-ship banking directly to player mesh!
   let pp = pos(pilot)
   let pv = vel(pilot)
   let cx = clamp(pp.x, -5.4, 5.4)
   set_pos(pilot, (cx, pp.y, 0.0))
-  let hover_y = max(0.55, pp.y - 0.35) + 0.06 * sin(state.elapsed * 5.0)
-  set_pos(hero_ship, (cx, hover_y, 0.0))
   let bank_deg = clamp(-pv.x * 2.4, -24.0, 24.0)
   let pitch_deg = 2.5 * cos(state.elapsed * 4.0)
-  set_rot(hero_ship, (pitch_deg, 0.0, bank_deg))
+  set_rot(pilot, (pitch_deg, 0.0, bank_deg))
 
   // Forward tactical raycast radar (detects drones ahead for HUD target lock)
-  if let h = raycast((cx, pp.y + 0.35, -1.8), (0.0, 0.0, -1.0), 65.0) {
+  if let h = raycast((cx, pp.y + 0.35, -2.2), (0.0, 0.0, -1.0), 65.0) {
     state.lock_dist = h.dist
     state.target_locked = has_tag(h.entity, "drone")
   } else {
@@ -446,4 +430,3 @@ fuzz endless_stress_test {
   actions: ["move", "jump", "fire", "use"]
   expect: [ always => all_invariants_hold ]
 }
-

@@ -78,6 +78,15 @@ struct SimEntityMeta {
     tags: HashSet<i32>,
 }
 
+/// Visual-only decorative entity (zero physics body/collider overhead, opaque rendering).
+#[derive(Debug, Clone)]
+struct DecorativeEntityMeta {
+    part_name: String,
+    position: AbiVec3,
+    rotation_deg: AbiVec3,
+    tags: HashSet<i32>,
+}
+
 /// Deterministic Rapier3D physics host bridged to Wasmtime via `HostWorld`.
 pub struct RapierHostWorld {
     game: CompiledGame,
@@ -95,6 +104,7 @@ pub struct RapierHostWorld {
     soft_body_set: SoftBodySet,
     ccd_solver: CCDSolver,
     entities: BTreeMap<u32, SimEntityMeta>,
+    decorative_entities: BTreeMap<u32, DecorativeEntityMeta>,
     collider_to_entity: HashMap<ColliderHandle, u32>,
     next_entity_id: u32,
     wheel_drives: HashMap<u32, WheelDriveState>,
@@ -138,6 +148,7 @@ impl RapierHostWorld {
             soft_body_set: SoftBodySet::new(),
             ccd_solver: CCDSolver::new(),
             entities: BTreeMap::new(),
+            decorative_entities: BTreeMap::new(),
             collider_to_entity: HashMap::new(),
             next_entity_id: 1,
             wheel_drives: HashMap::new(),
@@ -176,7 +187,7 @@ impl RapierHostWorld {
                     SimEntityMeta {
                         body_handle: bh,
                         collider_handle: ch,
-                        part_name: None,
+                        part_name: pl.mesh_part.clone(),
                         is_trigger: false,
                         is_dynamic: true,
                         is_player: true,
@@ -202,7 +213,7 @@ impl RapierHostWorld {
     }
 
     fn snapshot_entities(&self) -> (Vec<EntitySnapshot>, Option<([f32; 3], [f32; 4])>) {
-        let mut list = Vec::with_capacity(self.entities.len());
+        let mut list = Vec::with_capacity(self.entities.len() + self.decorative_entities.len());
         let mut player_pose = None;
         let player_eid = self.game.player.as_ref().map(|p| p.entity_id);
         for (&eid, meta) in &self.entities {
@@ -228,6 +239,22 @@ impl RapierHostWorld {
                 });
             }
         }
+        for (&eid, dec) in &self.decorative_entities {
+            let rot = Rotation::from_euler(
+                EulerRot::XYZ,
+                dec.rotation_deg.x.to_radians(),
+                dec.rotation_deg.y.to_radians(),
+                dec.rotation_deg.z.to_radians(),
+            );
+            list.push(EntitySnapshot {
+                entity_id: eid,
+                part_name: Some(dec.part_name.clone()),
+                position: dec.position.to_array(),
+                rotation: [rot.x, rot.y, rot.z, rot.w],
+                is_trigger: false,
+                is_player: false,
+            });
+        }
         (list, player_pose)
     }
 
@@ -242,6 +269,27 @@ impl RapierHostWorld {
         let Some(prefab) = self.game.prefabs.iter().find(|p| p.id == prefab_id).cloned() else {
             return;
         };
+        let mut tags = HashSet::new();
+        for t in &prefab.tags {
+            if let Some(&sid) = self.string_ids.get(t) {
+                tags.insert(sid);
+            }
+        }
+
+        // Visual-only decorative entity: opaque mesh, zero Rapier body/collider overhead
+        if matches!(prefab.body, BodyKind::Decorative) && !is_wheel {
+            self.decorative_entities.insert(
+                eid,
+                DecorativeEntityMeta {
+                    part_name: prefab.part_name.clone(),
+                    position: pos,
+                    rotation_deg: rot_deg,
+                    tags,
+                },
+            );
+            return;
+        }
+
         let Some(mesh) = self.game.parts.get(&prefab.part_name).cloned() else {
             return;
         };
@@ -260,7 +308,7 @@ impl RapierHostWorld {
             (RigidBodyBuilder::kinematic_position_based(), false)
         } else {
             match prefab.body {
-                BodyKind::Static => (RigidBodyBuilder::fixed(), false),
+                BodyKind::Static | BodyKind::Decorative => (RigidBodyBuilder::fixed(), false),
                 BodyKind::Kinematic => (RigidBodyBuilder::kinematic_position_based(), false),
                 BodyKind::Dynamic { mass } => (
                     RigidBodyBuilder::dynamic()
@@ -287,13 +335,6 @@ impl RapierHostWorld {
 
         let ch = self.collider_set.insert_with_parent(col_builder.build(), bh, &mut self.rigid_body_set);
         self.collider_to_entity.insert(ch, eid);
-
-        let mut tags = HashSet::new();
-        for t in &prefab.tags {
-            if let Some(&sid) = self.string_ids.get(t) {
-                tags.insert(sid);
-            }
-        }
 
         self.entities.insert(
             eid,
@@ -467,6 +508,7 @@ impl RapierHostWorld {
     fn flush_despawns(&mut self) {
         let to_remove: Vec<u32> = self.pending_despawns.drain(..).collect();
         for eid in to_remove {
+            self.decorative_entities.remove(&eid);
             if let Some(meta) = self.entities.remove(&eid) {
                 self.collider_to_entity.remove(&meta.collider_handle);
                 self.rigid_body_set.remove(
@@ -617,6 +659,9 @@ impl HostWorld for RapierHostWorld {
                 return from_rapier_vec(rb.translation());
             }
         }
+        if let Some(dec) = self.decorative_entities.get(&entity_id) {
+            return dec.position;
+        }
         AbiVec3::ZERO
     }
 
@@ -636,6 +681,9 @@ impl HostWorld for RapierHostWorld {
                 return AbiVec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
             }
         }
+        if let Some(dec) = self.decorative_entities.get(&entity_id) {
+            return dec.rotation_deg;
+        }
         AbiVec3::ZERO
     }
 
@@ -652,6 +700,10 @@ impl HostWorld for RapierHostWorld {
                     rb.set_translation(v, true);
                 }
             }
+            return;
+        }
+        if let Some(dec) = self.decorative_entities.get_mut(&entity_id) {
+            dec.position = pos;
         }
     }
 
@@ -681,6 +733,10 @@ impl HostWorld for RapierHostWorld {
                     rb.set_rotation(rot, true);
                 }
             }
+            return;
+        }
+        if let Some(dec) = self.decorative_entities.get_mut(&entity_id) {
+            dec.rotation_deg = rot_deg;
         }
     }
 
@@ -722,7 +778,7 @@ impl HostWorld for RapierHostWorld {
     }
 
     fn spawn(&mut self, prefab_id: u32, pos: AbiVec3, rot_deg: AbiVec3) -> u32 {
-        if self.entities.len() >= 1024 {
+        if self.entities.len() + self.decorative_entities.len() >= 1024 {
             return 0;
         }
         let eid = self.next_entity_id;
@@ -736,9 +792,12 @@ impl HostWorld for RapierHostWorld {
     }
 
     fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool {
-        self.entities
+        if let Some(m) = self.entities.get(&entity_id) {
+            return m.tags.contains(&tag_str_id);
+        }
+        self.decorative_entities
             .get(&entity_id)
-            .map(|m| m.tags.contains(&tag_str_id))
+            .map(|d| d.tags.contains(&tag_str_id))
             .unwrap_or(false)
     }
 

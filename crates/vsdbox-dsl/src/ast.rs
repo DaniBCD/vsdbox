@@ -14,6 +14,7 @@ pub enum TopItem {
     Joint(JointDecl),
     Player(PlayerDecl),
     Camera(CameraDecl),
+    Light(LightDecl),
     State(StateDecl),
     Fn(FnDecl),
     Invariant(InvariantDecl),
@@ -100,6 +101,13 @@ pub struct PlayerDecl {
 
 #[derive(Debug, Clone)]
 pub struct CameraDecl {
+    pub name: String,
+    pub props: Vec<(String, PropValue, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct LightDecl {
     pub name: String,
     pub props: Vec<(String, PropValue, Span)>,
     pub span: Span,
@@ -310,6 +318,8 @@ pub enum Expr {
     Str(String, Span),
     Ident(String, Span),
     EmptyList(Span),
+    List(Vec<Expr>, Span),
+    Vec2(Box<Expr>, Box<Expr>, Span),
     Vec3(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     Unary {
         op: UnaryOp,
@@ -359,6 +369,8 @@ impl Expr {
             | Expr::Str(_, s)
             | Expr::Ident(_, s)
             | Expr::EmptyList(s)
+            | Expr::List(_, s)
+            | Expr::Vec2(_, _, s)
             | Expr::Vec3(_, _, _, s)
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }
