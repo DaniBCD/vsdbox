@@ -1,0 +1,18 @@
+// 03 | La laguna | Par 2
+part h3_agua1_m = box(6.9, 0.023, 3.4) | mat("#359eab", roughness=0.72, pattern="checker", scale=0.52)
+prefab h3_agua1_p { mesh: h3_agua1_m, body: decorative }
+part h3_junco_m = cyl(0.4, 0.32, segs=20) | mat("#ebc984", roughness=0.78)
+prefab h3_junco_p { mesh: h3_junco_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+part h3_junco_b_m = cyl(0.29, 0.32, segs=20) | mat("#ebc984", roughness=0.78)
+prefab h3_junco_b_p { mesh: h3_junco_b_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+
+fn hoyo_3() {
+  preparar("La laguna", 2, 2.7, -6.2)
+  if let e = spawn(h3_agua1_p, (-1.98, 0.013, -0.55), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h3_junco_p, (-2.3, 0.16, -3.05), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h3_junco_b_p, (-3.6, 0.16, -3.66), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}
+
+fn agua_3(x: f32, z: f32) -> bool {
+  (abs(x - (-1.98)) < 3.45 && abs(z - (-0.55)) < 1.7)
+}

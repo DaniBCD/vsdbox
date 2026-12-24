@@ -1,0 +1,14 @@
+// 04 | Banco de coral | Par 2
+part h4_coral_m = box(2.2, 0.65, 0.48) | bevel(all, 0.07, segs=2) | mat("#e88f79", roughness=0.78)
+prefab h4_coral_p { mesh: h4_coral_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h4_coral_b_m = box(1.25, 0.54, 0.48) | bevel(all, 0.07, segs=2) | mat("#cb766c", roughness=0.78)
+prefab h4_coral_b_p { mesh: h4_coral_b_m, body: static, collider: box, friction: 0.16, restitution: 0.54 }
+part h4_coral_c_m = cyl(0.53, 0.5, segs=20) | mat("#edac86", roughness=0.78)
+prefab h4_coral_c_p { mesh: h4_coral_c_m, body: static, collider: convex, friction: 0.11, restitution: 0.68 }
+
+fn hoyo_4() {
+  preparar("Banco de coral", 2, -2.9, -6.1)
+  if let e = spawn(h4_coral_p, (0.0, 0.32, -2.35), (0.0, 31, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h4_coral_b_p, (2.5, 0.26, -0.65), (0.0, -24, 0.0)) { state.piezas.push(e) }
+  if let e = spawn(h4_coral_c_p, (-3.55, 0.25, 1.2), (0.0, 0.0, 0.0)) { state.piezas.push(e) }
+}
