@@ -7,15 +7,12 @@ state {
   @hud total: i32 = 0
   @hud potencia: f32 = 78.0
   @hud juego: str = "A/D apunta, W/S potencia, F golpea"
-  @hud tarjeta_1_a_3: vec3 = (0, 0, 0)
-  @hud tarjeta_4_a_6: vec3 = (0, 0, 0)
-  @hud tarjeta_7_a_9: vec3 = (0, 0, 0)
+  @hud tarjeta: list<i32, 9> = []
   objetivo: vec3 = (0, 0, -6.2)
   reposicion: vec3 = (0, 0.205, 7.0)
   angulo: f32 = 0.0
   pelotas: list<entity, 1> = []
-  piezas: list<entity, 32> = []
-  boya: i32 = -1
+  boya: list<entity, 1> = []
   fase: i32 = 0 // 0 listo, 1 rodando, 2 embocado, 3 fin
   t: f32 = 0.0
   t_hoyo: f32 = 0.0
@@ -44,9 +41,9 @@ fn recrear_bola(x: f32, y: f32, z: f32) {
 }
 
 fn cargar_hoyo() {
-  for e in state.piezas { despawn(e) }
-  state.piezas.clear()
-  state.boya = -1
+  unload_groups()
+  for e in state.boya { despawn(e) }
+  state.boya.clear()
   if state.hoyo == 1 { hoyo_1() }
   if state.hoyo == 2 { hoyo_2() }
   if state.hoyo == 3 { hoyo_3() }
@@ -86,19 +83,7 @@ fn guia() {
 }
 
 fn anotar() {
-  let n = f32(state.golpes)
-  let a = state.tarjeta_1_a_3
-  let b = state.tarjeta_4_a_6
-  let c = state.tarjeta_7_a_9
-  if state.hoyo == 1 { state.tarjeta_1_a_3 = (n, a.y, a.z) }
-  if state.hoyo == 2 { state.tarjeta_1_a_3 = (a.x, n, a.z) }
-  if state.hoyo == 3 { state.tarjeta_1_a_3 = (a.x, a.y, n) }
-  if state.hoyo == 4 { state.tarjeta_4_a_6 = (n, b.y, b.z) }
-  if state.hoyo == 5 { state.tarjeta_4_a_6 = (b.x, n, b.z) }
-  if state.hoyo == 6 { state.tarjeta_4_a_6 = (b.x, b.y, n) }
-  if state.hoyo == 7 { state.tarjeta_7_a_9 = (n, c.y, c.z) }
-  if state.hoyo == 8 { state.tarjeta_7_a_9 = (c.x, n, c.z) }
-  if state.hoyo == 9 { state.tarjeta_7_a_9 = (c.x, c.y, n) }
+  state.tarjeta.set(state.hoyo - 1, state.golpes)
 }
 
 fn reponer() {
@@ -112,6 +97,15 @@ fn reponer() {
 }
 
 on_init {
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
+  state.tarjeta.push(0)
   state.pelotas.push(bola)
   cargar_hoyo()
   guia()
@@ -142,8 +136,7 @@ on_input(inp) {
 
 on_tick(dt) {
   state.t_hoyo = state.t_hoyo + dt
-  if state.boya >= 0 {
-    let flotador = state.piezas.get(state.boya)
+  for flotador in state.boya {
     set_pos(flotador, (sin(state.t_hoyo * 1.35) * 2.8, 0.26, -0.25))
   }
   if state.fase == 1 {
