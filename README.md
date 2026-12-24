@@ -125,6 +125,8 @@ Resultados reproducibles (`python3 bench/run_bench.py`, mediana de 3 corridas en
 | [`06_neon_horizon_endless`](examples/06_neon_horizon_endless.vsd) | 432 | 11/11 | 4537 B | 272.2 KB | 5.0 ms | 292.0 ms | 3180 | **181.5x** (10890 t/s) | 417.9 ms | Sí |
 | [`07_cs_dust_tactical`](examples/07_cs_dust_tactical.vsd) | 548 | 14/14 | 6462 B | 161.4 KB | 8.0 ms | 281.0 ms | 2820 | **167.3x** (10036 t/s) | 416.6 ms | Sí |
 
+[`08_costa_nueve`](examples/08_costa_nueve/) añade un campo de minigolf de nueve hoyos con reglas compartidas y un archivo por mapa. Su benchmark se puede ejecutar por separado con `python3 bench/run_bench.py --example 08_costa_nueve --output-dir /tmp/costa-nueve-bench`. La tabla de arriba conserva la medición anterior de los siete primeros juegos.
+
 Para evaluar entregas de agentes externos sobre la rúbrica automática de 100 puntos, consulta [`bench/AGENT_BENCH.md`](bench/AGENT_BENCH.md) y ejecuta:
 ```bash
 python3 bench/eval_agent.py path/to/agent_submission.vsd
@@ -167,6 +169,5 @@ cargo run --quiet --bin vsdbox -- mcp
 | [`crates/vsdbox-render`](crates/vsdbox-render) | Rasterizador 3D PBR determinista en CPU (cero GPU): sombras PCF, luces puntuales, texturas triplanares y *bloom* -> PNG |
 | [`crates/vsdbox-client`](crates/vsdbox-client) | Desktop Launcher, Biblioteca persistente de Mods y reproductor 3D nativo en **Bevy 0.20** |
 | [`crates/vsdbox-cli`](crates/vsdbox-cli) | Binario `vsdbox` (`spec`, `check`, `verify`, `render`, `pack`, `inspect`, `play`, `mcp`) |
-| [`tools/`](tools/) & [`bench/`](bench/) | Instaladores `install.sh`/`install.ps1`, benchmark de motor (7 juegos) y evaluador de agentes |
+| [`tools/`](tools/) & [`bench/`](bench/) | Instaladores `install.sh`/`install.ps1`, benchmark de motor y evaluador de agentes |
 | [`docs/`](docs/) & [`spec/SPEC.md`](spec/SPEC.md) | Estudio de viabilidad, arquitectura, especificación `.vsd` v0.2 y spec compacta |
-
