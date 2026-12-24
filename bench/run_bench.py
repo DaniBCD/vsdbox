@@ -30,6 +30,8 @@ EXAMPLES = [
     ("03_arena_fps", "examples/03_arena_fps.vsd", "arena_cam", 20),
     ("04_platformer_parkour", "examples/04_platformer_parkour.vsd", "side_overview", 80),
     ("05_demolition_bowling", "examples/05_demolition_bowling.vsd", "demo_cam", 60),
+    ("06_neon_horizon_endless", "examples/06_neon_horizon_endless.vsd", "chase_cam", 35),
+    ("07_cs_dust_tactical", "examples/07_cs_dust_tactical.vsd", "mid_overview_cam", 14),
 ]
 RUNS = 3
 

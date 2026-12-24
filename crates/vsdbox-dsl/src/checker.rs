@@ -1777,6 +1777,7 @@ fn check_expr(
                     // Input struct fields
                     return match field.as_str() {
                         "move" => Ok(TypeExpr::Vec3),
+                        "look_yaw" | "look_pitch" => Ok(TypeExpr::F32),
                         "jump" | "fire" | "use" | "alt" => Ok(TypeExpr::Bool),
                         _ => Err(Diagnostic::error("E_UNKNOWN_INPUT_FIELD", format!("unknown input field '{}'", field), Some(span.line), Some(span.col), None)),
                     };

@@ -1,0 +1,548 @@
+// Micro-game 07: DE_SOLARIS — Counter-Strike Style Tactical Defusal Shooter
+// Built with full v0.2 DSL + AAA visuals + exact CSG geometry:
+// - Mediterranean sandstone & concrete tactical map (CT Spawn -> Mid Archway -> Bombsite A)
+// - Exact CSG `cut()` mid archway & bunker embrasures, `revolve()` industrial barrels,
+//   `tube()` overhead power cables, `extrude()` tactical cover & sandbags, multi-material crates
+// - Authentic CS mechanics: deterministic hitscan `raycast()` respecting hard cover,
+//   headshot 1-tap detection, dual weapons (M4A1-S Rifle / USP-S Pistol via `alt`),
+//   magazine + tactical reload, C4 bomb countdown + defusal (`use` on Bombsite A),
+//   CS kill/defuse cash economy, armor absorption, and line-of-sight enemy bots (`list<entity, N>`).
+
+world {
+  title: "DE_SOLARIS: Tactical Defusal (CS-Style)"
+  gravity: (0, -20.0, 0)
+  tick_hz: 60
+  bounds: [-60..60, -10..50, -70..40]
+  sky: "sunset"
+  seed: 1337
+  fuel_per_tick: 80000
+}
+
+// ============================================================================
+// 1. ARCHITECTURAL MAP & TACTICAL PROPS (Multi-Material + CSG + Procedural PBR)
+// ============================================================================
+
+// Main sun-baked sandstone/concrete plaza + Bombsite A red tactical boundary markings
+part dust_floor = box(36.0, 0.6, 56.0)
+  | mat("#c9b08a", roughness=0.82, pattern="concrete", scale=0.45)
+  | add(box(12.0, 0.08, 12.0) | at(0.0, 0.34, -17.0) | mat("#a89272", roughness=0.78, pattern="concrete", scale=0.6))
+  | add(box(12.2, 0.10, 0.28) | at(0.0, 0.36, -11.0) | mat("#dc2626", emissive=0.45, roughness=0.4))
+  | add(box(12.2, 0.10, 0.28) | at(0.0, 0.36, -23.0) | mat("#dc2626", emissive=0.45, roughness=0.4))
+  | add(box(0.28, 0.10, 12.0) | at(-6.0, 0.36, -17.0) | mat("#dc2626", emissive=0.45, roughness=0.4))
+  | add(box(0.28, 0.10, 12.0) | at( 6.0, 0.36, -17.0) | mat("#dc2626", emissive=0.45, roughness=0.4))
+  | add(box(5.6, 0.06, 20.0) | at(0.0, 0.32, 4.0) | mat("#52525b", roughness=0.65, pattern="asphalt", scale=0.7))
+
+// Iconic Mid Archway carved with exact CSG `cut()` + steel reinforcement lintels
+part mid_archway = box(24.0, 7.2, 2.2)
+  | cut(box(7.4, 4.6, 3.0) | at(0.0, -1.3, 0.0))
+  | cut(box(3.4, 3.6, 3.0) | at(-8.2, -1.8, 0.0))
+  | cut(box(3.4, 3.6, 3.0) | at( 8.2, -1.8, 0.0))
+  | mat("#d6be96", roughness=0.82, pattern="concrete", scale=0.55)
+  | add(box(24.4, 0.45, 2.5) | at(0.0, 3.7, 0.0) | mat("#78716c", metallic=0.25, roughness=0.7))
+  | add(box(7.8, 0.35, 2.35) | at(0.0, 1.15, 0.0) | mat("#334155", metallic=0.82, roughness=0.35, pattern="metal"))
+
+// Fortress perimeter walls enclosing the combat arena (tall sandstone battlements)
+part wall_north = box(36.0, 8.5, 1.6)
+  | mat("#c7ae87", roughness=0.85, pattern="concrete", scale=0.45)
+  | add(box(36.0, 0.6, 1.9) | at(0, 4.35, 0) | mat("#8c7a60", roughness=0.8))
+  | add(box(4.8, 0.25, 0.15) | at(0.0, 0.8, 0.86) | mat("#ef4444", emissive=0.55, roughness=0.4))
+
+part wall_side = box(1.6, 7.5, 56.0)
+  | mat("#cbb48e", roughness=0.84, pattern="concrete", scale=0.45)
+  | add(box(1.9, 0.55, 56.0) | at(0, 3.8, 0) | mat("#8c7a60", roughness=0.8))
+
+// Military hardwood & steel-framed Dust2 double-stack crate (head-glitch / bomb cover)
+part tac_crate = box(2.2, 2.2, 2.2)
+  | mat("#9a6b3b", roughness=0.78, pattern="concrete", scale=1.6)
+  | add(box(2.3, 0.16, 2.3) | at(0,  1.05, 0) | mat("#334155", metallic=0.82, roughness=0.35, pattern="metal"))
+  | add(box(2.3, 0.16, 2.3) | at(0, -1.05, 0) | mat("#334155", metallic=0.82, roughness=0.35, pattern="metal"))
+  | add(box(0.18, 2.25, 0.18) | at(-1.06, 0, -1.06) | mat("#334155", metallic=0.85, roughness=0.3))
+  | add(box(0.18, 2.25, 0.18) | at( 1.06, 0, -1.06) | mat("#334155", metallic=0.85, roughness=0.3))
+  | add(box(0.18, 2.25, 0.18) | at(-1.06, 0,  1.06) | mat("#334155", metallic=0.85, roughness=0.3))
+  | add(box(0.18, 2.25, 0.18) | at( 1.06, 0,  1.06) | mat("#334155", metallic=0.85, roughness=0.3))
+
+// Low tactical half-cover concrete Jersey barrier (`extrude` trapezoidal profile)
+part jersey_barrier = extrude([(-1.6, -0.45), (1.6, -0.45), (1.45, 0.45), (-1.45, 0.45)], 1.15)
+  | mat("#94a3b8", roughness=0.82, pattern="concrete", scale=1.2)
+  | add(box(3.1, 0.18, 0.94) | at(0, 0.42, 0) | mat("#f59e0b", roughness=0.5, pattern="checker", scale=2.0))
+
+// Lathe-turned (`revolve`) industrial fuel barrel with steel ribs
+part fuel_barrel = revolve([(0.44, -0.68), (0.47, -0.30), (0.45, 0.0), (0.47, 0.30), (0.44, 0.68)], segs=18)
+  | mat("#b91c1c", metallic=0.55, roughness=0.38, pattern="metal", scale=1.5)
+  | add(torus(0.47, 0.035, segs=18, tube_segs=8) | at(0, -0.28, 0) | mat("#1f2937", metallic=0.85, roughness=0.3))
+  | add(torus(0.47, 0.035, segs=18, tube_segs=8) | at(0,  0.28, 0) | mat("#1f2937", metallic=0.85, roughness=0.3))
+
+// Background Mediterranean fortress minaret & radar tower (decorative skyline landmark)
+part watchtower = box(7.0, 22.0, 7.0)
+  | mat("#b89c72", roughness=0.82, pattern="windows", scale=0.85)
+  | add(box(7.8, 1.2, 7.8) | at(0, 11.2, 0) | mat("#78716c", roughness=0.78))
+  | add(cone(3.6, 6.5, segs=8) | at(0, 14.8, 0) | mat("#475569", metallic=0.65, roughness=0.4))
+  | add(torus(2.6, 0.18, segs=20, tube_segs=8) | rot(65, 25, 0) | at(0, 17.5, 0) | mat("#38bdf8", emissive=0.9, roughness=0.2))
+
+// Overhead suspended power cables & site floodlight truss built with `tube(...)`
+part site_cables = tube([(-16.5, 6.8, -16.0), (-6.0, 5.9, -16.5), (6.0, 5.9, -16.5), (16.5, 6.8, -16.0)], 0.09, segs=8)
+  | mat("#1e293b", metallic=0.8, roughness=0.35)
+  | add(tube([(-16.5, 6.6, -4.0), (0.0, 5.8, -6.0), (16.5, 6.6, -4.0)], 0.08, segs=8) | mat("#1e293b", metallic=0.8, roughness=0.35))
+  | add(box(1.4, 0.25, 0.5) | at(0.0, 5.75, -16.5) | mat("#fef08a", emissive=1.45, roughness=0.1))
+
+// Planted C4 Explosive Package (olive-drab casing + keypad + glowing red arming LED)
+part c4_device = box(0.62, 0.24, 0.44)
+  | mat("#3f4f3a", roughness=0.65, pattern="carbon", scale=4.0)
+  | add(box(0.28, 0.06, 0.22) | at(-0.10, 0.13, 0.0) | mat("#1e293b", metallic=0.7, roughness=0.3))
+  | add(box(0.14, 0.08, 0.14) | at( 0.16, 0.14, 0.0) | mat("#ef4444", emissive=1.65, roughness=0.1))
+
+// Bombsite A defusal trigger halo (subtle translucent ring around C4)
+part defuse_ring = cyl(3.4, 0.18, segs=24)
+  | mat("#ef4444", emissive=0.55, opacity=0.28, roughness=0.3)
+
+// Counter-Terrorist Operator (custom player visual mesh: navy armor, kevlar vest, cyan visor, M4 rifle)
+part ct_operator = box(0.68, 0.88, 0.42) | at(0.0, 0.12, 0.0)
+  | mat("#1e3a5f", metallic=0.25, roughness=0.55, pattern="carbon", scale=3.0)
+  | add(box(0.56, 0.62, 0.48) | at(0.0, 0.16, 0.0) | mat("#0f172a", metallic=0.45, roughness=0.45, pattern="hex", scale=4.0))
+  | add(box(0.24, 0.68, 0.26) | at(-0.18, -0.56, 0.0) | mat("#1e293b", roughness=0.7))
+  | add(box(0.24, 0.68, 0.26) | at( 0.18, -0.56, 0.0) | mat("#1e293b", roughness=0.7))
+  | add(sphere(0.24, segs=14) | at(0.0, 0.78, 0.0) | mat("#1e3a5f", metallic=0.35, roughness=0.35))
+  | add(box(0.32, 0.12, 0.14) | at(0.0, 0.80, -0.18) | mat("#38bdf8", emissive=1.15, roughness=0.1))
+  | add(box(0.12, 0.14, 0.95) | at(0.34, 0.22, -0.45) | mat("#0f172a", metallic=0.85, roughness=0.28))
+
+// Terrorist Defender Bot (desert tactical rig, crimson bandana/visor, AK rifle)
+part terrorist_bot = box(0.68, 0.88, 0.42) | at(0.0, 0.12, 0.0)
+  | mat("#57534e", roughness=0.72, pattern="concrete", scale=2.5)
+  | add(box(0.58, 0.56, 0.46) | at(0.0, 0.16, 0.0) | mat("#7c2d12", roughness=0.65, pattern="carbon", scale=3.5))
+  | add(box(0.24, 0.68, 0.26) | at(-0.18, -0.56, 0.0) | mat("#292524", roughness=0.75))
+  | add(box(0.24, 0.68, 0.26) | at( 0.18, -0.56, 0.0) | mat("#292524", roughness=0.75))
+  | add(sphere(0.24, segs=14) | at(0.0, 0.78, 0.0) | mat("#1c1917", roughness=0.6))
+  | add(box(0.32, 0.11, 0.14) | at(0.0, 0.80, 0.18) | mat("#f97316", emissive=1.15, roughness=0.15))
+  | add(box(0.12, 0.14, 0.98) | at(-0.34, 0.22, 0.45) | mat("#27272a", metallic=0.82, roughness=0.3))
+
+// Glowing ballistic tracer streak spawned on weapon discharge
+part tracer_bolt = box(0.07, 0.07, 2.2)
+  | mat("#fde047", emissive=1.75, roughness=0.1)
+
+// ============================================================================
+// 2. PREFABS, LIGHTS & SCENE LAYOUT
+// ============================================================================
+
+prefab floor_p    { mesh: dust_floor,     body: static,     collider: box, friction: 0.7 }
+prefab arch_p     { mesh: mid_archway,    body: static,     collider: trimesh }
+prefab wall_n_p   { mesh: wall_north,     body: static,     collider: box }
+prefab wall_s_p   { mesh: wall_side,      body: static,     collider: box }
+prefab crate_p    { mesh: tac_crate,      body: static,     collider: box }
+prefab barrier_p  { mesh: jersey_barrier, body: static,     collider: box }
+prefab barrel_p   { mesh: fuel_barrel,    body: static,     collider: convex }
+prefab tower_p    { mesh: watchtower,     body: decorative }
+prefab cables_p   { mesh: site_cables,    body: decorative }
+prefab c4_p       { mesh: c4_device,      body: decorative }
+prefab defuse_p   { mesh: defuse_ring,    body: static,     collider: box, trigger: true, tags: ["defuse_zone"] }
+prefab bot_p      { mesh: terrorist_bot,  body: kinematic,  collider: box, tags: ["enemy"] }
+prefab tracer_p   { mesh: tracer_bolt,    body: decorative }
+
+// Map shell (zero near-touch gaps, flush on floor Y = 0.0)
+entity floor:      floor_p   at (  0.0, -0.30,  -4.0)
+entity north_wall: wall_n_p  at (  0.0,  4.25, -31.2)
+entity south_wall: wall_n_p  at (  0.0,  4.25,  23.2)
+entity west_wall:  wall_s_p  at (-17.2,  3.75,  -4.0)
+entity east_wall:  wall_s_p  at ( 17.2,  3.75,  -4.0)
+entity archway:    arch_p    at (  0.0,  3.60,  -2.5)
+
+// Bombsite A tactical cover (double-stack crates, low Jersey barriers, fuel barrels)
+entity crate_a1:   crate_p   at ( -4.2,  1.10, -17.5)
+entity crate_a2:   crate_p   at ( -4.2,  3.30, -17.5)
+entity crate_a3:   crate_p   at (  5.2,  1.10, -19.5) rot (0, 22, 0)
+entity barrier_l:  barrier_p at ( -4.8,  0.575, -8.5) rot (0, 15, 0)
+entity barrier_r:  barrier_p at (  4.8,  0.575, -8.5) rot (0, -15, 0)
+entity barrel_1:   barrel_p  at (  6.8,  0.68, -14.0)
+entity barrel_2:   barrel_p  at (  7.7,  0.68, -14.8)
+entity barrel_3:   barrel_p  at ( -7.2,  0.68, -12.5)
+
+// Decorative landmarks & planted C4 at Bombsite A
+entity tower_l:    tower_p   at (-21.0, 11.0, -28.0)
+entity tower_r:    tower_p   at ( 20.5, 11.0, -33.0)
+entity cables:     cables_p  at (  0.0,  0.0,   0.0)
+entity c4_bomb:    c4_p      at (  0.0,  0.16, -17.0) rot (0, 18, 0)
+entity defuse_z:   defuse_p  at (  0.0,  0.50, -17.0)
+
+// Warm sunset + tactical point lighting
+light site_flood  { at: ( 0.0, 5.4, -16.5), color: "#fde68a", intensity: 13.0, radius: 24.0 }
+light c4_beacon   { at: ( 0.0, 1.0, -17.0), color: "#ef4444", intensity: 11.0, radius: 10.0 }
+light arch_warm   { at: ( 0.0, 4.8,  -2.5), color: "#fb923c", intensity: 14.0, radius: 20.0 }
+light ct_spawn_l  { at: ( 0.0, 5.2,  10.0), color: "#38bdf8", intensity: 12.0, radius: 18.0 }
+
+// CT Operator (FPS in desktop play, custom tactical mesh for overview & cinematic renders)
+player ct_op {
+  mode: fps
+  mesh: ct_operator
+  spawn: (0.0, 1.0, 10.0)
+  speed: 7.8
+  jump: 6.2
+  height: 1.8
+  radius: 0.42
+}
+
+// Cinematic & tactical cameras
+camera mid_overview_cam { at: ( 0.0,  3.6,  14.8), look: ( 0.0, 1.6, -17.0), fov: 58 }
+camera site_a_cam       { at: ( 9.5,  5.2,  -6.5), look: (-1.0, 1.4, -17.5), fov: 56 }
+camera tactical_cam     { at: (-8.8,  4.8,  -9.5), look: ( 0.5, 1.1, -17.2), fov: 58 }
+
+// ============================================================================
+// 3. STATE, PURE CONTRACTS & COUNTER-STRIKE TACTICAL COMBAT LOGIC
+// ============================================================================
+
+state {
+  @hud hp: i32 = 100
+  @hud armor: i32 = 100
+  @hud weapon: str = "M4A1-S"
+  @hud ammo: i32 = 30
+  @hud reserve: i32 = 90
+  @hud kills: i32 = 0
+  @hud headshots: i32 = 0
+  @hud enemies_alive: i32 = 3
+  @hud cash: i32 = 800
+  @hud c4_timer: f32 = 45.0
+  @hud defuse_pct: f32 = 0.0
+  @hud status: str = "playing"
+  weapon_id: i32 = 0          // 0 = M4A1-S Rifle, 1 = USP-S Pistol
+  fire_cd: f32 = 0.0
+  reload_t: f32 = 0.0
+  switch_cd: f32 = 0.0
+  elapsed: f32 = 0.0
+  in_defuse_zone: bool = false
+  bot_fire_cd: f32 = 0.8
+  enemies: list<entity, 8> = []
+  enemy_hp: list<i32, 8> = []
+  tracers: list<entity, 8> = []
+  tracer_ttl: list<f32, 8> = []
+}
+
+fn compute_shot_damage(is_headshot: bool, dist: f32, weapon_id: i32) -> i32
+  requires dist >= 0.0 && (weapon_id == 0 || weapon_id == 1)
+  ensures result >= 18 && result <= 120
+{
+  let base = if weapon_id == 0 { 38 } else { 26 }
+  let falloff = i32(floor(clamp(dist / 12.0, 0.0, 8.0)))
+  let body_raw = base - falloff
+  let body_dmg = if body_raw < 18 { 18 } else { body_raw }
+  let hs_dmg = if weapon_id == 0 { 110 } else { 85 }
+  if is_headshot { hs_dmg } else { body_dmg }
+}
+
+fn apply_armor_damage(cur_hp: i32, cur_armor: i32, raw_dmg: i32) -> i32
+  requires cur_hp >= 0 && cur_armor >= 0 && raw_dmg >= 0
+  ensures result >= 0 && result <= cur_hp
+{
+  // Kevlar reduces incoming body damage by 40% while armor > 0
+  let eff = if cur_armor > 0 { (raw_dmg * 6) / 10 } else { raw_dmg }
+  if cur_hp - eff < 0 { 0 } else { cur_hp - eff }
+}
+
+fn calc_kill_reward(is_headshot: bool) -> i32
+  ensures result == 300 || result == 450
+{
+  if is_headshot { 450 } else { 300 }
+}
+
+on_init {
+  // Spawn 3 Terrorist defenders holding classic Dust2/Mirage Bombsite A angles
+  // Bot 0: Mid Archway peek (center lane)
+  if let e0 = spawn(bot_p, (0.0, 0.90, -8.0), (0, 0, 0)) {
+    let _a = state.enemies.push(e0)
+    let _b = state.enemy_hp.push(100)
+  }
+  // Bot 1: Bombsite A center behind C4
+  if let e1 = spawn(bot_p, (0.0, 0.90, -21.0), (0, 0, 0)) {
+    let _a = state.enemies.push(e1)
+    let _b = state.enemy_hp.push(100)
+  }
+  // Bot 2: Right flank near crates / barrels
+  if let e2 = spawn(bot_p, (3.2, 0.90, -15.0), (0, 0, 0)) {
+    let _a = state.enemies.push(e2)
+    let _b = state.enemy_hp.push(100)
+  }
+}
+
+on_trigger(zone, other) {
+  if state.status != "playing" || other != ct_op {
+    return
+  }
+  if has_tag(zone, "defuse_zone") {
+    state.in_defuse_zone = true
+  }
+}
+
+on_input(inp) {
+  if state.status != "playing" {
+    return
+  }
+
+  // Weapon switch (`alt`): toggle M4A1-S Rifle <-> USP-S Tactical Pistol
+  if inp.alt && state.switch_cd <= 0.0 && state.reload_t <= 0.0 {
+    state.switch_cd = 0.35
+    if state.weapon_id == 0 {
+      state.weapon_id = 1
+      state.weapon = "USP-S"
+      if state.ammo > 12 {
+        state.ammo = 12
+      }
+    } else {
+      state.weapon_id = 0
+      state.weapon = "M4A1-S"
+      if state.ammo == 0 && state.reserve > 0 {
+        state.reload_t = 0.8
+      }
+    }
+  }
+
+  // Tactical action (`use`): defuse C4 if on Bombsite A, otherwise tactical reload
+  if inp.use {
+    if state.in_defuse_zone {
+      state.defuse_pct = clamp(state.defuse_pct + 50.0 * (1.0 / 60.0), 0.0, 100.0)
+      if state.defuse_pct >= 100.0 {
+        state.cash = state.cash + 3250
+        state.status = "won"
+        return
+      }
+    } else {
+      let max_mag = if state.weapon_id == 0 { 30 } else { 12 }
+      if state.reload_t <= 0.0 && state.ammo < max_mag && state.reserve > 0 {
+        state.reload_t = 0.9
+      }
+    }
+  } else {
+    // Releasing defuse resets partial progress (classic CS rule)
+    if state.defuse_pct > 0.0 && state.defuse_pct < 100.0 {
+      state.defuse_pct = 0.0
+    }
+  }
+
+  // Hitscan weapon discharge (`fire`): exact 3D raycast from operator eye height
+  if inp.fire && state.fire_cd <= 0.0 && state.reload_t <= 0.0 && state.ammo > 0 {
+    state.ammo = state.ammo - 1
+    state.fire_cd = if state.weapon_id == 0 { 0.11 } else { 0.22 }
+
+    let pp = pos(ct_op)
+    // Eye height slightly elevated so crisp aim aligns cleanly with target head/chest
+    let eye = (pp.x, pp.y + 0.56, pp.z - 0.55)
+    let yaw = inp.look_yaw
+    let pitch = clamp(inp.look_pitch, -0.75, 0.75)
+    let cp = cos(pitch)
+    let dir = (-sin(yaw) * cp, sin(pitch), -cos(yaw) * cp)
+
+    // Spawn brief glowing ballistic tracer for visual clarity
+    let tracer_pos = (eye.x + dir.x * 2.4, eye.y + dir.y * 2.4, eye.z + dir.z * 2.4)
+    if let tr = spawn(tracer_p, tracer_pos, (0.0, yaw * 57.2958, 0.0)) {
+      if state.tracers.push(tr) {
+        let _ok = state.tracer_ttl.push(0.08)
+      } else {
+        despawn(tr)
+      }
+    }
+
+    if let h = raycast(eye, dir, 65.0) {
+      if has_tag(h.entity, "enemy") {
+        // Match hit entity against active enemy pool
+        let n = state.enemies.len()
+        for i in 0..8 {
+          if i >= n {
+            break
+          }
+          let e = state.enemies.get(i)
+          let ehp = state.enemy_hp.get(i)
+          if e == h.entity && ehp > 0 {
+            let ep = pos(e)
+            let is_hs = h.point.y >= ep.y + 0.42
+            let dmg = compute_shot_damage(is_hs, h.dist, state.weapon_id)
+            let next_hp = if ehp - dmg < 0 { 0 } else { ehp - dmg }
+            state.enemy_hp.set(i, next_hp)
+            if next_hp == 0 {
+              despawn(e)
+              state.kills = state.kills + 1
+              if is_hs {
+                state.headshots = state.headshots + 1
+              }
+              state.cash = state.cash + calc_kill_reward(is_hs)
+              state.enemies_alive = state.enemies_alive - 1
+            }
+            break
+          }
+        }
+      }
+    }
+
+    // Auto-reload when magazine hits empty
+    if state.ammo == 0 && state.reserve > 0 {
+      state.reload_t = 1.0
+    }
+  }
+}
+
+on_tick(dt) {
+  if state.status != "playing" {
+    return
+  }
+
+  state.elapsed = state.elapsed + dt
+
+  // Cooldowns & magazine reload completion
+  if state.fire_cd > 0.0 {
+    state.fire_cd = max(0.0, state.fire_cd - dt)
+  }
+  if state.switch_cd > 0.0 {
+    state.switch_cd = max(0.0, state.switch_cd - dt)
+  }
+  if state.reload_t > 0.0 {
+    state.reload_t = max(0.0, state.reload_t - dt)
+    if state.reload_t <= 0.0 {
+      let max_mag = if state.weapon_id == 0 { 30 } else { 12 }
+      let need = max_mag - state.ammo
+      let take = if need > state.reserve { state.reserve } else { need }
+      state.ammo = state.ammo + take
+      state.reserve = state.reserve - take
+    }
+  }
+
+  // Advance & despawn short-lived bullet tracers
+  let tn = state.tracers.len()
+  for k in 0..8 {
+    if k >= state.tracers.len() {
+      break
+    }
+    let ttl = state.tracer_ttl.get(k) - dt
+    if ttl <= 0.0 {
+      let tr = state.tracers.get(k)
+      despawn(tr)
+      state.tracers.remove_swap(k)
+      state.tracer_ttl.remove_swap(k)
+    } else {
+      state.tracer_ttl.set(k, ttl)
+      let tr = state.tracers.get(k)
+      let tp = pos(tr)
+      set_pos(tr, (tp.x, tp.y, tp.z - 42.0 * dt))
+    }
+  }
+
+  // C4 Bomb countdown (45s round timer)
+  state.c4_timer = max(0.0, state.c4_timer - dt)
+  if state.c4_timer <= 0.0 {
+    state.status = "lost"
+    return
+  }
+
+  // Update live Terrorist bots: tactical strafe, face operator (`atan2`), and LOS fire
+  let pp = pos(ct_op)
+  if state.bot_fire_cd > 0.0 {
+    state.bot_fire_cd = max(0.0, state.bot_fire_cd - dt)
+  }
+  let en = state.enemies.len()
+  for i in 0..8 {
+    if i >= en {
+      break
+    }
+    let ehp = state.enemy_hp.get(i)
+    if ehp > 0 {
+      let e = state.enemies.get(i)
+      let ep = pos(e)
+
+      // Subtle tactical peek movement on bot 0 & bot 2
+      if i == 0 {
+        let px = 0.35 * sin(state.elapsed * 1.4)
+        set_pos(e, (px, ep.y, ep.z))
+      }
+      if i == 2 {
+        let px = 3.2 + 0.55 * cos(state.elapsed * 1.2)
+        set_pos(e, (px, ep.y, ep.z))
+      }
+
+      // Rotate bot smoothly to face the CT operator
+      let ep2 = pos(e)
+      let dx = pp.x - ep2.x
+      let dz = pp.z - ep2.z
+      let face_deg = atan2(dx, dz) * 57.2958
+      set_rot(e, (0.0, face_deg, 0.0))
+
+      // Line-of-sight check before returning fire (never shoots through cover!)
+      if state.bot_fire_cd <= 0.0 {
+        let aim_vec = (pp.x - ep2.x, (pp.y + 0.3) - (ep2.y + 0.55), pp.z - ep2.z)
+        let d = aim_vec.len()
+        if d > 1.0 && d < 32.0 {
+          if let hit = raycast((ep2.x, ep2.y + 0.55, ep2.z + 0.6), aim_vec.norm(), d + 1.0) {
+            if hit.entity == ct_op {
+              state.hp = apply_armor_damage(state.hp, state.armor, 12)
+              state.armor = if state.armor - 5 < 0 { 0 } else { state.armor - 5 }
+              state.bot_fire_cd = 0.85
+              if state.hp == 0 {
+                state.status = "lost"
+                return
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Re-evaluate defuse zone distance cleanly each tick
+  let c4_dist = pos(ct_op).dist((0.0, 1.0, -17.0))
+  state.in_defuse_zone = c4_dist <= 3.6
+}
+
+// ============================================================================
+// 4. FORMAL CONTRACTS, TACTICAL RETAKE SCENARIO & FUZZING
+// ============================================================================
+
+invariant valid_combat_state {
+  state.hp >= 0
+    && state.hp <= 100
+    && state.armor >= 0
+    && state.armor <= 100
+    && state.ammo >= 0
+    && state.ammo <= 30
+    && state.reserve >= 0
+    && state.kills >= 0
+    && state.kills <= 3
+    && state.headshots >= 0
+    && state.headshots <= state.kills
+    && state.enemies_alive >= 0
+    && state.enemies_alive <= 3
+    && state.kills + state.enemies_alive == 3
+    && state.cash >= 800
+    && state.c4_timer >= 0.0
+    && state.defuse_pct >= 0.0
+    && state.defuse_pct <= 100.0
+}
+
+invariant valid_enemy_pool {
+  state.enemies.len() == 3 && state.enemy_hp.len() == 3
+}
+
+invariant operator_in_map {
+  let p = pos(ct_op)
+  p.x >= -17.0 && p.x <= 17.0 && p.y >= -1.0 && p.y <= 12.0 && p.z >= -31.0 && p.z <= 23.0
+}
+
+scenario ct_retake_site_a {
+  seed: 1337
+  ticks: 420
+  inputs: [
+    at 10..24   => { fire: true },                    // 1-tap headshot Mid Archway terrorist
+    at 26..238  => { move: (0, 0, 1) },               // push through Mid Archway onto Bombsite A
+    at 50..66   => { fire: true },                    // clear Bombsite A center defender on the move
+    at 242..410 => { use: true }                      // defuse C4 with Defuse Kit (2s)
+  ]
+  expect: [
+    within 420 => state.status == "won" && state.kills >= 2 && state.headshots >= 1 && state.cash >= 4500,
+    always => state.hp > 0,
+    no_tunneling(ct_op)
+  ]
+  capture: [
+    at 14  cam mid_overview_cam -> "cs_mid_engagement.png",
+    at 140 cam site_a_cam       -> "cs_site_a_push.png",
+    at 290 cam tactical_cam     -> "cs_defuse_site_a.png"
+  ]
+}
+
+fuzz tactical_stress {
+  runs: 12
+  ticks: 200
+  actions: ["move", "jump", "fire", "use", "alt"]
+  expect: [ always => all_invariants_hold ]
+}
