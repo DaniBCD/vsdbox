@@ -1,0 +1,105 @@
+// Repeticiones deterministas. Sin saltos de fase ni teletransporte de prueba.
+scenario recorrido_completo {
+  seed: 42
+  ticks: 6800
+  inputs: [
+    // Golpe 1
+    at 0 => { fire: true },
+    // Golpe 2
+    at 331 => { fire: true },
+    // Golpe 3
+    at 817..837 => { move: (1, 0, -1) },
+    at 837..877 => { move: (0, 0, -1) },
+    at 877 => { fire: true },
+    // Golpe 4
+    at 1308..1328 => { move: (-1, 0, 1) },
+    at 1328..1337 => { move: (0, 0, 1) },
+    at 1337 => { fire: true },
+    // Golpe 5
+    at 1768..1773 => { move: (-1, 0, 1) },
+    at 1773..1777 => { move: (-1, 0, 0) },
+    at 1777 => { fire: true },
+    // Golpe 6
+    at 2228..2233 => { move: (1, 0, 1) },
+    at 2233..2236 => { move: (0, 0, 1) },
+    at 2236 => { fire: true },
+    // Golpe 7
+    at 2722..2734 => { move: (-1, 0, -1) },
+    at 2734..2763 => { move: (0, 0, -1) },
+    at 2763 => { fire: true },
+    // Golpe 8
+    at 3214..3230 => { move: (1, 0, -1) },
+    at 3230..3287 => { move: (1, 0, 0) },
+    at 3287 => { fire: true },
+    // Golpe 9
+    at 3708..3736 => { move: (-1, 0, 1) },
+    at 3736..3806 => { move: (-1, 0, 0) },
+    at 3806 => { fire: true },
+    // Golpe 10
+    at 4297 => { move: (1, 0, 1) },
+    at 4298..4304 => { move: (0, 0, 1) },
+    at 4304 => { fire: true },
+    // Golpe 11
+    at 4775 => { move: (-1, 0, 1) },
+    at 4776..4782 => { move: (0, 0, 1) },
+    at 4782 => { fire: true },
+    // Golpe 12
+    at 5248..5266 => { move: (1, 0, -1) },
+    at 5266..5303 => { move: (0, 0, -1) },
+    at 5303 => { fire: true },
+    // Golpe 13
+    at 5734..5743 => { move: (-1, 0, -1) },
+    at 5743..5802 => { move: (-1, 0, 0) },
+    at 5802 => { fire: true },
+    // Golpe 14
+    at 6223..6254 => { move: (1, 0, 1) },
+    at 6254..6298 => { move: (1, 0, 0) },
+    at 6298 => { fire: true },
+  ]
+  expect: [
+    within 330 => state.hoyo == 2 && state.total == 1,
+    within 817 => state.hoyo == 3 && state.total == 2,
+    within 1768 => state.hoyo == 4 && state.total == 4,
+    within 2228 => state.hoyo == 5 && state.total == 5,
+    within 2722 => state.hoyo == 6 && state.total == 6,
+    within 4297 => state.hoyo == 7 && state.total == 9,
+    within 4775 => state.hoyo == 8 && state.total == 10,
+    within 5248 => state.hoyo == 9 && state.total == 11,
+    within 6780 => state.fase == 3 && state.total == 14 && state.par == 19,
+    within 6780 => state.tarjeta_1_a_3.x == 1.0 && state.tarjeta_1_a_3.y == 1.0 && state.tarjeta_1_a_3.z == 2.0,
+    within 6780 => state.tarjeta_4_a_6.x == 1.0 && state.tarjeta_4_a_6.y == 1.0 && state.tarjeta_4_a_6.z == 3.0,
+    within 6780 => state.tarjeta_7_a_9.x == 1.0 && state.tarjeta_7_a_9.y == 1.0 && state.tarjeta_7_a_9.z == 3.0,
+    always => state.penalizaciones == 0
+  ]
+  capture: [
+    at 6 cam postal -> "01-bahia.png",
+    at 386 cam postal -> "02-loma.png",
+    at 817 cam postal -> "03-laguna.png",
+    at 1768 cam postal -> "04-coral.png",
+    at 2228 cam postal -> "05-boyas.png",
+    at 2722 cam postal -> "06-curva.png",
+    at 4297 cam postal -> "07-marea.png",
+    at 4775 cam postal -> "08-pasarela.png",
+    at 5248 cam postal -> "09-faro.png"
+  ]
+}
+
+scenario agua_retorno_con_penalizacion {
+  seed: 42
+  ticks: 1000
+  inputs: [
+    at 0 => { fire: true },
+    at 331 => { fire: true },
+    at 817 => { fire: true }
+  ]
+  expect: [
+    within 1000 => state.hoyo == 3 && state.fase == 0 && state.golpes == 2 && state.total == 4 && state.penalizaciones == 1 && abs(pos(state.pelotas.get(0)).z - 7.0) < 0.04
+  ]
+}
+
+fuzz controles {
+  runs: 10
+  ticks: 420
+  actions: ["move", "fire", "alt"]
+  expect: [ always => all_invariants_hold ]
+}

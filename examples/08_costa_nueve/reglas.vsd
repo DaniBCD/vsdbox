@@ -1,0 +1,202 @@
+// Motor compartido de los nueve hoyos. Los escenarios usan las mismas teclas que el cliente.
+state {
+  @hud hoyo: i32 = 1
+  @hud campo: str = "Bahía tranquila"
+  @hud par: i32 = 1
+  @hud golpes: i32 = 0
+  @hud total: i32 = 0
+  @hud potencia: f32 = 78.0
+  @hud juego: str = "A/D apunta, W/S potencia, F golpea"
+  @hud tarjeta_1_a_3: vec3 = (0, 0, 0)
+  @hud tarjeta_4_a_6: vec3 = (0, 0, 0)
+  @hud tarjeta_7_a_9: vec3 = (0, 0, 0)
+  objetivo: vec3 = (0, 0, -6.2)
+  reposicion: vec3 = (0, 0.205, 7.0)
+  angulo: f32 = 0.0
+  pelotas: list<entity, 1> = []
+  piezas: list<entity, 32> = []
+  boya: i32 = -1
+  fase: i32 = 0 // 0 listo, 1 rodando, 2 embocado, 3 fin
+  t: f32 = 0.0
+  t_hoyo: f32 = 0.0
+  deja_golpear: bool = true
+  deja_reponer: bool = true
+  penalizaciones: i32 = 0
+  par_total: i32 = 0
+}
+
+fn preparar(nombre: str, par: i32, x: f32, z: f32) {
+  let objetivo = (x, 0.0, z)
+  state.campo = nombre
+  state.par = par
+  state.objetivo = objetivo
+  set_pos(aro, objetivo + (0, 0.020, 0))
+  set_pos(copa, objetivo + (0, 0.032, 0))
+  set_pos(poste, objetivo + (0.36, 0, -0.26))
+  set_pos(bandera, objetivo + (0.36, 0, -0.26))
+}
+
+fn recrear_bola(x: f32, y: f32, z: f32) {
+  despawn(state.pelotas.get(0))
+  if let nueva = spawn(ball_p, (x, y, z), (0, 0, 0)) {
+    state.pelotas.set(0, nueva)
+  }
+}
+
+fn cargar_hoyo() {
+  for e in state.piezas { despawn(e) }
+  state.piezas.clear()
+  state.boya = -1
+  if state.hoyo == 1 { hoyo_1() }
+  if state.hoyo == 2 { hoyo_2() }
+  if state.hoyo == 3 { hoyo_3() }
+  if state.hoyo == 4 { hoyo_4() }
+  if state.hoyo == 5 { hoyo_5() }
+  if state.hoyo == 6 { hoyo_6() }
+  if state.hoyo == 7 { hoyo_7() }
+  if state.hoyo == 8 { hoyo_8() }
+  if state.hoyo == 9 { hoyo_9() }
+  state.par_total = state.par_total + state.par
+  state.angulo = 0.0
+  state.potencia = 78.0
+  state.golpes = 0
+  state.fase = 0
+  state.t = 0.0
+  state.t_hoyo = 0.0
+  state.reposicion = (0, 0.205, 7.0)
+  recrear_bola(state.reposicion.x, state.reposicion.y, state.reposicion.z)
+  state.juego = "A/D apunta, W/S potencia, F golpea"
+}
+
+fn guia() {
+  if state.fase == 0 {
+    let inicio = pos(state.pelotas.get(0)) + (0, -0.111, 0)
+    let d = (sin(state.angulo), 0.0, 0.0 - cos(state.angulo))
+    let escala = 0.64 + state.potencia * 0.007
+    set_pos(g1, inicio + d * 0.68)
+    set_pos(g2, inicio + d * escala * 1.04)
+    set_pos(g3, inicio + d * escala * 1.51)
+    set_pos(g4, inicio + d * escala * 2.01)
+  } else {
+    set_pos(g1, (0, -4, 0))
+    set_pos(g2, (0, -4, 0))
+    set_pos(g3, (0, -4, 0))
+    set_pos(g4, (0, -4, 0))
+  }
+}
+
+fn anotar() {
+  let n = f32(state.golpes)
+  let a = state.tarjeta_1_a_3
+  let b = state.tarjeta_4_a_6
+  let c = state.tarjeta_7_a_9
+  if state.hoyo == 1 { state.tarjeta_1_a_3 = (n, a.y, a.z) }
+  if state.hoyo == 2 { state.tarjeta_1_a_3 = (a.x, n, a.z) }
+  if state.hoyo == 3 { state.tarjeta_1_a_3 = (a.x, a.y, n) }
+  if state.hoyo == 4 { state.tarjeta_4_a_6 = (n, b.y, b.z) }
+  if state.hoyo == 5 { state.tarjeta_4_a_6 = (b.x, n, b.z) }
+  if state.hoyo == 6 { state.tarjeta_4_a_6 = (b.x, b.y, n) }
+  if state.hoyo == 7 { state.tarjeta_7_a_9 = (n, c.y, c.z) }
+  if state.hoyo == 8 { state.tarjeta_7_a_9 = (c.x, n, c.z) }
+  if state.hoyo == 9 { state.tarjeta_7_a_9 = (c.x, c.y, n) }
+}
+
+fn reponer() {
+  state.fase = 0
+  state.t = 0.0
+  state.golpes = state.golpes + 1
+  state.total = state.total + 1
+  state.penalizaciones = state.penalizaciones + 1
+  recrear_bola(state.reposicion.x, state.reposicion.y, state.reposicion.z)
+  state.juego = "Bola repuesta (+1 golpe)"
+}
+
+on_init {
+  state.pelotas.push(bola)
+  cargar_hoyo()
+  guia()
+}
+
+on_input(inp) {
+  if !inp.fire { state.deja_golpear = true }
+  if !inp.alt { state.deja_reponer = true }
+  if inp.alt && state.deja_reponer && state.fase == 1 {
+    state.deja_reponer = false
+    reponer()
+  }
+  if state.fase == 0 {
+    state.angulo = state.angulo + inp.move.x * 0.025
+    state.potencia = clamp(state.potencia + inp.move.z * 0.82, 8.0, 100.0)
+    if inp.fire && state.deja_golpear {
+      state.deja_golpear = false
+      state.reposicion = pos(state.pelotas.get(0))
+      state.fase = 1
+      state.t = 0.0
+      state.golpes = state.golpes + 1
+      state.total = state.total + 1
+      state.juego = "Rodando..."
+      set_vel(state.pelotas.get(0), (sin(state.angulo), 0.0, 0.0 - cos(state.angulo)) * (0.9 + state.potencia * 0.156))
+    }
+  }
+}
+
+on_tick(dt) {
+  state.t_hoyo = state.t_hoyo + dt
+  if state.boya >= 0 {
+    let flotador = state.piezas.get(state.boya)
+    set_pos(flotador, (sin(state.t_hoyo * 1.35) * 2.8, 0.26, -0.25))
+  }
+  if state.fase == 1 {
+    state.t = state.t + dt
+    let p = pos(state.pelotas.get(0))
+    let v = vel(state.pelotas.get(0))
+    let a_dist = (p.x - state.objetivo.x, 0.0, p.z - state.objetivo.z).len()
+    let horizontal = (v.x, 0.0, v.z).len()
+    let mojada = (state.hoyo == 3 && agua_3(p.x, p.z)) || (state.hoyo == 8 && agua_8(p.x, p.z))
+    if p.y < -0.5 || abs(p.x) > 5.75 || abs(p.z) > 9.25 || (mojada && p.y < 0.32) {
+      reponer()
+    } else {
+      if a_dist < 0.34 && p.y < 0.32 && horizontal < 5.6 && state.t > 0.10 {
+        state.fase = 2
+        state.t = 0.0
+        anotar()
+        state.juego = "¡Dentro!"
+      } else {
+        // Friccion de rodadura. Rapier resuelve los rebotes y los cambios de rasante.
+        if p.y < 0.69 { set_vel(state.pelotas.get(0), (v.x * 0.991, v.y, v.z * 0.991)) }
+        if (horizontal < 0.13 && abs(v.y) < 0.075 && state.t > 0.32) || state.t > 11.0 {
+          recrear_bola(p.x, max(p.y, 0.181), p.z)
+          state.fase = 0
+          state.juego = "A/D apunta, W/S potencia, F golpea"
+        }
+      }
+    }
+  } else {
+    if state.fase == 2 {
+      state.t = state.t + dt
+      set_pos(state.pelotas.get(0), state.objetivo + (0, 0.18 - min(state.t, 0.34), 0))
+      set_vel(state.pelotas.get(0), (0, 0, 0))
+      if state.t > 1.0 {
+        if state.hoyo < 9 {
+          state.hoyo = state.hoyo + 1
+          cargar_hoyo()
+        } else {
+          state.fase = 3
+          state.campo = "Recorrido completo"
+          state.par = state.par_total
+          state.juego = "Tarjeta final | R reinicia el recorrido"
+        }
+      }
+    } else {
+      if state.fase == 3 {
+        set_pos(state.pelotas.get(0), state.objetivo + (0, -0.16, 0))
+        set_vel(state.pelotas.get(0), (0, 0, 0))
+      }
+    }
+  }
+  guia()
+}
+
+invariant tarjeta_valida {
+  state.hoyo >= 1 && state.hoyo <= 9 && state.fase >= 0 && state.fase <= 3 && state.golpes >= 0 && state.total >= state.golpes && state.potencia >= 8.0 && state.potencia <= 100.0
+}

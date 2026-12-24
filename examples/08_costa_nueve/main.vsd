@@ -1,0 +1,25 @@
+import "campo.vsd"
+import "hoyos/01-bahia.vsd"
+import "hoyos/02-loma.vsd"
+import "hoyos/03-laguna.vsd"
+import "hoyos/04-rebote.vsd"
+import "hoyos/05-eslalon.vsd"
+import "hoyos/06-curva.vsd"
+import "hoyos/07-marea.vsd"
+import "hoyos/08-pasarela.vsd"
+import "hoyos/09-faro.vsd"
+import "reglas.vsd"
+import "pruebas.vsd"
+
+world {
+  title: "Costa Nueve | Minigolf"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-55..55, -10..30, -55..55]
+  sky: "day"
+  seed: 42
+  fuel_per_tick: 80000
+}
+
+camera juego { at: (0, 21, 15), look: (0, 0, -0.8), fov: 45 }
+camera postal { at: (10, 22, 19), look: (0.0, 0.0, 0.85), fov: 46 }
