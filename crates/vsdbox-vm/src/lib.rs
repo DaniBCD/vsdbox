@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use vsdbox_abi::{mem_layout, InputFrame, TelemetryValue, Vec3};
-use vsdbox_dsl::ir::{CompiledGame, StateSlotType};
+use vsdbox_dsl::ir::{CompiledGame, ListElemType, StateDefault, StateSlotType};
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, Trap, TypedFunc};
 
 /// Result of a deterministic 3D raycast query.
@@ -26,6 +26,8 @@ pub trait HostWorld: Send + 'static {
     fn set_wheel_drive(&mut self, joint_id: u32, torque: f32, steer_deg: f32);
     fn spawn(&mut self, prefab_id: u32, pos: Vec3, rot_deg: Vec3) -> u32;
     fn despawn(&mut self, entity_id: u32);
+    fn load_group(&mut self, group_id: u32);
+    fn unload_group(&mut self, group_id: u32);
     fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool;
     fn rand_f32(&mut self) -> f32;
     fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit>;
@@ -255,6 +257,26 @@ impl<H: HostWorld> SandboxVm<H> {
             .map_err(|e| VmError::Compile(e.to_string()))?;
 
         linker
+            .func_wrap(
+                "env",
+                "host_load_group",
+                |mut caller: Caller<'_, VmState<H>>, gid: i32| {
+                    caller.data_mut().host.load_group(gid.max(0) as u32);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_unload_group",
+                |mut caller: Caller<'_, VmState<H>>, gid: i32| {
+                    caller.data_mut().host.unload_group(gid.max(0) as u32);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
             .func_wrap("env", "host_sin", |x: f32| -> f32 { libm::sinf(x) })
             .map_err(|e| VmError::Compile(e.to_string()))?;
 
@@ -400,6 +422,71 @@ impl<H: HostWorld> SandboxVm<H> {
         Ok(v != 0)
     }
 
+    /// Pre-populate all state slot defaults + scenario `init` overrides in WASM linear memory
+    /// and set `STATE_INIT_FLAG = 1` so `vsd_init` preserves them when running `on_init`.
+    pub fn apply_state_overrides(
+        &mut self,
+        game: &CompiledGame,
+        overrides: &[(usize, StateDefault)],
+    ) {
+        if overrides.is_empty() {
+            return;
+        }
+        let data = self.memory.data_mut(&mut self.store);
+        let write_val = |buf: &mut [u8], off: usize, val: &StateDefault| match val {
+            StateDefault::I32(v) => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            StateDefault::Bool(b) => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&(if *b { 1i32 } else { 0i32 }).to_le_bytes());
+                }
+            }
+            StateDefault::Str(id) => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
+                }
+            }
+            StateDefault::Entity(id) => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&(*id as i32).to_le_bytes());
+                }
+            }
+            StateDefault::F32(v) => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            StateDefault::Vec3(arr) => {
+                if off + 12 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&arr[0].to_le_bytes());
+                    buf[off + 4..off + 8].copy_from_slice(&arr[1].to_le_bytes());
+                    buf[off + 8..off + 12].copy_from_slice(&arr[2].to_le_bytes());
+                }
+            }
+            StateDefault::EmptyList => {
+                if off + 4 <= buf.len() {
+                    buf[off..off + 4].copy_from_slice(&0i32.to_le_bytes());
+                }
+            }
+        };
+
+        for slot in &game.state_slots {
+            write_val(data, slot.offset as usize, &slot.default);
+        }
+        for (slot_idx, val) in overrides {
+            if let Some(slot) = game.state_slots.get(*slot_idx) {
+                write_val(data, slot.offset as usize, val);
+            }
+        }
+        let flag_off = mem_layout::STATE_INIT_FLAG as usize;
+        if flag_off + 4 <= data.len() {
+            data[flag_off..flag_off + 4].copy_from_slice(&1i32.to_le_bytes());
+        }
+    }
+
     /// Read all `@hud` state fields directly from WASM linear memory.
     pub fn read_hud(&self, game: &CompiledGame) -> BTreeMap<String, TelemetryValue> {
         let mut out = BTreeMap::new();
@@ -440,8 +527,41 @@ impl<H: HostWorld> SandboxVm<H> {
                         TelemetryValue::Vec3([0.0; 3])
                     }
                 }
-                StateSlotType::List(_, _) => {
-                    TelemetryValue::I32(i32::from_le_bytes(data[off..off + 4].try_into().unwrap()))
+                StateSlotType::List(elem_ty, cap) => {
+                    let raw_len = i32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    let len = raw_len.clamp(0, cap as i32) as usize;
+                    let stride = elem_ty.byte_size() as usize;
+                    let mut items = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let eoff = off + 4 + i * stride;
+                        if eoff + stride > data.len() {
+                            break;
+                        }
+                        let item = match elem_ty {
+                            ListElemType::I32 | ListElemType::Entity => TelemetryValue::I32(
+                                i32::from_le_bytes(data[eoff..eoff + 4].try_into().unwrap()),
+                            ),
+                            ListElemType::F32 => {
+                                let v = f32::from_le_bytes(data[eoff..eoff + 4].try_into().unwrap());
+                                TelemetryValue::F32((v * 1000.0).round() / 1000.0)
+                            }
+                            ListElemType::Bool => TelemetryValue::Bool(
+                                i32::from_le_bytes(data[eoff..eoff + 4].try_into().unwrap()) != 0,
+                            ),
+                            ListElemType::Str => {
+                                let sid = i32::from_le_bytes(data[eoff..eoff + 4].try_into().unwrap());
+                                TelemetryValue::Str(game.string_by_id(sid).to_string())
+                            }
+                            ListElemType::Vec3 => {
+                                let x = f32::from_le_bytes(data[eoff..eoff + 4].try_into().unwrap());
+                                let y = f32::from_le_bytes(data[eoff + 4..eoff + 8].try_into().unwrap());
+                                let z = f32::from_le_bytes(data[eoff + 8..eoff + 12].try_into().unwrap());
+                                TelemetryValue::Vec3([x, y, z])
+                            }
+                        };
+                        items.push(item);
+                    }
+                    TelemetryValue::List(items)
                 }
             };
             out.insert(slot.name.clone(), val);

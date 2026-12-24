@@ -8,7 +8,7 @@ use vsdbox_abi::{
 };
 use vsdbox_dsl::ir::{
     BodyKind, CaptureConfig, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode,
-    PrefabConfig, ScenarioConfig, WheelJointConfig,
+    PrefabConfig, ScenarioConfig, StateDefault, WheelJointConfig,
 };
 use vsdbox_vm::{HostWorld, RayHit, SandboxVm, VmError};
 
@@ -105,6 +105,7 @@ pub struct RapierHostWorld {
     ccd_solver: CCDSolver,
     entities: BTreeMap<u32, SimEntityMeta>,
     decorative_entities: BTreeMap<u32, DecorativeEntityMeta>,
+    group_entities: BTreeMap<u32, Vec<u32>>,
     collider_to_entity: HashMap<ColliderHandle, u32>,
     next_entity_id: u32,
     wheel_drives: HashMap<u32, WheelDriveState>,
@@ -149,6 +150,7 @@ impl RapierHostWorld {
             ccd_solver: CCDSolver::new(),
             entities: BTreeMap::new(),
             decorative_entities: BTreeMap::new(),
+            group_entities: BTreeMap::new(),
             collider_to_entity: HashMap::new(),
             next_entity_id: 1,
             wheel_drives: HashMap::new(),
@@ -505,22 +507,26 @@ impl RapierHostWorld {
         }
     }
 
+    fn despawn_now(&mut self, eid: u32) {
+        self.decorative_entities.remove(&eid);
+        if let Some(meta) = self.entities.remove(&eid) {
+            self.collider_to_entity.remove(&meta.collider_handle);
+            self.rigid_body_set.remove(
+                meta.body_handle,
+                &mut self.island_manager,
+                &mut self.collider_set,
+                &mut self.impulse_joint_set,
+                &mut self.multibody_joint_set,
+                &mut self.soft_body_set,
+                true,
+            );
+        }
+    }
+
     fn flush_despawns(&mut self) {
         let to_remove: Vec<u32> = self.pending_despawns.drain(..).collect();
         for eid in to_remove {
-            self.decorative_entities.remove(&eid);
-            if let Some(meta) = self.entities.remove(&eid) {
-                self.collider_to_entity.remove(&meta.collider_handle);
-                self.rigid_body_set.remove(
-                    meta.body_handle,
-                    &mut self.island_manager,
-                    &mut self.collider_set,
-                    &mut self.impulse_joint_set,
-                    &mut self.multibody_joint_set,
-                    &mut self.soft_body_set,
-                    true,
-                );
-            }
+            self.despawn_now(eid);
         }
     }
 
@@ -791,6 +797,42 @@ impl HostWorld for RapierHostWorld {
         self.pending_despawns.push(entity_id);
     }
 
+    fn load_group(&mut self, group_id: u32) {
+        // Unload any prior instance of this group first to keep load_group idempotent
+        self.unload_group(group_id);
+        let Some(group) = self.game.groups.iter().find(|g| g.id == group_id).cloned() else {
+            return;
+        };
+        let mut spawned = Vec::with_capacity(group.entities.len());
+        for ge in &group.entities {
+            let eid = self.spawn(ge.prefab_id, ge.position, ge.rotation_deg);
+            if eid != 0 {
+                spawned.push(eid);
+            }
+        }
+        self.group_entities.insert(group_id, spawned);
+    }
+
+    fn unload_group(&mut self, group_id: u32) {
+        if group_id == 0 {
+            let all: Vec<Vec<u32>> = self
+                .group_entities
+                .values()
+                .cloned()
+                .collect();
+            self.group_entities.clear();
+            for list in all {
+                for eid in list {
+                    self.despawn_now(eid);
+                }
+            }
+        } else if let Some(list) = self.group_entities.remove(&group_id) {
+            for eid in list {
+                self.despawn_now(eid);
+            }
+        }
+    }
+
     fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool {
         if let Some(m) = self.entities.get(&entity_id) {
             return m.tags.contains(&tag_str_id);
@@ -885,9 +927,18 @@ pub struct LiveSession {
 
 impl LiveSession {
     pub fn new(game: &CompiledGame, seed: u64) -> Result<Self, SimFailure> {
+        Self::new_with_overrides(game, seed, &[])
+    }
+
+    pub fn new_with_overrides(
+        game: &CompiledGame,
+        seed: u64,
+        init_overrides: &[(usize, StateDefault)],
+    ) -> Result<Self, SimFailure> {
         let host = RapierHostWorld::new(game, seed);
         let mut vm = SandboxVm::new(&game.wasm, game.world.fuel_per_tick, host)
             .map_err(|e| vm_error_to_sim_failure(game, e))?;
+        vm.apply_state_overrides(game, init_overrides);
         vm.init().map_err(|e| vm_error_to_sim_failure(game, e))?;
         let dt = 1.0 / (game.world.tick_hz.max(1) as f32);
         Ok(Self {
@@ -971,7 +1022,8 @@ pub fn simulate_to_tick(
         None => game.scenarios.first(),
     };
     let seed = sc.map(|s| s.seed).unwrap_or(game.world.seed);
-    let mut session = LiveSession::new(game, seed)?;
+    let overrides = sc.map(|s| s.init_overrides.as_slice()).unwrap_or(&[]);
+    let mut session = LiveSession::new_with_overrides(game, seed, overrides)?;
     for tick in 0..target_tick {
         let frame = sc
             .map(|s| sample_scenario_input(s, tick))
@@ -1053,6 +1105,7 @@ fn run_scenario(
         game,
         &sc.name,
         sc.seed,
+        &sc.init_overrides,
         sc.ticks,
         &sc.expects,
         &sc.captures,
@@ -1075,6 +1128,7 @@ fn run_fuzz(game: &CompiledGame, fz: &FuzzConfig) -> FuzzReport {
             game,
             &format!("{}#{}", fz.name, run_idx),
             seed,
+            &[],
             fz.ticks,
             &fz.expects,
             &[],
@@ -1123,6 +1177,7 @@ fn run_simulation_episode(
     game: &CompiledGame,
     name: &str,
     seed: u64,
+    init_overrides: &[(usize, StateDefault)],
     ticks: u32,
     expects: &[ExpectKind],
     captures: &[CaptureConfig],
@@ -1151,6 +1206,7 @@ fn run_simulation_episode(
     let mut max_fuel = 0u64;
     let state_bytes = game.state_byte_len();
 
+    vm.apply_state_overrides(game, init_overrides);
     if let Err(e) = vm.init().map(|f| max_fuel = max_fuel.max(f)) {
         return make_fail_report(name, 0, seed, max_fuel, vm_error_to_sim_failure(game, e), &vm, game, state_bytes);
     }

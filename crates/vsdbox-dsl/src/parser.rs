@@ -138,6 +138,7 @@ impl Parser {
             "part" => Ok(TopItem::Part(self.parse_part()?)),
             "prefab" => Ok(TopItem::Prefab(self.parse_prefab()?)),
             "entity" => Ok(TopItem::Entity(self.parse_entity()?)),
+            "group" => Ok(TopItem::Group(self.parse_group()?)),
             "joint" => Ok(TopItem::Joint(self.parse_joint()?)),
             "player" => Ok(TopItem::Player(self.parse_player()?)),
             "camera" => Ok(TopItem::Camera(self.parse_camera()?)),
@@ -584,11 +585,26 @@ impl Parser {
         Ok(EventDecl { kind, body, span })
     }
 
+    fn parse_group(&mut self) -> Result<GroupDecl, Diagnostic> {
+        let span = self.expect_kw("group")?;
+        let (name, _) = self.expect_ident("group name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut entities = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            entities.push(self.parse_entity()?);
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semi);
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(GroupDecl { name, entities, span })
+    }
+
     fn parse_scenario(&mut self) -> Result<ScenarioDecl, Diagnostic> {
         let span = self.expect_kw("scenario")?;
         let (name, _) = self.expect_ident("scenario name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut seed = None;
+        let mut init_overrides = Vec::new();
         let mut ticks = 120u32;
         let mut inputs = Vec::new();
         let mut expects = Vec::new();
@@ -605,6 +621,17 @@ impl Parser {
                     } else {
                         return Err(Diagnostic::error("E_PARSE_SEED", "seed must be an integer", Some(tok.span.line), Some(tok.span.col), None));
                     }
+                }
+                "init" => {
+                    self.expect(&TokenKind::LBrace, "'{'")?;
+                    while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+                        let (fk, fspan) = self.expect_ident("state field name")?;
+                        self.expect(&TokenKind::Colon, "':'")?;
+                        let fv = self.parse_expr()?;
+                        init_overrides.push((fk, fv, fspan));
+                        self.eat(&TokenKind::Comma);
+                    }
+                    self.expect(&TokenKind::RBrace, "'}'")?;
                 }
                 "ticks" => {
                     let tok = self.advance();
@@ -685,7 +712,7 @@ impl Parser {
                         format!("unknown scenario field '{}'", other),
                         Some(kspan.line),
                         Some(kspan.col),
-                        Some("Valid fields: seed, ticks, inputs, expect, capture".to_string()),
+                        Some("Valid fields: seed, init, ticks, inputs, expect, capture".to_string()),
                     ));
                 }
             }
@@ -696,6 +723,7 @@ impl Parser {
         Ok(ScenarioDecl {
             name,
             seed,
+            init_overrides,
             ticks,
             inputs,
             expects,

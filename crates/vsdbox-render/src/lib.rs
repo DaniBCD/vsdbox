@@ -553,21 +553,32 @@ pub fn render_snapshot_rgba(
     rgba
 }
 
-/// Render a `SceneSnapshot` directly to a PNG file on disk.
-pub fn render_snapshot_to_png(
+/// Breakdown of CPU render vs PNG encoding time in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderTimings {
+    pub draw_ms: u64,
+    pub encode_ms: u64,
+}
+
+/// Render a `SceneSnapshot` directly to a PNG file on disk, returning separate draw and PNG encode timings.
+pub fn render_snapshot_to_png_timed(
     game: &CompiledGame,
     snapshot: &SceneSnapshot,
     cam_cfg: &CameraConfig,
     opts: RenderOptions,
     out_path: &Path,
-) -> Result<(), String> {
+) -> Result<RenderTimings, String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create dir: {}", e))?;
         }
     }
+    let t_draw = std::time::Instant::now();
     let rgba = render_snapshot_rgba(game, snapshot, cam_cfg, opts);
+    let draw_ms = t_draw.elapsed().as_millis() as u64;
+
+    let t_enc = std::time::Instant::now();
     let file = File::create(out_path)
         .map_err(|e| format!("failed to create '{}': {}", out_path.display(), e))?;
     let w = BufWriter::new(file);
@@ -580,7 +591,19 @@ pub fn render_snapshot_to_png(
     writer
         .write_image_data(&rgba)
         .map_err(|e| format!("png write error: {}", e))?;
-    Ok(())
+    let encode_ms = t_enc.elapsed().as_millis() as u64;
+    Ok(RenderTimings { draw_ms, encode_ms })
+}
+
+/// Render a `SceneSnapshot` directly to a PNG file on disk.
+pub fn render_snapshot_to_png(
+    game: &CompiledGame,
+    snapshot: &SceneSnapshot,
+    cam_cfg: &CameraConfig,
+    opts: RenderOptions,
+    out_path: &Path,
+) -> Result<(), String> {
+    render_snapshot_to_png_timed(game, snapshot, cam_cfg, opts, out_path).map(|_| ())
 }
 
 #[derive(Clone, Copy)]

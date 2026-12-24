@@ -28,7 +28,9 @@ const IMP_RAYCAST: u32 = 15;
 const IMP_SIN: u32 = 16;
 const IMP_COS: u32 = 17;
 const IMP_ATAN2: u32 = 18;
-const NUM_IMPORTS: u32 = 19;
+const IMP_LOAD_GROUP: u32 = 19;
+const IMP_UNLOAD_GROUP: u32 = 20;
+const NUM_IMPORTS: u32 = 21;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -912,6 +914,29 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_DESPAWN));
                         Ok(TypeExpr::Unit)
                     }
+                    "load_group" => {
+                        let gid = match &args[0].value {
+                            Expr::Ident(gname, _) => *self.checked.group_ids.get(gname).unwrap_or(&0),
+                            _ => 0,
+                        };
+                        self.insns.push(Instruction::I32Const(gid as i32));
+                        self.insns.push(Instruction::Call(IMP_LOAD_GROUP));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "unload_group" => {
+                        let gid = match &args[0].value {
+                            Expr::Ident(gname, _) => *self.checked.group_ids.get(gname).unwrap_or(&0),
+                            _ => 0,
+                        };
+                        self.insns.push(Instruction::I32Const(gid as i32));
+                        self.insns.push(Instruction::Call(IMP_UNLOAD_GROUP));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "unload_groups" => {
+                        self.insns.push(Instruction::I32Const(0));
+                        self.insns.push(Instruction::Call(IMP_UNLOAD_GROUP));
+                        Ok(TypeExpr::Unit)
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1668,6 +1693,8 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_sin", &[ValType::F32], &[ValType::F32]),
         ("host_cos", &[ValType::F32], &[ValType::F32]),
         ("host_atan2", &[ValType::F32, ValType::F32], &[ValType::F32]),
+        ("host_load_group", &[ValType::I32], &[]),
+        ("host_unload_group", &[ValType::I32], &[]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);
@@ -1770,10 +1797,14 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         code.function(&fb.finish());
     }
 
-    // Emit vsd_init: initialize all state slots in linear memory, then run on_init
+    // Emit vsd_init: initialize all state slots (unless host pre-populated overrides), then run on_init
     {
         let mut fb = FnBuilder::new(checked, &user_fn_indices, 0, &mut contracts);
         fb.returns_abi_ok = true;
+        fb.insns.push(Instruction::I32Const(mem_layout::STATE_INIT_FLAG as i32));
+        fb.insns.push(Instruction::I32Load(FnBuilder::mem_arg(0)));
+        fb.insns.push(Instruction::I32Eqz);
+        fb.insns.push(Instruction::If(BlockType::Empty));
         for slot in &checked.state_slots {
             match &slot.default {
                 StateDefault::I32(v) => {
@@ -1815,6 +1846,7 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
                 }
             }
         }
+        fb.insns.push(Instruction::End);
         for item in &checked.program.items {
             if let TopItem::Event(EventDecl { kind: EventKind::Init, body, .. }) = item {
                 fb.emit_block(body, false)?;

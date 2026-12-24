@@ -2466,6 +2466,28 @@ fn update_camera(
     }
 }
 
+fn format_telemetry_scalar(v: &TelemetryValue) -> String {
+    match v {
+        TelemetryValue::I32(x) => x.to_string(),
+        TelemetryValue::F32(x) => format!("{:.1}", x),
+        TelemetryValue::Bool(b) => if *b { "Yes".to_string() } else { "No".to_string() },
+        TelemetryValue::Str(s) => s.clone(),
+        TelemetryValue::Vec3(a) => format!("{:.1}, {:.1}, {:.1}", a[0], a[1], a[2]),
+        TelemetryValue::List(items) => {
+            if items.is_empty() {
+                "-".to_string()
+            } else {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| format!("#{}:{}", i + 1, format_telemetry_scalar(it)))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
+        }
+    }
+}
+
 fn update_hud(
     launcher: Res<LauncherState>,
     sim: Res<SimState>,
@@ -2490,14 +2512,7 @@ fn update_hud(
             lines.push(format!("Tick: {}", snap.tick));
         }
         for (k, v) in snap.hud {
-            let val_s = match v {
-                TelemetryValue::I32(x) => x.to_string(),
-                TelemetryValue::F32(x) => format!("{:.1}", x),
-                TelemetryValue::Bool(b) => if b { "Yes".to_string() } else { "No".to_string() },
-                TelemetryValue::Str(s) => s,
-                TelemetryValue::Vec3(a) => format!("{:.1}, {:.1}, {:.1}", a[0], a[1], a[2]),
-            };
-            lines.push(format!("{}: {}", humanize_hud_key(&k), val_s));
+            lines.push(format!("{}: {}", humanize_hud_key(&k), format_telemetry_scalar(&v)));
         }
     }
     text.0 = lines.join("\n");

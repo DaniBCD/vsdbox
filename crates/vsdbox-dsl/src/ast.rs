@@ -19,6 +19,7 @@ pub enum TopItem {
     Part(PartDecl),
     Prefab(PrefabDecl),
     Entity(EntityDecl),
+    Group(GroupDecl),
     Joint(JointDecl),
     Player(PlayerDecl),
     Camera(CameraDecl),
@@ -29,6 +30,13 @@ pub enum TopItem {
     Event(EventDecl),
     Scenario(ScenarioDecl),
     Fuzz(FuzzDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupDecl {
+    pub name: String,
+    pub entities: Vec<EntityDecl>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +203,7 @@ pub struct EventDecl {
 pub struct ScenarioDecl {
     pub name: String,
     pub seed: Option<u64>,
+    pub init_overrides: Vec<(String, Expr, Span)>,
     pub ticks: u32,
     pub inputs: Vec<TimedInput>,
     pub expects: Vec<ExpectClause>,

@@ -17,6 +17,8 @@ pub struct CheckedProgram {
     pub prefab_ids: HashMap<String, u32>,
     pub entities: Vec<EntityConfig>,
     pub entity_ids: HashMap<String, u32>,
+    pub groups: Vec<GroupConfig>,
+    pub group_ids: HashMap<String, u32>,
     pub joints: Vec<WheelJointConfig>,
     pub joint_ids: HashMap<String, u32>,
     pub player: Option<PlayerConfig>,
@@ -61,6 +63,8 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         prefab_ids: HashMap::new(),
         entities: Vec::new(),
         entity_ids: HashMap::new(),
+        groups: Vec::new(),
+        group_ids: HashMap::new(),
         joints: Vec::new(),
         joint_ids: HashMap::new(),
         player: None,
@@ -197,6 +201,68 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                 prefab_id,
                 position: pos,
                 rotation_deg: rot,
+            });
+            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+        }
+    }
+
+    // Pass 3b: Declarative entity groups (loaded/unloaded on demand)
+    for (idx, item) in program.items.iter().enumerate() {
+        if let TopItem::Group(g) = item {
+            let err_start = errors.len();
+            if checked.group_ids.contains_key(&g.name) {
+                errors.push(Diagnostic::error(
+                    "E_DUPLICATE_GROUP",
+                    format!("duplicate group '{}'", g.name),
+                    Some(g.span.line),
+                    Some(g.span.col),
+                    Some("Give each `group` block a unique name".to_string()),
+                ));
+                tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+                continue;
+            }
+            let id = (checked.groups.len() + 1) as u32;
+            let mut group_entities = Vec::new();
+            for e in &g.entities {
+                let Some(&prefab_id) = checked.prefab_ids.get(&e.prefab) else {
+                    errors.push(Diagnostic::error(
+                        "E_UNKNOWN_PREFAB",
+                        format!("group '{}' entity '{}' references unknown prefab '{}'", g.name, e.name, e.prefab),
+                        Some(e.span.line),
+                        Some(e.span.col),
+                        Some(format!("Define `prefab {} {{ ... }}` before group '{}'", e.prefab, g.name)),
+                    ));
+                    continue;
+                };
+                let pos = match eval_const_vec3(&e.at) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        errors.push(d);
+                        Vec3::ZERO
+                    }
+                };
+                let rot = match &e.rot {
+                    Some(r) => match eval_const_vec3(r) {
+                        Ok(v) => v,
+                        Err(d) => {
+                            errors.push(d);
+                            Vec3::ZERO
+                        }
+                    },
+                    None => Vec3::ZERO,
+                };
+                group_entities.push(GroupEntityConfig {
+                    name: e.name.clone(),
+                    prefab_id,
+                    position: pos,
+                    rotation_deg: rot,
+                });
+            }
+            checked.group_ids.insert(g.name.clone(), id);
+            checked.groups.push(GroupConfig {
+                id,
+                name: g.name.clone(),
+                entities: group_entities,
             });
             tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
         }
@@ -536,7 +602,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -1486,6 +1552,22 @@ fn eval_state_default(
 }
 
 fn eval_scenario(sc: &ScenarioDecl, checked: &mut CheckedProgram) -> Result<ScenarioConfig, Diagnostic> {
+    let mut init_overrides = Vec::new();
+    for (fname, fexpr, fspan) in &sc.init_overrides {
+        let Some(&slot_idx) = checked.state_index.get(fname) else {
+            return Err(Diagnostic::error(
+                "E_UNKNOWN_STATE_FIELD",
+                format!("scenario '{}' init references unknown state field '{}'", sc.name, fname),
+                Some(fspan.line),
+                Some(fspan.col),
+                Some(format!("Declare `{}` inside `state {{ ... }}`", fname)),
+            ));
+        };
+        let slot_ty = checked.state_slots[slot_idx].ty;
+        let val = eval_state_default(fexpr, slot_ty, checked)?;
+        init_overrides.push((slot_idx, val));
+    }
+
     let mut inputs = Vec::new();
     for ti in &sc.inputs {
         let mut frame = InputFrame::default();
@@ -1523,6 +1605,7 @@ fn eval_scenario(sc: &ScenarioDecl, checked: &mut CheckedProgram) -> Result<Scen
     Ok(ScenarioConfig {
         name: sc.name.clone(),
         seed: sc.seed.unwrap_or(checked.world.seed),
+        init_overrides,
         ticks: sc.ticks,
         inputs,
         expects,
@@ -1916,6 +1999,52 @@ fn check_expr(
             Err(Diagnostic::error("E_UNKNOWN_METHOD", format!("type {:?} has no method '{}'", obj_ty, method), Some(span.line), Some(span.col), None))
         }
         Expr::Call { name, args, span } => {
+            if matches!(name.as_str(), "load_group" | "unload_group") {
+                let Some(arg0) = args.first() else {
+                    return Err(Diagnostic::error(
+                        "E_ARG_COUNT",
+                        format!("{}() requires a group name argument", name),
+                        Some(span.line),
+                        Some(span.col),
+                        None,
+                    ));
+                };
+                match &arg0.value {
+                    Expr::Ident(gname, gspan) => {
+                        if !checked.group_ids.contains_key(gname) {
+                            return Err(Diagnostic::error(
+                                "E_UNKNOWN_GROUP",
+                                format!("unknown group '{}'", gname),
+                                Some(gspan.line),
+                                Some(gspan.col),
+                                Some(format!("Define `group {} {{ ... }}` at top level", gname)),
+                            ));
+                        }
+                        return Ok(TypeExpr::Unit);
+                    }
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E_ARG_TYPE",
+                            format!("{}() expects a group identifier", name),
+                            Some(arg0.span.line),
+                            Some(arg0.span.col),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if name == "unload_groups" {
+                if !args.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E_ARG_COUNT",
+                        "unload_groups() takes no arguments".to_string(),
+                        Some(span.line),
+                        Some(span.col),
+                        None,
+                    ));
+                }
+                return Ok(TypeExpr::Unit);
+            }
             let mut arg_tys = Vec::new();
             for a in args {
                 arg_tys.push(check_expr(&a.value, env, checked, callees)?);
