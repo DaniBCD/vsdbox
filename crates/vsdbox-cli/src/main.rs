@@ -71,6 +71,9 @@ enum Commands {
         /// Image height in pixels
         #[arg(long, default_value_t = 450)]
         height: u32,
+        /// Emit JSON report with separate compile/sim/draw/encode timings
+        #[arg(long)]
+        json: bool,
     },
     /// Package a verified .vsd game into a self-contained .vsdpkg cartridge (WASM + GLB + verification manifest)
     Pack {
@@ -133,7 +136,8 @@ fn main() -> ExitCode {
             out,
             width,
             height,
-        } => run_render(file, cam, at, scenario, out, width, height),
+            json,
+        } => run_render(file, cam, at, scenario, out, width, height, json),
         Commands::Pack {
             file,
             out,
@@ -345,6 +349,7 @@ fn run_verify(file: PathBuf, json: bool, capture_dir: Option<PathBuf>) -> ExitCo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_render(
     file: PathBuf,
     cam: Option<String>,
@@ -353,49 +358,102 @@ fn run_render(
     out: PathBuf,
     width: u32,
     height: u32,
+    json: bool,
 ) -> ExitCode {
     let fname = file.display().to_string();
-    let t0 = Instant::now();
+    let t_total = Instant::now();
+    let t_compile = Instant::now();
     let game = match vsdbox_dsl::compile_file(&file) {
         Ok(g) => g,
         Err(diags) => {
-            for d in diags {
-                let loc_file = d.file.as_deref().unwrap_or(&fname);
-                eprintln!(
-                    "  [{}] {}:{}:{} - {}",
-                    d.code,
-                    loc_file,
-                    d.line.unwrap_or(0),
-                    d.col.unwrap_or(0),
-                    d.message
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "status": "FAIL", "diagnostics": diags })
                 );
+            } else {
+                for d in diags {
+                    let loc_file = d.file.as_deref().unwrap_or(&fname);
+                    eprintln!(
+                        "  [{}] {}:{}:{} - {}",
+                        d.code,
+                        loc_file,
+                        d.line.unwrap_or(0),
+                        d.col.unwrap_or(0),
+                        d.message
+                    );
+                }
             }
             return ExitCode::FAILURE;
         }
     };
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+
+    let t_sim = Instant::now();
     let snap = match vsdbox_sim::simulate_to_tick(&game, at, scenario.as_deref()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("sim error [{}]: {}", e.code, e.details);
+            if json {
+                println!("{}", serde_json::json!({ "status": "FAIL", "error": e }));
+            } else {
+                eprintln!("sim error [{}]: {}", e.code, e.details);
+            }
             return ExitCode::FAILURE;
         }
     };
+    let sim_ms = t_sim.elapsed().as_millis() as u64;
+
     let cam_cfg = resolve_camera(&game, cam.as_deref());
     let opts = RenderOptions { width, height };
-    if let Err(e) = render_snapshot_to_png(&game, &snap, &cam_cfg, opts, &out) {
-        eprintln!("render error: {}", e);
-        return ExitCode::FAILURE;
+    let timings =
+        match vsdbox_render::render_snapshot_to_png_timed(&game, &snap, &cam_cfg, opts, &out) {
+            Ok(t) => t,
+            Err(e) => {
+                if json {
+                    println!("{}", serde_json::json!({ "status": "FAIL", "error": e }));
+                } else {
+                    eprintln!("render error: {}", e);
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+    let total_ms = t_total.elapsed().as_millis() as u64;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "OK",
+                "out": out.display().to_string(),
+                "camera": cam_cfg.name,
+                "tick": snap.tick,
+                "width": width,
+                "height": height,
+                "compile_ms": compile_ms,
+                "sim_ms": sim_ms,
+                "draw_ms": timings.draw_ms,
+                "encode_ms": timings.encode_ms,
+                "total_ms": total_ms,
+                "hud": snap.hud,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "RENDERED {} (cam='{}', tick={}, {}x{}, compile={}ms sim={}ms draw={}ms encode={}ms total={}ms) hud={:?}",
+            out.display(),
+            cam_cfg.name,
+            snap.tick,
+            width,
+            height,
+            compile_ms,
+            sim_ms,
+            timings.draw_ms,
+            timings.encode_ms,
+            total_ms,
+            snap.hud
+        );
     }
-    println!(
-        "RENDERED {} (cam='{}', tick={}, {}x{}, {} ms) hud={:?}",
-        out.display(),
-        cam_cfg.name,
-        snap.tick,
-        width,
-        height,
-        t0.elapsed().as_millis(),
-        snap.hud
-    );
     ExitCode::SUCCESS
 }
 

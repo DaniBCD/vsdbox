@@ -73,6 +73,8 @@ pub mod mem_layout {
     pub const INPUT_BASE: u32 = 0x0000;
     pub const SCRATCH_BASE: u32 = 0x0040;
     pub const RAY_HIT_BASE: u32 = 0x0050;
+    /// Non-zero when the host pre-populated state slots (e.g. `scenario { init: { ... } }`) before `vsd_init`.
+    pub const STATE_INIT_FLAG: u32 = 0x007C;
     pub const FAILURE_BASE: u32 = 0x0080;
     pub const STATE_BASE: u32 = 0x0100;
 }
@@ -161,6 +163,7 @@ pub enum TelemetryValue {
     Bool(bool),
     Str(String),
     Vec3([f32; 3]),
+    List(Vec<TelemetryValue>),
 }
 
 /// Report produced by `vsdbox check`.

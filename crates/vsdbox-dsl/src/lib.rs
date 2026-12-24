@@ -37,6 +37,7 @@ fn compile_program(program: Program, default_file: Option<&str>) -> Result<Compi
         spatial_warnings: checked.spatial_warnings,
         prefabs: checked.prefabs,
         entities: checked.entities,
+        groups: checked.groups,
         joints: checked.joints,
         player: checked.player,
         cameras: checked.cameras,

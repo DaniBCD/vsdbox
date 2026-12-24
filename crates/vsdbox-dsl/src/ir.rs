@@ -215,9 +215,26 @@ pub struct CaptureConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupEntityConfig {
+    pub name: String,
+    pub prefab_id: u32,
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupConfig {
+    pub id: u32,
+    pub name: String,
+    pub entities: Vec<GroupEntityConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioConfig {
     pub name: String,
     pub seed: u64,
+    #[serde(default)]
+    pub init_overrides: Vec<(usize, StateDefault)>,
     pub ticks: u32,
     pub inputs: Vec<TimedInputConfig>,
     pub expects: Vec<ExpectKind>,
@@ -244,6 +261,8 @@ pub struct CompiledGame {
     pub spatial_warnings: Vec<String>,
     pub prefabs: Vec<PrefabConfig>,
     pub entities: Vec<EntityConfig>,
+    #[serde(default)]
+    pub groups: Vec<GroupConfig>,
     pub joints: Vec<WheelJointConfig>,
     pub player: Option<PlayerConfig>,
     pub cameras: Vec<CameraConfig>,

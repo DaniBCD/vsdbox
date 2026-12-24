@@ -667,6 +667,109 @@ fn multifile_semantic_errors_point_to_exact_imported_file_and_line() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn groups_scenario_init_and_hud_list_end_to_end() {
+    use vsdbox_abi::TelemetryValue;
+
+    let src = r##"
+world {
+  title: "Levels, Groups & HUD List"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-40..40, -10..40, -40..40]
+  sky: "day"
+  seed: 42
+  fuel_per_tick: 50000
+}
+
+part wall_m = box(2.0, 2.0, 2.0) | mat("#38bdf8")
+prefab wall_p { mesh: wall_m, body: static, collider: box, tags: ["level_wall"] }
+
+group level_1 {
+  entity w1: wall_p at (0.0, 1.0, -5.0)
+}
+
+group level_2 {
+  entity w2: wall_p at (0.0, 1.0, -10.0)
+}
+
+state {
+  @hud level: i32 = 1
+  @hud scorecard: list<i32, 9> = []
+  hit_dist: f32 = 0.0
+}
+
+fn load_current_level() {
+  unload_groups()
+  if state.level == 1 {
+    load_group(level_1)
+  }
+  if state.level == 2 {
+    load_group(level_2)
+  }
+}
+
+on_init {
+  load_current_level()
+  state.scorecard.push(state.level)
+}
+
+on_tick(dt) {
+  if let h = raycast((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), 20.0) {
+    state.hit_dist = h.dist
+  } else {
+    state.hit_dist = -1.0
+  }
+  if state.level == 1 && state.scorecard.len() == 1 {
+    state.level = 2
+    load_current_level()
+    state.scorecard.push(4)
+    state.scorecard.push(2)
+  }
+}
+
+scenario switch_from_level_1 {
+  seed: 42
+  ticks: 5
+  expect: [
+    within 5 => state.level == 2 && state.hit_dist > 8.5 && state.hit_dist < 9.5 && state.scorecard.len() == 3
+  ]
+}
+
+scenario jump_directly_to_level_2 {
+  seed: 42
+  init: { level: 2 }
+  ticks: 2
+  expect: [
+    within 2 => state.level == 2 && state.hit_dist > 8.5 && state.hit_dist < 9.5 && state.scorecard.len() == 1
+  ]
+}
+"##;
+
+    let game = compile_source(src, Some("groups_hud.vsd")).expect("should compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "verify failed: {:?}", r1);
+    assert_eq!(r1.scenarios.len(), 2);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+    assert_eq!(r1.scenarios[1].state_hash, r2.scenarios[1].state_hash);
+
+    // @hud list<i32, 9> must expose its actual elements as TelemetryValue::List
+    assert_eq!(
+        r1.scenarios[0].hud.get("scorecard"),
+        Some(&TelemetryValue::List(vec![
+            TelemetryValue::I32(1),
+            TelemetryValue::I32(4),
+            TelemetryValue::I32(2),
+        ]))
+    );
+    assert_eq!(
+        r1.scenarios[1].hud.get("scorecard"),
+        Some(&TelemetryValue::List(vec![TelemetryValue::I32(2)]))
+    );
+}
+
+
 
 
 

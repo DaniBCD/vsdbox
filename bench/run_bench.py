@@ -100,6 +100,8 @@ def main():
             sim_times = []
             verify_wall_times = []
             render_times = []
+            render_draw_times = []
+            render_encode_times = []
             hashes = set()
             total_ticks = 0
             wasm_bytes = 0
@@ -124,12 +126,15 @@ def main():
                 hashes.add(sc_hash)
 
                 png_out = tmp / f"{name}.png"
-                _, r_ms = run_cmd([
+                r_out, r_ms = run_cmd([
                     str(bin_path), "render", rel_path,
                     "--cam", cam, "--at", str(render_tick),
-                    "--out", str(png_out),
+                    "--out", str(png_out), "--json",
                 ])
+                r_rep = json.loads(r_out)
                 render_times.append(r_ms)
+                render_draw_times.append(r_rep["draw_ms"])
+                render_encode_times.append(r_rep["encode_ms"])
 
             if len(hashes) != 1:
                 raise RuntimeError(f"{name} produced different scenario state hashes across runs")
@@ -142,6 +147,8 @@ def main():
             med_sim = max(statistics.median(sim_times), 0.1)
             med_wall = statistics.median(verify_wall_times)
             med_render = statistics.median(render_times)
+            med_draw = statistics.median(render_draw_times)
+            med_encode = statistics.median(render_encode_times)
             ticks_per_sec = total_ticks / (med_sim / 1000.0)
             realtime_x = ticks_per_sec / 60.0
 
@@ -160,6 +167,8 @@ def main():
                 "total_ticks": total_ticks,
                 "ticks_per_sec": round(ticks_per_sec, 1),
                 "realtime_x": round(realtime_x, 1),
+                "render_draw_ms": round(med_draw, 1),
+                "render_encode_ms": round(med_encode, 1),
                 "render_800x450_ms": round(med_render, 1),
                 "deterministic": len(hashes) == 1,
                 "state_hash": next(iter(hashes)),
@@ -172,7 +181,6 @@ def main():
         "vsdbox_release_binary_kb": round(bin_size_kb, 1),
         "examples": rows,
     }
-
     (output_dir / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     write_markdown(summary, output_dir / "RESULTS.md")
     print(f"Wrote {output_dir / 'results.json'} and {output_dir / 'RESULTS.md'}")
@@ -217,10 +225,10 @@ def write_markdown(summary: dict, out_path: Path):
         "",
         f"- **Platform:** `{summary['platform']}` ({summary['cpu_count']} logical CPUs)",
         f"- **Build:** `cargo build --release --bin vsdbox` (binary size: **{summary['vsdbox_release_binary_kb']:.1f} KB**)",
-        f"- **Method:** Median of {summary['runs_per_example']} runs per micro-game; determinism checked via the scenario `state_hash` across runs. The PNG command time includes compile and replay as well as rendering.",
+        f"- **Method:** Median of {summary['runs_per_example']} runs per micro-game; determinism checked via the scenario `state_hash` across runs. Render timings separate CPU drawing (`draw_ms`) and PNG encoding (`encode_ms`) from compile/replay.",
         "",
-        "| Micro-game | Lines | Parts (WT) | WASM | `.vsdpkg` | Compile | Sim Headless | Total Ticks | Speedup (60 Hz) | PNG command 800×450 | Deterministic |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Micro-game | Lines | Parts (WT) | WASM | `.vsdpkg` | Compile | Sim Headless | Total Ticks | Speedup (60 Hz) | Draw 800×450 | PNG Encode | Deterministic |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
     for r in summary["examples"]:
         det = "YES" if r["deterministic"] else "NO"
@@ -229,7 +237,7 @@ def write_markdown(summary: dict, out_path: Path):
             f"{r['wasm_bytes']} B | {r['vsdpkg_bytes']/1024:.1f} KB | "
             f"{r['compile_ms']:.1f} ms | {r['sim_ms']:.1f} ms | {r['total_ticks']} | "
             f"**{r['realtime_x']:.1f}x** ({r['ticks_per_sec']:.0f} t/s) | "
-            f"{r['render_800x450_ms']:.1f} ms | {det} (`{r['state_hash'][:10]}…`) |"
+            f"{r['render_draw_ms']:.1f} ms | {r['render_encode_ms']:.1f} ms | {det} (`{r['state_hash'][:10]}…`) |"
         )
     lines.extend([
         "",

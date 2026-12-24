@@ -51,6 +51,9 @@ prefab crate {
   fields: { hp: i32 = 100 }
 }
 entity c1: crate at (0, 2, -5) rot (0, 45, 0)
+group level_2 {                   // declarative level/stage group (spawned on demand via load_group)
+  entity w1: crate at (0, 1, -6)
+}
 
 joint j1: wheel {                 // fixed | hinge | ball | slider | wheel
   chassis: car, wheel: w_fl, anchor: (-1, -0.2, -1.2), axis: (1, 0, 0),
@@ -71,6 +74,7 @@ camera overview { at: (15, 12, 15), look: (0, 1, 0), fov: 55 }
 state {
   @hud score: i32 = 0
   @hud status: str = "playing"
+  @hud scorecard: list<i32, 9> = [] // @hud lists render as tables / JSON arrays
   enemies: list<entity, 16> = []
 }
 
@@ -92,7 +96,7 @@ List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if fu
 
 ## 5. Host Stdlib
 - Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- World: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`.
+- World: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`.
 - Math/RNG (deterministic `libm`): `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32()`, `rand_range(a, b)`.
 
 ## 6. Contracts, Scenarios & Fuzzing
@@ -101,6 +105,7 @@ invariant valid_score { state.score >= 0 }  // must be pure (no state mutations 
 
 scenario smoke_win {
   seed: 42
+  init: { level: 9 }              // optional: pre-set state fields before `on_init` runs
   ticks: 480
   inputs: [ at 0..300 => { move: (0, 0, 1) } ]
   expect: [

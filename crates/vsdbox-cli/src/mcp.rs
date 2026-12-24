@@ -227,6 +227,7 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(450) as u32;
 
+            let t_compile = Instant::now();
             let compiled = match compile_from_args(args) {
                 Ok(v) => v,
                 Err(msg) => return json!({ "status": "FAIL", "error": msg }).to_string(),
@@ -235,19 +236,34 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
                 Ok(g) => g,
                 Err(diags) => return json!({ "status": "FAIL", "diagnostics": diags }).to_string(),
             };
+            let compile_ms = t_compile.elapsed().as_millis() as u64;
+
+            let t_sim = Instant::now();
             let snap = match vsdbox_sim::simulate_to_tick(&game, at, None) {
                 Ok(s) => s,
                 Err(e) => return json!({ "status": "FAIL", "error": e }).to_string(),
             };
+            let sim_ms = t_sim.elapsed().as_millis() as u64;
+
             let cam_cfg = resolve_camera(&game, cam_name);
-            match render_snapshot_to_png(&game, &snap, &cam_cfg, RenderOptions { width, height }, Path::new(out_str)) {
-                Ok(()) => json!({
+            match vsdbox_render::render_snapshot_to_png_timed(
+                &game,
+                &snap,
+                &cam_cfg,
+                RenderOptions { width, height },
+                Path::new(out_str),
+            ) {
+                Ok(timings) => json!({
                     "status": "OK",
                     "out": out_str,
                     "camera": cam_cfg.name,
                     "tick": snap.tick,
                     "width": width,
                     "height": height,
+                    "compile_ms": compile_ms,
+                    "sim_ms": sim_ms,
+                    "draw_ms": timings.draw_ms,
+                    "encode_ms": timings.encode_ms,
                     "hud": snap.hud
                 })
                 .to_string(),
