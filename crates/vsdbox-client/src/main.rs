@@ -64,7 +64,7 @@ struct LauncherState {
     ui_dirty: bool,
     active_file: Option<PathBuf>,
     watch: bool,
-    last_modified: Option<SystemTime>,
+    watched_files: Vec<(PathBuf, Option<SystemTime>)>,
     watch_timer: Timer,
 }
 
@@ -167,17 +167,17 @@ fn main() {
     let args = ClientArgs::parse();
     let mut library = GameLibrary::load_or_init();
 
-    let (initial_screen, active_file, selected_idx, last_modified) =
+    let (initial_screen, active_file, selected_idx, watched_files) =
         if let Some(file) = args.file {
-            let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+            let watched = snapshot_watched_files(vec![file.clone()]);
             let sel = match library.add_path(&file) {
                 Ok((_, idx)) => Some(idx),
                 Err(_) => (!library.entries.is_empty()).then_some(0),
             };
-            (AppScreen::Playing, Some(file), sel, mtime)
+            (AppScreen::Playing, Some(file), sel, watched)
         } else {
             let sel = (!library.entries.is_empty()).then_some(0);
-            (AppScreen::Library, None, sel, None)
+            (AppScreen::Library, None, sel, Vec::new())
         };
 
     App::new()
@@ -206,7 +206,7 @@ fn main() {
             ui_dirty: true,
             active_file,
             watch: args.watch,
-            last_modified,
+            watched_files,
             watch_timer: Timer::new(Duration::from_millis(250), TimerMode::Repeating),
         })
         .insert_resource(SimState {
@@ -309,7 +309,7 @@ fn setup_scene(
                 shadow_maps_enabled: true,
                 ..default()
             };
-            load_game_into_scene(
+            if let Some(deps) = load_game_into_scene(
                 &file,
                 &mut commands,
                 &mut sim,
@@ -322,7 +322,9 @@ fn setup_scene(
                 &mut fog_out,
                 &mut sun_out,
                 &mut fixed_time,
-            );
+            ) {
+                launcher.watched_files = snapshot_watched_files(deps);
+            }
             commands.entity(cam_ent).insert(fog_out);
             commands.entity(sun_ent).insert(sun_out);
         }
@@ -397,6 +399,16 @@ fn clear_active_scene(
     clear_color.0 = BG_CANVAS;
 }
 
+fn snapshot_watched_files(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<SystemTime>)> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, mtime)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_game_into_scene(
     path: &PathBuf,
@@ -411,47 +423,45 @@ fn load_game_into_scene(
     fog: &mut DistanceFog,
     sun: &mut DirectionalLight,
     fixed_time: &mut Time<Fixed>,
-) {
+) -> Option<Vec<PathBuf>> {
     clear_active_scene(commands, sim, registry, clear_color);
     sim.camera_idx = 0;
     sim.yaw = 0.0;
     sim.pitch = -0.06;
 
-    let fname = path.display().to_string();
     let is_pkg = EntryKind::from_path(path) == Some(EntryKind::Vsdpkg);
 
-    let game = if is_pkg {
+    let (game, deps) = if is_pkg {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 sim.status_error = Some(format!("Could not read game file: {}", e));
-                return;
+                return None;
             }
         };
         match vsdbox_dsl::pkg::unpack_vsdpkg(&bytes) {
-            Ok((_manifest, g, _glb)) => g,
+            Ok((_manifest, g, _glb)) => (g, vec![path.clone()]),
             Err(e) => {
                 sim.status_error = Some(format!("Could not open package: {}", e));
-                return;
+                return None;
             }
         }
     } else {
-        let src = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                sim.status_error = Some(format!("Could not read game file: {}", e));
-                return;
-            }
-        };
-        match vsdbox_dsl::compile_source(&src, Some(&fname)) {
-            Ok(g) => g,
+        match vsdbox_dsl::compile_file_with_deps(path) {
+            Ok((g, deps)) => (g, deps),
             Err(diags) => {
                 let first = diags
                     .first()
-                    .map(|d| d.message.clone())
+                    .map(|d| {
+                        if let Some(f) = &d.file {
+                            format!("{}: {}", f, d.message)
+                        } else {
+                            d.message.clone()
+                        }
+                    })
                     .unwrap_or_else(|| "Could not compile game".to_string());
                 sim.status_error = Some(first);
-                return;
+                return None;
             }
         }
     };
@@ -460,7 +470,7 @@ fn load_game_into_scene(
         Ok(s) => s,
         Err(e) => {
             sim.status_error = Some(format!("Failed to start game: {}", e.details));
-            return;
+            return Some(deps);
         }
     };
 
@@ -502,6 +512,7 @@ fn load_game_into_scene(
     sim.game_title = game.world.title.clone();
     sim.status_error = None;
     sim.session = Some(session);
+    Some(deps)
 }
 
 // ============================================================================
@@ -1984,11 +1995,9 @@ fn execute_action(
             launcher.selected_idx = Some(idx);
             if let Some(entry) = launcher.library.entries.get(idx).cloned() {
                 launcher.active_file = Some(entry.path.clone());
-                launcher.last_modified =
-                    std::fs::metadata(&entry.path).and_then(|m| m.modified()).ok();
                 launcher.screen = AppScreen::Playing;
                 launcher.paused = false;
-                load_game_into_scene(
+                let deps = load_game_into_scene(
                     &entry.path,
                     commands,
                     sim,
@@ -2001,7 +2010,9 @@ fn execute_action(
                     fog_ref,
                     sun_ref,
                     fixed_time,
-                );
+                )
+                .unwrap_or_else(|| vec![entry.path.clone()]);
+                launcher.watched_files = snapshot_watched_files(deps);
                 launcher.ui_dirty = true;
             }
         }
@@ -2009,11 +2020,9 @@ fn execute_action(
             if let Some(idx) = launcher.selected_idx {
                 if let Some(entry) = launcher.library.entries.get(idx).cloned() {
                     launcher.active_file = Some(entry.path.clone());
-                    launcher.last_modified =
-                        std::fs::metadata(&entry.path).and_then(|m| m.modified()).ok();
                     launcher.screen = AppScreen::Playing;
                     launcher.paused = false;
-                    load_game_into_scene(
+                    let deps = load_game_into_scene(
                         &entry.path,
                         commands,
                         sim,
@@ -2026,7 +2035,9 @@ fn execute_action(
                         fog_ref,
                         sun_ref,
                         fixed_time,
-                    );
+                    )
+                    .unwrap_or_else(|| vec![entry.path.clone()]);
+                    launcher.watched_files = snapshot_watched_files(deps);
                     launcher.ui_dirty = true;
                 }
             }
@@ -2154,7 +2165,7 @@ fn execute_action(
         UiAction::RestartGame => {
             if let Some(file) = launcher.active_file.clone() {
                 launcher.paused = false;
-                load_game_into_scene(
+                if let Some(deps) = load_game_into_scene(
                     &file,
                     commands,
                     sim,
@@ -2167,7 +2178,9 @@ fn execute_action(
                     fog_ref,
                     sun_ref,
                     fixed_time,
-                );
+                ) {
+                    launcher.watched_files = snapshot_watched_files(deps);
+                }
                 launcher.ui_dirty = true;
             }
         }
@@ -2222,27 +2235,42 @@ fn poll_hot_reload(
     let Some(file) = launcher.active_file.clone() else {
         return;
     };
-    if let Ok(mtime) = std::fs::metadata(&file).and_then(|m| m.modified()) {
-        if launcher.last_modified != Some(mtime) {
-            launcher.last_modified = Some(mtime);
-            let mut fallback_fog = DistanceFog::default();
-            let mut fallback_sun = DirectionalLight::default();
-            let mut fog = fog_q.single_mut().ok();
-            let mut sun = sun_q.single_mut().ok();
-            load_game_into_scene(
-                &file,
-                &mut commands,
-                &mut sim,
-                &mut registry,
-                &mut meshes,
-                &mut materials,
-                &mut images,
-                &mut clear_color,
-                &mut ambient,
-                fog.as_deref_mut().unwrap_or(&mut fallback_fog),
-                sun.as_deref_mut().unwrap_or(&mut fallback_sun),
-                &mut fixed_time,
-            );
+
+    if launcher.watched_files.is_empty() {
+        launcher.watched_files = snapshot_watched_files(vec![file.clone()]);
+    }
+
+    let mut changed = false;
+    for (watched_path, prev_mtime) in &mut launcher.watched_files {
+        let cur_mtime = std::fs::metadata(watched_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if *prev_mtime != cur_mtime {
+            *prev_mtime = cur_mtime;
+            changed = true;
+        }
+    }
+
+    if changed {
+        let mut fallback_fog = DistanceFog::default();
+        let mut fallback_sun = DirectionalLight::default();
+        let mut fog = fog_q.single_mut().ok();
+        let mut sun = sun_q.single_mut().ok();
+        if let Some(deps) = load_game_into_scene(
+            &file,
+            &mut commands,
+            &mut sim,
+            &mut registry,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &mut clear_color,
+            &mut ambient,
+            fog.as_deref_mut().unwrap_or(&mut fallback_fog),
+            sun.as_deref_mut().unwrap_or(&mut fallback_sun),
+            &mut fixed_time,
+        ) {
+            launcher.watched_files = snapshot_watched_files(deps);
         }
     }
 }

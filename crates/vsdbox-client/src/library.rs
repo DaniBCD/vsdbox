@@ -211,10 +211,7 @@ impl GameLibrary {
         let t0 = Instant::now();
         let (game, compile_ms) = match entry.kind {
             EntryKind::Vsd => {
-                let src = std::fs::read_to_string(&entry.path)
-                    .map_err(|e| format!("Read error: {}", e))?;
-                let fname = entry.path.display().to_string();
-                let g = vsdbox_dsl::compile_source(&src, Some(&fname)).map_err(|diags| {
+                let g = vsdbox_dsl::compile_file(&entry.path).map_err(|diags| {
                     let msg = diags
                         .first()
                         .map(|d| format!("[{}] L{:?}: {}", d.code, d.line, d.message))
@@ -274,11 +271,8 @@ impl GameLibrary {
         if entry.kind != EntryKind::Vsd {
             return Err("Entry is already a .vsdpkg cartridge".to_string());
         }
-        let src = std::fs::read_to_string(&entry.path)
-            .map_err(|e| format!("Read error: {}", e))?;
-        let fname = entry.path.display().to_string();
         let t0 = Instant::now();
-        let game = vsdbox_dsl::compile_source(&src, Some(&fname)).map_err(|diags| {
+        let game = vsdbox_dsl::compile_file(&entry.path).map_err(|diags| {
             diags
                 .first()
                 .map(|d| format!("[{}] {}", d.code, d.message))
@@ -449,10 +443,7 @@ pub fn inspect_file_entry(path: &Path) -> Result<LibraryEntry, String> {
 
     match kind {
         EntryKind::Vsd => {
-            let src = std::fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))?;
-            let fname = path.display().to_string();
-            match vsdbox_dsl::compile_source(&src, Some(&fname)) {
+            match vsdbox_dsl::compile_file(path) {
                 Ok(game) => Ok(LibraryEntry {
                     title: game.world.title,
                     path: path.to_path_buf(),

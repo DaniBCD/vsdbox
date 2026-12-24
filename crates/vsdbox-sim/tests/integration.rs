@@ -415,4 +415,202 @@ scenario check_aaa {
     assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
 }
 
+#[test]
+fn multifile_imports_match_monolithic_replay_and_vsdpkg_bit_for_bit() {
+    use std::collections::BTreeMap;
+    use vsdbox_dsl::{compile_file, compile_file_with_deps};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "vsdbox_multifile_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("world/geo")).unwrap();
+    std::fs::create_dir_all(tmp.join("logic")).unwrap();
+    std::fs::create_dir_all(tmp.join("checks")).unwrap();
+
+    // Arbitrary folder/file structure + nested import + diamond import + split `state` blocks
+    let shared_src = r##"
+fn bonus_points(base: i32) -> i32 {
+  base + 25
+}
+"##;
+    let shapes_src = r##"
+part floor_m = box(20.0, 0.5, 20.0) | mat("#334155")
+part goal_m  = sphere(0.7, segs=14) | mat("#22d3ee", emissive=1.1)
+"##;
+    let layout_src = r##"
+import "geo/shapes.vsd"
+
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab goal_p  { mesh: goal_m,  body: kinematic, collider: sphere, trigger: true, tags: ["goal"] }
+
+entity floor: floor_p at (0, -0.25, 0)
+entity goal:  goal_p  at (0, 1.0, -5.0)
+
+player hero {
+  mode: tps
+  spawn: (0, 1.1, 2.0)
+  speed: 8.0
+  jump: 6.0
+}
+
+camera main_cam { at: (0, 6, 10), look: (0, 1, -4), fov: 55 }
+"##;
+    let rules_src = r##"
+import "shared_helpers.vsd"
+
+state {
+  @hud status: str = "playing"
+  elapsed: f32 = 0.0
+}
+
+on_trigger(zone, other) {
+  if other == hero && has_tag(zone, "goal") && state.status == "playing" {
+    state.score = state.score + bonus_points(75)
+    state.status = "won"
+  }
+}
+
+on_tick(dt) {
+  state.elapsed = state.elapsed + dt
+}
+"##;
+    let checks_src = r##"
+import "../logic/shared_helpers.vsd"
+
+invariant score_non_neg { state.score >= 0 }
+
+scenario win_run {
+  seed: 42
+  ticks: 140
+  inputs: [ at 0..120 => { move: (0, 0, 1) } ]
+  expect: [ within 140 => state.status == "won" && state.score == 100 ]
+}
+"##;
+    let entry_src = r##"
+world {
+  title: "Multi-File Arena"
+  gravity: (0, -18.0, 0)
+  tick_hz: 60
+  bounds: [-40..40, -10..40, -40..40]
+  sky: "sunset"
+  seed: 42
+  fuel_per_tick: 50000
+}
+
+state {
+  @hud score: i32 = 0
+}
+
+import "world/layout.vsd"
+import "logic/rules.vsd"
+import "checks/replays.vsd"
+"##;
+
+    std::fs::write(tmp.join("logic/shared_helpers.vsd"), shared_src).unwrap();
+    std::fs::write(tmp.join("world/geo/shapes.vsd"), shapes_src).unwrap();
+    std::fs::write(tmp.join("world/layout.vsd"), layout_src).unwrap();
+    std::fs::write(tmp.join("logic/rules.vsd"), rules_src).unwrap();
+    std::fs::write(tmp.join("checks/replays.vsd"), checks_src).unwrap();
+    let entry_path = tmp.join("entry.vsd");
+    std::fs::write(&entry_path, entry_src).unwrap();
+
+    // Equivalent single-file source (exact same declaration order)
+    let mono_src = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        r##"
+world {
+  title: "Multi-File Arena"
+  gravity: (0, -18.0, 0)
+  tick_hz: 60
+  bounds: [-40..40, -10..40, -40..40]
+  sky: "sunset"
+  seed: 42
+  fuel_per_tick: 50000
+}
+
+state {
+  @hud score: i32 = 0
+}
+"##,
+        shapes_src,
+        layout_src.replace("import \"geo/shapes.vsd\"", ""),
+        shared_src,
+        rules_src.replace("import \"shared_helpers.vsd\"", ""),
+        checks_src.replace("import \"../logic/shared_helpers.vsd\"", ""),
+    );
+
+    let (multi_game, deps) = compile_file_with_deps(&entry_path).expect("multi-file should compile");
+    let mono_game = compile_source(&mono_src, Some("mono.vsd")).expect("mono should compile");
+
+    // All 6 unique files must be tracked for hot-reload (shared_helpers deduplicated across diamond)
+    assert_eq!(deps.len(), 6, "expected 6 unique dependency files, got {:?}", deps);
+
+    let rep_multi = verify_game(&multi_game, 0);
+    let rep_mono = verify_game(&mono_game, 0);
+    assert_eq!(rep_multi.verdict, "PASS", "multi verify failed: {:?}", rep_multi);
+    assert_eq!(rep_mono.verdict, "PASS", "mono verify failed: {:?}", rep_mono);
+    assert_eq!(
+        rep_multi.scenarios[0].state_hash, rep_mono.scenarios[0].state_hash,
+        "multi-file replay hash must match monolithic replay bit-for-bit"
+    );
+
+    // Packing the multi-file game into a single .vsdpkg cartridge works seamlessly
+    assert!(!multi_game.wasm.is_empty());
+    let h_multi: BTreeMap<String, String> = rep_multi
+        .scenarios
+        .iter()
+        .map(|s| (s.name.clone(), s.state_hash.clone()))
+        .collect();
+    let (m_multi, pkg_bytes) = vsdbox_dsl::pkg::pack_vsdpkg(&multi_game, true, h_multi).unwrap();
+    assert!(m_multi.verified);
+    assert_eq!(m_multi.verdict, "PASS");
+    assert_eq!(m_multi.parts_count, mono_game.parts.len());
+    assert_eq!(m_multi.entities_count, mono_game.entities.len());
+
+    // Unpacked cartridge runs identically without any source files
+    let (_man, unpacked, _glb) = vsdbox_dsl::pkg::unpack_vsdpkg(&pkg_bytes).unwrap();
+    let rep_unpacked = verify_game(&unpacked, 0);
+    assert_eq!(rep_unpacked.verdict, "PASS");
+    assert_eq!(rep_unpacked.scenarios[0].state_hash, rep_multi.scenarios[0].state_hash);
+
+    // Cycle detection test
+    let cyc_a = tmp.join("cyc_a.vsd");
+    let cyc_b = tmp.join("cyc_b.vsd");
+    std::fs::write(&cyc_a, "import \"cyc_b.vsd\"\n").unwrap();
+    std::fs::write(&cyc_b, "import \"cyc_a.vsd\"\n").unwrap();
+    let cyc_err = compile_file(&cyc_a).expect_err("cyclic import must fail");
+    assert!(
+        cyc_err.iter().any(|d| d.code == "E_IMPORT_CYCLE"),
+        "expected E_IMPORT_CYCLE, got {:?}",
+        cyc_err
+    );
+
+    // Missing file detection test
+    let missing_entry = tmp.join("missing_entry.vsd");
+    std::fs::write(&missing_entry, "import \"does/not/exist.vsd\"\n").unwrap();
+    let miss_err = compile_file(&missing_entry).expect_err("missing import must fail");
+    assert!(
+        miss_err.iter().any(|d| d.code == "E_IMPORT_NOT_FOUND"),
+        "expected E_IMPORT_NOT_FOUND, got {:?}",
+        miss_err
+    );
+
+    // Duplicate world detection test
+    let dup_w_main = tmp.join("dup_w_main.vsd");
+    let dup_w_sub = tmp.join("dup_w_sub.vsd");
+    std::fs::write(&dup_w_sub, "world { title: \"Sub\" }\n").unwrap();
+    std::fs::write(&dup_w_main, "world { title: \"Main\" }\nimport \"dup_w_sub.vsd\"\n").unwrap();
+    let dup_err = compile_file(&dup_w_main).expect_err("duplicate world must fail");
+    assert!(
+        dup_err.iter().any(|d| d.code == "E_DUPLICATE_WORLD"),
+        "expected E_DUPLICATE_WORLD, got {:?}",
+        dup_err
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
 

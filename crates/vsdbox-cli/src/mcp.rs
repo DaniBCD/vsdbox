@@ -129,14 +129,14 @@ pub fn run_mcp_stdio() -> io::Result<()> {
     Ok(())
 }
 
-fn load_source_from_args(args: &Value) -> Result<(String, Option<String>), String> {
+fn compile_from_args(
+    args: &Value,
+) -> Result<Result<vsdbox_dsl::ir::CompiledGame, Vec<vsdbox_abi::Diagnostic>>, String> {
     if let Some(src) = args.get("source").and_then(|s| s.as_str()) {
-        return Ok((src.to_string(), Some("<inline>.vsd".to_string())));
+        return Ok(vsdbox_dsl::compile_source(src, Some("<inline>.vsd")));
     }
     if let Some(path) = args.get("path").and_then(|p| p.as_str()) {
-        let content = std::fs::read_to_string(Path::new(path))
-            .map_err(|e| format!("failed to read '{}': {}", path, e))?;
-        return Ok((content, Some(path.to_string())));
+        return Ok(vsdbox_dsl::compile_file(Path::new(path)));
     }
     Err("provide either `path` or `source`".to_string())
 }
@@ -145,12 +145,12 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
     match name {
         "vsdbox_spec" => COMPACT_SPEC.to_string(),
         "vsdbox_check" => {
-            let (src, fname) = match load_source_from_args(args) {
+            let t0 = Instant::now();
+            let compiled = match compile_from_args(args) {
                 Ok(v) => v,
                 Err(msg) => return json!({ "verdict": "FAIL", "error": msg }).to_string(),
             };
-            let t0 = Instant::now();
-            match vsdbox_dsl::compile_source(&src, fname.as_deref()) {
+            match compiled {
                 Ok(game) => {
                     let rep = CheckReport {
                         verdict: "PASS".to_string(),
@@ -176,13 +176,13 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
             }
         }
         "vsdbox_verify" => {
-            let (src, fname) = match load_source_from_args(args) {
+            let cap_dir = args.get("capture_dir").and_then(|s| s.as_str()).map(Path::new);
+            let t0 = Instant::now();
+            let compiled = match compile_from_args(args) {
                 Ok(v) => v,
                 Err(msg) => return json!({ "verdict": "FAIL", "error": msg }).to_string(),
             };
-            let cap_dir = args.get("capture_dir").and_then(|s| s.as_str()).map(Path::new);
-            let t0 = Instant::now();
-            match vsdbox_dsl::compile_source(&src, fname.as_deref()) {
+            match compiled {
                 Ok(game) => {
                     let compile_ms = t0.elapsed().as_millis() as u64;
                     let rep = if let Some(dir) = cap_dir {
@@ -218,10 +218,6 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
             }
         }
         "vsdbox_render" => {
-            let (src, fname) = match load_source_from_args(args) {
-                Ok(v) => v,
-                Err(msg) => return json!({ "status": "FAIL", "error": msg }).to_string(),
-            };
             let out_str = match args.get("out").and_then(|s| s.as_str()) {
                 Some(s) => s,
                 None => return json!({ "status": "FAIL", "error": "missing required `out` path" }).to_string(),
@@ -231,7 +227,11 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(450) as u32;
 
-            let game = match vsdbox_dsl::compile_source(&src, fname.as_deref()) {
+            let compiled = match compile_from_args(args) {
+                Ok(v) => v,
+                Err(msg) => return json!({ "status": "FAIL", "error": msg }).to_string(),
+            };
+            let game = match compiled {
                 Ok(g) => g,
                 Err(diags) => return json!({ "status": "FAIL", "diagnostics": diags }).to_string(),
             };
