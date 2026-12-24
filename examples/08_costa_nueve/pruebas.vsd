@@ -66,9 +66,9 @@ scenario recorrido_completo {
     within 4775 => state.hoyo == 8 && state.total == 10,
     within 5248 => state.hoyo == 9 && state.total == 11,
     within 6780 => state.fase == 3 && state.total == 14 && state.par == 19,
-    within 6780 => state.tarjeta_1_a_3.x == 1.0 && state.tarjeta_1_a_3.y == 1.0 && state.tarjeta_1_a_3.z == 2.0,
-    within 6780 => state.tarjeta_4_a_6.x == 1.0 && state.tarjeta_4_a_6.y == 1.0 && state.tarjeta_4_a_6.z == 3.0,
-    within 6780 => state.tarjeta_7_a_9.x == 1.0 && state.tarjeta_7_a_9.y == 1.0 && state.tarjeta_7_a_9.z == 3.0,
+    within 6780 => state.tarjeta.get(0) == 1 && state.tarjeta.get(1) == 1 && state.tarjeta.get(2) == 2,
+    within 6780 => state.tarjeta.get(3) == 1 && state.tarjeta.get(4) == 1 && state.tarjeta.get(5) == 3,
+    within 6780 => state.tarjeta.get(6) == 1 && state.tarjeta.get(7) == 1 && state.tarjeta.get(8) == 3,
     always => state.penalizaciones == 0
   ]
   capture: [
@@ -102,4 +102,28 @@ fuzz controles {
   ticks: 420
   actions: ["move", "fire", "alt"]
   expect: [ always => all_invariants_hold ]
+}
+
+scenario faro_desde_inicio {
+  seed: 42
+  init: { hoyo: 9 }
+  ticks: 1552
+  inputs: [
+    at 0..18 => { move: (1, 0, -1) },
+    at 18..55 => { move: (0, 0, -1) },
+    at 55 => { fire: true },
+    // Golpe 13
+    at 486..495 => { move: (-1, 0, -1) },
+    at 495..554 => { move: (-1, 0, 0) },
+    at 554 => { fire: true },
+    // Golpe 14
+    at 975..1006 => { move: (1, 0, 1) },
+    at 1006..1050 => { move: (1, 0, 0) },
+    at 1050 => { fire: true },
+  ]
+  expect: [
+    within 1 => state.hoyo == 9 && state.par == 3,
+    within 1532 => state.fase == 3 && state.total == 3 && state.tarjeta.get(8) == 3,
+    always => state.penalizaciones == 0
+  ]
 }
