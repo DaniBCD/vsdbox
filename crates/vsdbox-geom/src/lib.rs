@@ -481,6 +481,87 @@ impl GeomMesh {
         Self::from_raw(positions, triangles)
     }
 
+    /// 2D rectangle in the XY plane extruded symmetrically along Z (`[-depth/2, +depth/2]`).
+    pub fn make_rect(w: f32, h: f32, depth: f32) -> Self {
+        Self::make_box(w.max(0.01), h.max(0.01), depth.max(0.02))
+    }
+
+    /// 2D circle/disc in the XY plane extruded symmetrically along Z (`[-depth/2, +depth/2]`).
+    pub fn make_circle(r: f32, segs: u32, depth: f32) -> Self {
+        let mut m = Self::make_cylinder(r.max(0.01), depth.max(0.02), segs.max(6));
+        m.rotate_deg(90.0, 0.0, 0.0);
+        m
+    }
+
+    /// 2D stadium/capsule in the XY plane (width `2*r`, total height `h`) extruded along Z.
+    pub fn make_capsule2d(r: f32, h: f32, segs: u32, depth: f32) -> Self {
+        let r = r.max(0.01);
+        let half_seg = (segs.max(8) / 2).max(4);
+        let half_cyl = ((h - 2.0 * r) * 0.5).max(0.0);
+        if half_cyl <= 1e-4 {
+            return Self::make_circle(r, segs.max(8), depth);
+        }
+        let mut pts = Vec::with_capacity((half_seg as usize + 1) * 2);
+        // Top semicircle from 0..=PI (CCW)
+        for i in 0..=half_seg {
+            let a = PI * (i as f32) / (half_seg as f32);
+            pts.push([r * a.cos(), half_cyl + r * a.sin()]);
+        }
+        // Bottom semicircle from PI..=2*PI (CCW)
+        for i in 0..=half_seg {
+            let a = PI + PI * (i as f32) / (half_seg as f32);
+            pts.push([r * a.cos(), -half_cyl + r * a.sin()]);
+        }
+        Self::make_poly_xy(&pts, depth)
+    }
+
+    /// Extrude a 2D closed polygon `[(x, y), ...]` in the XY plane along Z (`[-depth/2, +depth/2]`).
+    /// Produces a watertight solid with outward CCW winding facing +Z/-Z.
+    pub fn make_poly_xy(points_xy: &[[f32; 2]], depth: f32) -> Self {
+        if points_xy.len() < 3 || depth.abs() < 1e-5 {
+            return Self::new_empty();
+        }
+        let mut poly: Vec<[f32; 2]> = points_xy.to_vec();
+        let signed_area = polygon_area_2d(&poly);
+        if signed_area.abs() < 1e-7 {
+            return Self::new_empty();
+        }
+        if signed_area < 0.0 {
+            poly.reverse();
+        }
+
+        let n = poly.len();
+        let hz = depth.abs().max(0.02) * 0.5;
+        let mut positions = Vec::with_capacity(n * 2);
+        // Back ring: 0..n at z = -hz; Front ring: n..2n at z = +hz
+        for &[x, y] in &poly {
+            positions.push([x, y, -hz]);
+        }
+        for &[x, y] in &poly {
+            positions.push([x, y, hz]);
+        }
+
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let b0 = i as u32;
+            let b1 = next as u32;
+            let f0 = (n + i) as u32;
+            let f1 = (n + next) as u32;
+            triangles.push([b0, b1, f1]);
+            triangles.push([b0, f1, f0]);
+        }
+
+        let cap_tris = ear_clip_2d(&poly);
+        for [a, b, c] in cap_tris {
+            // Back cap (-Z outward) and Front cap (+Z outward)
+            triangles.push([a as u32, c as u32, b as u32]);
+            triangles.push([(n + a) as u32, (n + b) as u32, (n + c) as u32]);
+        }
+
+        Self::from_raw(positions, triangles)
+    }
+
     /// Lathe / revolve a 2D profile `[(radius, y), ...]` around the Y axis.
     /// Automatically caps open top/bottom ends so the result is always watertight.
     pub fn make_revolve(profile: &[[f32; 2]], segs: u32) -> Self {
@@ -1369,5 +1450,28 @@ mod tests {
         let b = GeomMesh::make_box(1.0, 1.0, 1.0);
         let glb = export_scene_glb(&[("cube", &b)]);
         assert_eq!(&glb[0..4], b"glTF");
+    }
+
+    #[test]
+    fn primitives_2d_are_watertight_with_expected_volume() {
+        let r = GeomMesh::make_rect(4.0, 2.0, 0.5);
+        assert!(r.is_watertight());
+        assert!((r.volume() - 4.0).abs() < 1e-3);
+
+        let c = GeomMesh::make_circle(1.0, 32, 0.5);
+        assert!(c.is_watertight());
+        assert!((c.volume() - 0.5 * PI).abs() < 0.05);
+
+        let cap = GeomMesh::make_capsule2d(0.5, 2.0, 16, 0.4);
+        assert!(cap.is_watertight());
+        // Area = pi*r^2 + 2*r*(h - 2r) = pi*0.25 + 1.0*1.0 ≈ 1.7854; * 0.4 ≈ 0.714
+        let expected_cap = (PI * 0.25 + 1.0) * 0.4;
+        assert!((cap.volume() - expected_cap).abs() < 0.04, "got {}", cap.volume());
+
+        // Concave arrow polygon in XY plane (area = 3.0, depth = 0.5 -> vol = 1.5)
+        let l_xy = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]];
+        let p = GeomMesh::make_poly_xy(&l_xy, 0.5);
+        assert!(p.is_watertight());
+        assert!((p.volume() - 1.5).abs() < 1e-3);
     }
 }

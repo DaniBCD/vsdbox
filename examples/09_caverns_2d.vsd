@@ -1,0 +1,284 @@
+// Neon Caverns 2D — Side-scrolling 2D platformer with destructible rock walls & unified HUD
+// Showcases: world space:"2d", sky:"flat", camera ortho + follow, mode: side2d,
+// 2D primitives (rect, circle, capsule2d, poly, layer), parameterized prefabs, repeat, explode(), hud {}
+
+world {
+  title: "Neon Caverns 2D"
+  space: "2d"
+  gravity: (0, -22.0, 0)
+  tick_hz: 60
+  bounds: [-30..35, -10..25, -10..10]
+  sky: "flat"
+  seed: 42
+  fuel_per_tick: 50000
+}
+
+// ---- 2D Layered Art & Primitives ----
+
+// Hero: 2D capsule body + glowing visor + jetpack accent
+part runner_2d = capsule2d(0.34, 1.36, segs=18, depth=0.42) | mat("#38bdf8", roughness=0.35)
+  | add(rect(0.32, 0.18, depth=0.46) | at(0.14, 0.34, 0.04) | mat("#f8fafc", emissive=1.3))
+  | add(rect(0.20, 0.44, depth=0.36) | at(-0.28, 0.06, -0.02) | mat("#f59e0b", roughness=0.4))
+
+// Parameterized 2D tile & wall parts
+part tile_mesh(w: f32, h: f32, col: color) = rect(w, h, depth=0.8) | mat(col, roughness=0.75, pattern="grid", scale=1.0)
+part rock_mesh(col: color) = rect(0.92, 0.92, depth=0.72) | mat(col, roughness=0.85, pattern="concrete")
+  | add(rect(0.55, 0.14, depth=0.76) | at(0.0, 0.15, 0.02) | mat("#f59e0b", emissive=0.5))
+
+// 2D Polygon crystal (diamond/shard) & circular energy gem
+part crystal_bg = poly([(-0.4, 0.0), (0.0, 1.8), (0.4, 0.0), (0.15, -0.3), (-0.15, -0.3)], depth=0.25)
+  | mat("#6366f1", emissive=0.85, roughness=0.25)
+  | layer(-1.6)
+
+part bg_pillar = rect(1.8, 12.0, depth=0.3) | mat("#141e36", roughness=0.9) | layer(-2.8)
+part bg_arch = rect(26.0, 1.6, depth=0.3) | mat("#111a2e", roughness=0.9) | layer(-3.0)
+
+part gem_mesh = poly([(0.0, 0.42), (0.32, 0.0), (0.0, -0.42), (-0.32, 0.0)], depth=0.35)
+  | mat("#22d3ee", emissive=1.5, roughness=0.2)
+
+part boulder_mesh = circle(0.42, segs=18, depth=0.6) | mat("#94a3b8", roughness=0.65, metallic=0.2)
+
+part portal_mesh = circle(0.95, segs=28, depth=0.35) | mat("#10b981", emissive=1.4, opacity=0.85)
+  | add(circle(0.55, segs=24, depth=0.40) | mat("#ecfdf5", emissive=1.8))
+
+// ---- Prefabs ----
+
+prefab platform(w: f32, h: f32, col: color) {
+  mesh: tile_mesh(w, h, col)
+  body: static
+  collider: box
+  friction: 0.6
+  tags: ["ground"]
+}
+
+prefab destructible_rock(col: color) {
+  mesh: rock_mesh(col)
+  body: static
+  collider: box
+  destructible: true
+  tags: ["rock"]
+}
+
+prefab boulder_p {
+  mesh: boulder_mesh
+  body: dynamic(mass=2.5)
+  collider: sphere
+  friction: 0.4
+  restitution: 0.25
+  tags: ["boulder"]
+}
+
+prefab gem_p {
+  mesh: gem_mesh
+  body: static
+  collider: sphere
+  trigger: true
+  tags: ["gem"]
+}
+
+prefab portal_p {
+  mesh: portal_mesh
+  body: static
+  collider: sphere
+  trigger: true
+  tags: ["goal"]
+}
+
+prefab deco_pillar {
+  mesh: bg_pillar
+  body: decorative
+}
+
+prefab deco_arch {
+  mesh: bg_arch
+  body: decorative
+}
+
+prefab deco_crystal {
+  mesh: crystal_bg
+  body: decorative
+}
+
+// ---- Level Layout (XY Plane, Z = 0 gameplay + negative Z parallax layers) ----
+
+// Background cavern parallax layer
+entity ceiling_bg: deco_arch at (2.0, 7.6, 0.0)
+repeat i in -3..5 {
+  entity : deco_pillar at (i * 4.2, 2.0, 0.0)
+}
+repeat i in -2..4 {
+  entity : deco_crystal at (i * 4.5 + 1.2, 0.2, 0.0)
+}
+
+// Main ground segments (gap between x=-2 and x=1 forces a jump!)
+entity floor_left: platform(10.0, 1.2, "#1e293b") at (-7.0, -0.6, 0.0)
+entity step_mid: platform(3.2, 0.6, "#334155") at (-0.4, 0.8, 0.0)
+entity floor_right: platform(16.0, 1.2, "#1e293b") at (9.5, -0.6, 0.0)
+entity wall_left: platform(1.2, 10.0, "#1e293b") at (-12.5, 4.0, 0.0)
+entity wall_right: platform(1.2, 10.0, "#1e293b") at (18.0, 4.0, 0.0)
+
+// Upper bonus ledge
+entity upper_ledge: platform(4.0, 0.55, "#334155") at (4.5, 2.8, 0.0)
+
+// Destructible rock barrier blocking the tunnel at x = 9.0 (3 stacked blocks tall, 2 wide)
+repeat col in 0..2 {
+  repeat row in 0..3 {
+    entity : destructible_rock("#b45309") at (8.5 + col * 1.0, 0.5 + row * 1.0, 0.0)
+  }
+}
+
+// Dynamic 2D physics boulder resting beyond the wall (proves 2D LockedAxes: zero Z drift!)
+entity loose_boulder: boulder_p at (11.2, 0.6, 0.0)
+
+// Collectible gems
+entity gem_1: gem_p at (-0.4, 2.0, 0.0)
+entity gem_2: gem_p at (4.5, 4.0, 0.0)
+entity gem_3: gem_p at (12.6, 1.0, 0.0)
+
+// Goal portal past the destructible rock wall
+entity exit_portal: portal_p at (15.2, 1.2, 0.0)
+
+// ---- Player, Lights & Orthographic Cameras ----
+
+player hero {
+  mode: side2d
+  mesh: runner_2d
+  spawn: (-8.0, 1.1, 0.0)
+  speed: 6.5
+  jump: 10.6
+  height: 1.4
+  radius: 0.35
+}
+
+light cavern_cyan { at: (-0.4, 3.5, 3.0), color: "#22d3ee", intensity: 14.0, radius: 14.0 }
+light blast_amber { at: (9.0, 2.5, 3.0), color: "#f59e0b", intensity: 14.0, radius: 14.0 }
+light goal_emerald { at: (15.2, 2.5, 3.0), color: "#10b981", intensity: 16.0, radius: 14.0 }
+
+camera follow_cam {
+  at: (0.0, 1.6, 22.0)
+  look: (0.0, 1.6, 0.0)
+  ortho: 11.5
+  follow: hero
+}
+
+camera wide_2d {
+  at: (3.0, 2.2, 24.0)
+  look: (3.0, 2.2, 0.0)
+  ortho: 14.5
+}
+
+// ---- State & Unified HUD ----
+
+state {
+  @hud charges: i32 = 3
+  @hud gems: i32 = 0
+  @hud rocks_broken: i32 = 0
+  @hud status: str = "Explore & Blast"
+  facing: f32 = 1.0
+  cooldown: f32 = 0.0
+  gem1_taken: bool = false
+  gem2_taken: bool = false
+  gem3_taken: bool = false
+  won: bool = false
+}
+
+hud {
+  bar charges label="Charges" max=3 color="#f59e0b"
+  text gems label="Gems" color="#22d3ee"
+  text rocks_broken label="Rocks Broken" color="#fb923c"
+  banner status label="LEVEL COMPLETE!" when="Escaped!" color="#10b981"
+}
+
+invariant hero_stays_on_2d_plane {
+  abs(pos(hero).z) < 0.02
+}
+
+invariant boulder_stays_on_2d_plane {
+  abs(pos(loose_boulder).z) < 0.02
+}
+
+invariant charges_non_negative {
+  state.charges >= 0
+}
+
+on_input(inp) {
+  if inp.move.x > 0.1 {
+    state.facing = 1.0
+  }
+  if inp.move.x < -0.1 {
+    state.facing = -1.0
+  }
+  if inp.fire && state.cooldown <= 0.0 && state.charges > 0 && !state.won {
+    let hp = pos(hero)
+    let blast_pos = (hp.x + state.facing * 1.6, hp.y + 0.3, 0.0)
+    let broken = explode(blast_pos, 2.3, 14.0)
+    state.rocks_broken = state.rocks_broken + broken
+    state.charges = state.charges - 1
+    state.cooldown = 0.45
+  }
+}
+
+on_tick(dt) {
+  if state.cooldown > 0.0 {
+    state.cooldown = state.cooldown - dt
+  }
+  // Respawn if hero falls into the cavern chasm
+  if pos(hero).y < -5.5 {
+    set_pos(hero, (-8.0, 1.5, 0.0))
+    set_vel(hero, (0.0, 0.0, 0.0))
+  }
+}
+
+on_trigger(zone, other) {
+  if other == hero {
+    if zone == gem_1 && !state.gem1_taken {
+      state.gem1_taken = true
+      state.gems = state.gems + 1
+      despawn(gem_1)
+    }
+    if zone == gem_2 && !state.gem2_taken {
+      state.gem2_taken = true
+      state.gems = state.gems + 1
+      despawn(gem_2)
+    }
+    if zone == gem_3 && !state.gem3_taken {
+      state.gem3_taken = true
+      state.gems = state.gems + 1
+      despawn(gem_3)
+    }
+    if zone == exit_portal && !state.won {
+      state.won = true
+      state.status = "Escaped!"
+    }
+  }
+}
+
+scenario clear_cavern_2d {
+  seed: 42
+  ticks: 360
+  inputs: [
+    // Run right toward the chasm edge (x=-2.3 at ~tick 52) & jump onto the mid platform
+    at 0..48 => { move: (1.0, 0.0, 0.0) },
+    at 48..58 => { move: (1.0, 0.0, 0.0), jump: true },
+    at 58..155 => { move: (1.0, 0.0, 0.0) },
+    // Blast through the destructible rock barrier at x=8.5!
+    at 155..165 => { move: (1.0, 0.0, 0.0), fire: true },
+    // Walk through the crater to gem_3 and the exit portal
+    at 165..360 => { move: (1.0, 0.0, 0.0) }
+  ]
+  expect: [
+    within 360 => state.won && state.gems >= 2 && state.rocks_broken >= 4,
+    always => abs(pos(hero).z) < 0.02,
+    always => abs(pos(loose_boulder).z) < 0.02,
+    no_tunneling(hero)
+  ]
+}
+
+fuzz cavern_stability {
+  runs: 8
+  ticks: 180
+  actions: ["move", "jump", "fire"]
+  expect: [
+    always => all_invariants_hold
+  ]
+}

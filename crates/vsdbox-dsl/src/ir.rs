@@ -4,6 +4,13 @@ use std::collections::HashMap;
 use vsdbox_abi::{GeomPartReport, InputFrame, Vec3};
 use vsdbox_geom::{Aabb, GeomMesh};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WorldSpace {
+    #[default]
+    ThreeD,
+    TwoD,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldConfig {
     pub title: String,
@@ -13,6 +20,8 @@ pub struct WorldConfig {
     pub sky: String,
     pub seed: u64,
     pub fuel_per_tick: u64,
+    #[serde(default)]
+    pub space: WorldSpace,
 }
 
 impl Default for WorldConfig {
@@ -25,6 +34,7 @@ impl Default for WorldConfig {
             sky: "day".to_string(),
             seed: 42,
             fuel_per_tick: 50_000,
+            space: WorldSpace::ThreeD,
         }
     }
 }
@@ -93,6 +103,8 @@ pub enum PlayerMode {
     Fps,
     Tps,
     Vehicle { target_entity_id: u32 },
+    Side2D,
+    TopDown2D,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +127,10 @@ pub struct CameraConfig {
     pub at: Vec3,
     pub look: Vec3,
     pub fov: f32,
+    #[serde(default)]
+    pub ortho: Option<f32>,
+    #[serde(default)]
+    pub follow: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

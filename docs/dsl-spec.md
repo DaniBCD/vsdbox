@@ -72,18 +72,19 @@ import "../shared/helpers.vsd"
 ```vsd
 world {
   title: "Nombre del modo"
+  space: "3d"                      // "3d" (por defecto) | "2d" (física bloqueada en el plano XY, Z=0)
   gravity: (0, -9.81, 0)
   tick_hz: 60                      // paso fijo obligatorio (30, 60 o 120)
   bounds: [-150..150, -20..150, -150..150]
-  sky: "day"                       // "day" | "sunset" | "night" | "studio"
+  sky: "day"                       // "day" | "sunset" | "night" | "studio" | "flat" (fondo 2D limpio sin niebla)
   seed: 42
   fuel_per_tick: 50000             // límite máximo de instrucciones WASM por tick
 }
 ```
 
-### 4.2 `part` — Sub-lenguaje de Geometría 3D Procedural (Pipe-DSL)
+### 4.2 `part` — Sub-lenguaje de Geometría 3D/2D Procedural (Pipe-DSL)
 
-Inspirado directamente en `Bndrwe/bob` (Sculta-Pipe), permite al agente construir meshes 3D limpios encadenando operaciones con `|`:
+Inspirado directamente en `Bndrwe/bob` (Sculta-Pipe), permite al agente construir meshes 3D o sprites/capas 2D limpios encadenando operaciones con `|`:
 
 ```vsd
 part chassis = box(2.2, 0.5, 4.2)
@@ -91,21 +92,24 @@ part chassis = box(2.2, 0.5, 4.2)
   | cut(box(1.6, 0.35, 1.5) | at(0, 0.25, -0.3))
   | mat("#d93829", metallic=0.4, roughness=0.35)
 
-part wheel_mesh = cyl(0.42, 0.28, segs=24)
-  | rot(0, 0, 90)
-  | mat("#222222", roughness=0.85)
+part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 ```
 
 **Primitivas v0.2:**
-- Básicas: `box(w, h, d)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
-- Avanzadas (sólidos *watertight*):
+- 3D básicas: `box(w, h, d)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
+- 3D avanzadas (sólidos *watertight*):
   - `torus(major_r, minor_r, segs=24, tube_segs=14)` — toroide en plano XZ.
   - `extrude([(x0, z0), ...], height)` — extrusión de polígono 2D arbitrario (cóncavo o convexo) con triangulación *ear-clipping*.
   - `revolve([(r0, y0), ...], segs=24)` — torneado de perfil 2D alrededor del eje Y con tapas cerradas.
   - `tube([(x0, y0, z0), ...], radius, segs=12)` — barrido tubular sobre polilínea 3D con marcos de transporte paralelo (Bishop).
+- **2D nativas en plano XY (*watertight*):**
+  - `rect(w, h, depth=0.4)` — rectángulo 2D en el plano XY.
+  - `circle(r, segs=24, depth=0.4)` — disco/círculo 2D en el plano XY.
+  - `capsule2d(r, h, segs=16, depth=0.4)` — cápsula/píldora 2D vertical en XY.
+  - `poly([(x0, y0), ...], depth=0.4)` — polígono arbitrario cóncavo o convexo en el plano XY.
 
 **Operaciones pipe (`|`):**
-- Transformaciones: `at(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`.
+- Transformaciones: `at(x, y, z)`, `layer(z)` (capa Z para fondos/*parallax* 2D), `rot(rx, ry, rz)`, `scale(sx, sy, sz)`.
 - Booleanas y composición: `add(part)` / `join(part)` (conservan los materiales independientes de cada sub-pieza), `cut(part)` / `intersect(part)` (CSG booleano exacto en `f64` con resolución de *T-junctions* y estanqueidad garantizada), `mirror(x|y|z)`, `array(n, step=(dx, dy, dz))`.
 - Detalle: `bevel(all|vertical|top|bottom, r, segs=4)`.
 - Material PBR + texturas procedurales: `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)` con patrones `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`.
@@ -172,7 +176,7 @@ Tipos de joint v0.1: `fixed`, `hinge`, `ball`, `slider`, `wheel`.
 
 ```vsd
 player hero {
-  mode: fps                        // fps | tps | vehicle(target=car_body)
+  mode: fps                        // fps | tps | side2d | topdown2d | vehicle(target=car_body)
   mesh: hero_ship                  // opcional: `part` visual personalizado para el jugador
   spawn: (0, 1.2, 0)
   speed: 7.0
@@ -192,6 +196,13 @@ camera overview {
   at: (18, 14, 18)
   look: (0, 1, 0)
   fov: 55
+}
+
+camera cam_2d {
+  at: (0, 1.6, 22)
+  look: (0, 1.6, 0)
+  ortho: 12.0                      // proyección ortográfica (altura visible en metros)
+  follow: hero                     // opcional: sigue a la entidad o jugador indicado
 }
 ```
 Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales, bloom y el HUD unificado (desactivable con `--no-hud`).

@@ -8,7 +8,7 @@ use vsdbox_abi::{
 };
 use vsdbox_dsl::ir::{
     BodyKind, CaptureConfig, ColliderKind, CompiledGame, ExpectKind, FuzzConfig, PlayerMode,
-    PrefabConfig, ScenarioConfig, StateDefault, WheelJointConfig,
+    PrefabConfig, ScenarioConfig, StateDefault, WheelJointConfig, WorldSpace,
 };
 use vsdbox_vm::{HostWorld, RayHit, SandboxVm, VmError};
 
@@ -166,23 +166,42 @@ impl RapierHostWorld {
             host.spawn_with_id(ent.id, ent.prefab_id, ent.position, ent.rotation_deg, is_wheel);
         }
 
-        // Spawn FPS/TPS player capsule if not vehicle mode
+        // Spawn FPS/TPS/2D player body if not vehicle mode
         if let Some(pl) = &game.player {
             max_id = max_id.max(pl.entity_id);
             if !matches!(pl.mode, PlayerMode::Vehicle { .. }) {
+                let is_2d = game.world.space == WorldSpace::TwoD
+                    || matches!(pl.mode, PlayerMode::Side2D | PlayerMode::TopDown2D);
+                let is_topdown = matches!(pl.mode, PlayerMode::TopDown2D);
+                let is_side2d = matches!(pl.mode, PlayerMode::Side2D);
                 let half_h = ((pl.height - 2.0 * pl.radius) * 0.5).max(0.1);
-                let rb = RigidBodyBuilder::dynamic()
+                let mut rb_builder = RigidBodyBuilder::dynamic()
                     .translation(to_rapier_vec(pl.spawn))
-                    .lock_rotations()
-                    .linear_damping(0.5)
-                    .ccd_enabled(true)
-                    .build();
-                let bh = host.rigid_body_set.insert(rb);
-                let col = ColliderBuilder::capsule_y(half_h, pl.radius)
-                    .friction(0.4)
-                    .restitution(0.0)
-                    .active_events(ActiveEvents::COLLISION_EVENTS)
-                    .build();
+                    .linear_damping(if is_topdown { 4.0 } else { 0.5 })
+                    .ccd_enabled(true);
+                if is_2d {
+                    rb_builder = rb_builder
+                        .locked_axes(LockedAxes::TRANSLATION_LOCKED_Z | LockedAxes::ROTATION_LOCKED);
+                } else {
+                    rb_builder = rb_builder.lock_rotations();
+                }
+                if is_topdown {
+                    rb_builder = rb_builder.gravity_scale(0.0);
+                }
+                let bh = host.rigid_body_set.insert(rb_builder.build());
+                let col = if is_topdown {
+                    ColliderBuilder::ball(pl.radius)
+                        .friction(0.05)
+                        .restitution(0.0)
+                        .active_events(ActiveEvents::COLLISION_EVENTS)
+                        .build()
+                } else {
+                    ColliderBuilder::capsule_y(half_h, pl.radius)
+                        .friction(if is_side2d { 0.05 } else { 0.4 })
+                        .restitution(0.0)
+                        .active_events(ActiveEvents::COLLISION_EVENTS)
+                        .build()
+                };
                 let ch = host.collider_set.insert_with_parent(col, bh, &mut host.rigid_body_set);
                 host.collider_to_entity.insert(ch, pl.entity_id);
                 host.entities.insert(
@@ -314,14 +333,21 @@ impl RapierHostWorld {
             match prefab.body {
                 BodyKind::Static | BodyKind::Decorative => (RigidBodyBuilder::fixed(), false),
                 BodyKind::Kinematic => (RigidBodyBuilder::kinematic_position_based(), false),
-                BodyKind::Dynamic { mass } => (
-                    RigidBodyBuilder::dynamic()
+                BodyKind::Dynamic { mass } => {
+                    let mut b = RigidBodyBuilder::dynamic()
                         .additional_mass(mass)
                         .linear_damping(prefab.linear_damping)
                         .angular_damping(prefab.angular_damping)
-                        .ccd_enabled(true),
-                    true,
-                ),
+                        .ccd_enabled(true);
+                    if self.game.world.space == WorldSpace::TwoD {
+                        b = b.locked_axes(
+                            LockedAxes::TRANSLATION_LOCKED_Z
+                                | LockedAxes::ROTATION_LOCKED_X
+                                | LockedAxes::ROTATION_LOCKED_Y,
+                        );
+                    }
+                    (b, true)
+                }
             }
         };
         rb_builder = rb_builder.pose(pose);
@@ -362,25 +388,81 @@ impl RapierHostWorld {
         if matches!(pl.mode, PlayerMode::Vehicle { .. }) {
             return;
         }
-        let Some(meta) = self.entities.get(&pl.entity_id) else {
+        let Some(meta) = self.entities.get(&pl.entity_id).cloned() else {
             return;
         };
-        if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
-            let cur_v = rb.linvel();
-            let raw_x = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
-            let raw_z = -frame.move_z.clamp(-1.0, 1.0) * pl.speed;
-            let (vx, vz) = if frame.look_yaw != 0.0 {
-                let (s, c) = frame.look_yaw.sin_cos();
-                (raw_x * c + raw_z * s, -raw_x * s + raw_z * c)
-            } else {
-                (raw_x, raw_z)
-            };
-            let mut vy = cur_v.y;
-            if frame.jump && cur_v.y.abs() < 0.25 {
+
+        match pl.mode {
+            PlayerMode::Side2D => {
                 let jump_dir = if self.gravity.y <= 0.0 { 1.0 } else { -1.0 };
-                vy = jump_dir * pl.jump;
+                let (pos, cur_v) = match self.rigid_body_set.get(meta.body_handle) {
+                    Some(rb) => (rb.translation(), rb.linvel()),
+                    None => return,
+                };
+                let grounded = if frame.jump && cur_v.y * jump_dir <= 0.35 {
+                    let qp = self.broad_phase.as_query_pipeline(
+                        self.narrow_phase.query_dispatcher(),
+                        &self.rigid_body_set,
+                        &self.collider_set,
+                        QueryFilter::default()
+                            .exclude_sensors()
+                            .exclude_collider(meta.collider_handle),
+                    );
+                    let max_d = pl.height * 0.5 + 0.16;
+                    let down = Vector::new(0.0, -jump_dir, 0.0);
+                    // Probe center and left/right foot edges for crisp platform-ledge jumps
+                    let foot_dx = pl.radius * 0.7;
+                    [0.0, -foot_dx, foot_dx].iter().any(|&dx| {
+                        let ray = Ray::new(Vector::new(pos.x + dx, pos.y, pos.z), down);
+                        qp.cast_ray(&ray, max_d, true).is_some()
+                    })
+                } else {
+                    false
+                };
+
+                if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    let vx = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
+                    let vy = if grounded { jump_dir * pl.jump } else { cur_v.y };
+                    rb.set_linvel(Vector::new(vx, vy, 0.0), true);
+                }
             }
-            rb.set_linvel(Vector::new(vx, vy, vz), true);
+            PlayerMode::TopDown2D => {
+                if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    let mut dx = frame.move_x.clamp(-1.0, 1.0);
+                    let raw_y = if frame.move_y.abs() > 1e-4 {
+                        frame.move_y
+                    } else {
+                        frame.move_z
+                    };
+                    let mut dy = raw_y.clamp(-1.0, 1.0);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 1.0 {
+                        dx /= len;
+                        dy /= len;
+                    }
+                    rb.set_linvel(Vector::new(dx * pl.speed, dy * pl.speed, 0.0), true);
+                }
+            }
+            PlayerMode::Fps | PlayerMode::Tps => {
+                if let Some(rb) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    let cur_v = rb.linvel();
+                    let raw_x = frame.move_x.clamp(-1.0, 1.0) * pl.speed;
+                    let raw_z = -frame.move_z.clamp(-1.0, 1.0) * pl.speed;
+                    let (vx, vz) = if frame.look_yaw != 0.0 {
+                        let (s, c) = frame.look_yaw.sin_cos();
+                        (raw_x * c + raw_z * s, -raw_x * s + raw_z * c)
+                    } else {
+                        (raw_x, raw_z)
+                    };
+                    let mut vy = cur_v.y;
+                    if frame.jump && cur_v.y.abs() < 0.25 {
+                        let jump_dir = if self.gravity.y <= 0.0 { 1.0 } else { -1.0 };
+                        vy = jump_dir * pl.jump;
+                    }
+                    rb.set_linvel(Vector::new(vx, vy, vz), true);
+                }
+            }
+            PlayerMode::Vehicle { .. } => {}
         }
     }
 
@@ -903,12 +985,20 @@ impl HostWorld for RapierHostWorld {
             if meta.destructible {
                 to_destroy.push(eid);
             } else if meta.is_dynamic && force.is_finite() && force != 0.0 {
-                let delta = pos - c;
+                let mut delta = pos - c;
+                if self.game.world.space == WorldSpace::TwoD {
+                    delta.z = 0.0;
+                }
                 let dlen = delta.length();
                 let dir = if dlen > 1e-4 {
                     let mut v = delta / dlen;
-                    // Add a subtle upward lift so grounded bodies react crisply to explosions
-                    v.y = (v.y + 0.35).min(1.0);
+                    // Add a subtle upward lift when gravity is active so grounded bodies react crisply
+                    if self.gravity.y < -0.5 {
+                        v.y = (v.y + 0.35).min(1.0);
+                    }
+                    if self.game.world.space == WorldSpace::TwoD {
+                        v.z = 0.0;
+                    }
                     let nlen = v.length();
                     if nlen > 1e-4 { v / nlen } else { Vector::Y }
                 } else {

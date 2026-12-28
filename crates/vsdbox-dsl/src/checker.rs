@@ -244,7 +244,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                     Err(d) => errors.push(d),
                 }
             }
-            TopItem::Camera(c) => match eval_camera(c) {
+            TopItem::Camera(c) => match eval_camera(c, &checked.entity_ids) {
                 Ok(cfg) => checked.cameras.push(cfg),
                 Err(d) => errors.push(d),
             },
@@ -696,13 +696,24 @@ fn eval_world(w: &WorldDecl, out: &mut WorldConfig, errors: &mut Vec<Diagnostic>
                     out.fuel_per_tick = (*f).max(1_000) as u64;
                 }
             }
+            "space" => match v {
+                PropValue::Expr(Expr::Str(s, _)) if s == "2d" => out.space = WorldSpace::TwoD,
+                PropValue::Expr(Expr::Str(s, _)) if s == "3d" => out.space = WorldSpace::ThreeD,
+                _ => errors.push(Diagnostic::error(
+                    "E_WORLD_SPACE",
+                    "world `space` must be \"3d\" or \"2d\"",
+                    Some(span.line),
+                    Some(span.col),
+                    Some("Set `space: \"2d\"` for 2D XY-plane physics or omit for 3D".to_string()),
+                )),
+            },
             other => {
                 errors.push(Diagnostic::error(
                     "E_WORLD_PROP",
                     format!("unknown world property '{}'", other),
                     Some(span.line),
                     Some(span.col),
-                    Some("Valid world properties: title, gravity, tick_hz, bounds, sky, seed, fuel_per_tick".to_string()),
+                    Some("Valid world properties: title, gravity, tick_hz, bounds, sky, seed, fuel_per_tick, space".to_string()),
                 ));
             }
         }
@@ -1531,6 +1542,33 @@ fn eval_primitive_env(
             let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(12.0) as u32;
             Ok(GeomMesh::make_tube(&pts, radius, segs))
         }
+        "rect" => {
+            let w = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let depth = opt_arg_f32_env(&call.args, 2, Some("depth"), env).unwrap_or(0.4);
+            Ok(GeomMesh::make_rect(w, h, depth))
+        }
+        "circle" => {
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 1, Some("segs"), env).unwrap_or(24.0) as u32;
+            let depth = opt_arg_f32_env(&call.args, 2, Some("depth"), env).unwrap_or(0.4);
+            Ok(GeomMesh::make_circle(r, segs, depth))
+        }
+        "capsule2d" => {
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(16.0) as u32;
+            let depth = opt_arg_f32_env(&call.args, 3, Some("depth"), env).unwrap_or(0.4);
+            Ok(GeomMesh::make_capsule2d(r, h, segs, depth))
+        }
+        "poly" => {
+            let pts_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error("E_GEOM_ARG", "poly([(x,y), ...], depth=0.4) requires a 2D point list", Some(call.span.line), Some(call.span.col), None)
+            })?;
+            let pts = eval_const_vec2_list(&pts_arg.value)?;
+            let depth = opt_arg_f32_env(&call.args, 1, Some("depth"), env).unwrap_or(0.4);
+            Ok(GeomMesh::make_poly_xy(&pts, depth))
+        }
         other => {
             if let Some(m) = checked.parts.get(other) {
                 Ok(m.clone())
@@ -1543,7 +1581,7 @@ fn eval_primitive_env(
                     format!("unknown geometry primitive '{}'", other),
                     Some(call.span.line),
                     Some(call.span.col),
-                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube".to_string()),
+                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube, rect, circle, capsule2d, poly".to_string()),
                 ))
             }
         }
@@ -1584,7 +1622,7 @@ fn eval_mesh_expr_env(
         }
         other => Err(Diagnostic::error(
             "E_BAD_GEOM_ARG",
-            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/part)",
+            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/rect/circle/capsule2d/poly/part)",
             Some(other.span().line),
             Some(other.span().col),
             None,
@@ -1604,6 +1642,10 @@ fn apply_pipe_op_env(
             let y = arg_f32_env(&op.args, 1, None, op.span, env)?;
             let z = arg_f32_env(&op.args, 2, None, op.span, env)?;
             mesh.translate(x, y, z);
+        }
+        "layer" => {
+            let z = arg_f32_env(&op.args, 0, None, op.span, env)?;
+            mesh.translate(0.0, 0.0, z);
         }
         "rot" => {
             let rx = arg_f32_env(&op.args, 0, None, op.span, env)?;
@@ -1928,6 +1970,8 @@ fn eval_player(
             "mode" => match v {
                 PropValue::Expr(Expr::Ident(s, _)) if s == "fps" => mode = PlayerMode::Fps,
                 PropValue::Expr(Expr::Ident(s, _)) if s == "tps" => mode = PlayerMode::Tps,
+                PropValue::Expr(Expr::Ident(s, _)) if s == "side2d" => mode = PlayerMode::Side2D,
+                PropValue::Expr(Expr::Ident(s, _)) if s == "topdown2d" => mode = PlayerMode::TopDown2D,
                 PropValue::Call { name, args } if name == "vehicle" => {
                     let target_name = args
                         .iter()
@@ -1951,7 +1995,7 @@ fn eval_player(
                     mode = PlayerMode::Vehicle { target_entity_id: tid };
                 }
                 _ => {
-                    return Err(Diagnostic::error("E_PLAYER_MODE", "mode must be fps, tps, or vehicle(target=...)", Some(span.line), Some(span.col), None));
+                    return Err(Diagnostic::error("E_PLAYER_MODE", "mode must be fps, tps, side2d, topdown2d, or vehicle(target=...)", Some(span.line), Some(span.col), None));
                 }
             },
             "mesh" => {
@@ -2100,11 +2144,16 @@ fn eval_joint(
     })
 }
 
-fn eval_camera(c: &CameraDecl) -> Result<CameraConfig, Diagnostic> {
+fn eval_camera(
+    c: &CameraDecl,
+    entity_ids: &HashMap<String, u32>,
+) -> Result<CameraConfig, Diagnostic> {
     let mut at = Vec3::new(10.0, 10.0, 10.0);
     let mut look = Vec3::ZERO;
     let mut fov = 55.0;
-    for (k, v, _) in &c.props {
+    let mut ortho: Option<f32> = None;
+    let mut follow: Option<u32> = None;
+    for (k, v, span) in &c.props {
         match k.as_str() {
             "at" => {
                 if let PropValue::Expr(e) = v {
@@ -2121,6 +2170,35 @@ fn eval_camera(c: &CameraDecl) -> Result<CameraConfig, Diagnostic> {
                     fov = eval_const_f32(e)?;
                 }
             }
+            "ortho" => {
+                if let PropValue::Expr(e) = v {
+                    let h = eval_const_f32(e)?;
+                    if h <= 0.1 {
+                        return Err(Diagnostic::error(
+                            "E_CAMERA_ORTHO",
+                            "camera `ortho` height must be > 0.1 meters",
+                            Some(span.line),
+                            Some(span.col),
+                            Some("Example: `ortho: 12.0`".to_string()),
+                        ));
+                    }
+                    ortho = Some(h);
+                }
+            }
+            "follow" => {
+                if let PropValue::Expr(Expr::Ident(n, _)) = v {
+                    let Some(&eid) = entity_ids.get(n) else {
+                        return Err(Diagnostic::error(
+                            "E_UNKNOWN_ENTITY",
+                            format!("camera '{}' follow target '{}' does not exist", c.name, n),
+                            Some(span.line),
+                            Some(span.col),
+                            None,
+                        ));
+                    };
+                    follow = Some(eid);
+                }
+            }
             _ => {}
         }
     }
@@ -2129,6 +2207,8 @@ fn eval_camera(c: &CameraDecl) -> Result<CameraConfig, Diagnostic> {
         at,
         look,
         fov,
+        ortho,
+        follow,
     })
 }
 

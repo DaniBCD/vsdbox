@@ -19,24 +19,27 @@
 ```vsd
 world {
   title: "My Mode"
+  space: "3d"                     // "3d" (default) | "2d" (locks dynamic bodies to XY plane, Z=0)
   gravity: (0, -9.81, 0)
   tick_hz: 60                     // 30 | 60 | 120
   bounds: [-150..150, -20..150, -150..150]
-  sky: "day"                      // "day" | "sunset" | "night" | "studio"
+  sky: "day"                      // "day" | "sunset" | "night" | "studio" | "flat" (clean 2D backdrop, zero fog)
   seed: 42
   fuel_per_tick: 50000
 }
 ```
 
 ## 2. Geometry (`part`, pipe-DSL)
-Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`.  
-Pipe ops (`|`): `at(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)` / `join(p)` (preserves per-subpart materials), `cut(p)` / `intersect(p)` (exact watertight CSG), `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)`.  
+3D Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`.  
+2D XY Primitives (watertight): `rect(w,h,depth=0.4)`, `circle(r,segs=24,depth=0.4)`, `capsule2d(r,h,segs=16,depth=0.4)`, `poly([(x,y),...], depth=0.4)`.  
+Pipe ops (`|`): `at(x,y,z)`, `layer(z)` (2D depth layer = `at(0,0,z)`), `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)` / `join(p)` (preserves per-subpart materials), `cut(p)` / `intersect(p)` (exact watertight CSG), `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)`.  
 Patterns: `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`.  
 Parameterized parts (`i32|f32|bool|str|color|vec3`) are monomorphized and deduplicated at compile time:
 ```vsd
 part ship = extrude([(0,-1.5),(1,0.8),(-1,0.8)], 0.3) | mat("#cbd5e1", metallic=0.85, pattern="carbon")
   | add(cyl(0.2, 0.4) | at(0, 0, 1.0) | mat("#22d3ee", emissive=1.4))
 part crate_mesh(col: color, h: f32) = box(1.0, h, 1.0) | mat(col)
+part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 ```
 Static checks automatically report: `wt` (watertight), `vol`, `bbox`, `gap` warnings (`<0.02m` near-misses), and initial overlaps.
 
@@ -67,12 +70,13 @@ joint j1: wheel {                 // fixed | hinge | ball | slider | wheel
 }
 
 player hero {
-  mode: fps                       // fps | tps | vehicle(target=car)
+  mode: fps                       // fps | tps | side2d | topdown2d | vehicle(target=car)
   mesh: ship                      // optional custom visual `part` for the player
   spawn: (0, 1.2, 0), speed: 7.0, jump: 6.5, height: 1.8, radius: 0.35
 }
 light neon_gate { at: (0, 8, -10), color: "#ec4899", intensity: 24.0, radius: 30.0 }
 camera overview { at: (15, 12, 15), look: (0, 1, 0), fov: 55 }
+camera cam_2d { at: (0, 1.5, 20), look: (0, 1.5, 0), ortho: 12.0, follow: hero }
 ```
 
 ## 4. State, Unified HUD, Functions & Events
