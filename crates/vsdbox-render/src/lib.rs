@@ -3,7 +3,7 @@ pub mod hud;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use vsdbox_dsl::ir::{CameraConfig, CompiledGame};
+use vsdbox_dsl::ir::{CameraConfig, CompiledGame, WorldSpace};
 use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
 use vsdbox_sim::SceneSnapshot;
 
@@ -92,6 +92,7 @@ struct CameraBasis {
     forward: V3,
     tan_half_fov: f32,
     aspect: f32,
+    ortho_half_h: Option<f32>,
 }
 
 impl CameraBasis {
@@ -108,6 +109,7 @@ impl CameraBasis {
         let up = right.cross(forward).norm();
         let tan_half_fov = (cam.fov.clamp(15.0, 120.0).to_radians() * 0.5).tan();
         let aspect = (width as f32) / (height.max(1) as f32);
+        let ortho_half_h = cam.ortho.map(|oh| (oh * 0.5).max(0.05));
         Self {
             eye,
             right,
@@ -115,6 +117,7 @@ impl CameraBasis {
             forward,
             tan_half_fov,
             aspect,
+            ortho_half_h,
         }
     }
 
@@ -127,8 +130,14 @@ impl CameraBasis {
     #[inline]
     fn project(&self, cam_p: V3, w: f32, h: f32) -> (f32, f32, f32) {
         let z = cam_p.2.max(0.05);
-        let ndc_x = cam_p.0 / (z * self.tan_half_fov * self.aspect);
-        let ndc_y = cam_p.1 / (z * self.tan_half_fov);
+        let (ndc_x, ndc_y) = if let Some(half_h) = self.ortho_half_h {
+            (cam_p.0 / (half_h * self.aspect), cam_p.1 / half_h)
+        } else {
+            (
+                cam_p.0 / (z * self.tan_half_fov * self.aspect),
+                cam_p.1 / (z * self.tan_half_fov),
+            )
+        };
         let sx = (ndc_x * 0.5 + 0.5) * w;
         let sy = (0.5 - ndc_y * 0.5) * h;
         (sx, sy, z)
@@ -151,6 +160,19 @@ struct SkyColors {
 
 fn sky_preset(name: &str) -> SkyColors {
     match name {
+        "flat" => SkyColors {
+            zenith: [0.048, 0.072, 0.132],
+            horizon: [0.088, 0.125, 0.210],
+            ground: [0.036, 0.054, 0.098],
+            fog_color: [0.068, 0.098, 0.170],
+            fog_density: 0.0,
+            sun_dir: V3(0.22, 0.42, 0.88).norm(),
+            sun_color: [0.95, 0.96, 1.0],
+            ambient_sky: [0.58, 0.62, 0.68],
+            ambient_ground: [0.46, 0.49, 0.55],
+            has_stars: false,
+            sun_glow_strength: 0.0,
+        },
         "sunset" => SkyColors {
             zenith: [0.10, 0.14, 0.36],
             horizon: [0.98, 0.42, 0.22],
@@ -333,12 +355,44 @@ pub fn resolve_camera(game: &CompiledGame, cam_name: Option<&str>) -> CameraConf
     if let Some(first) = game.cameras.first() {
         return first.clone();
     }
+    if game.world.space == WorldSpace::TwoD {
+        return CameraConfig {
+            name: "default_2d".to_string(),
+            at: vsdbox_abi::Vec3::new(0.0, 1.5, 20.0),
+            look: vsdbox_abi::Vec3::new(0.0, 1.5, 0.0),
+            fov: 55.0,
+            ortho: Some(12.0),
+            follow: game.player.as_ref().map(|p| p.entity_id),
+        };
+    }
     CameraConfig {
         name: "default".to_string(),
         at: vsdbox_abi::Vec3::new(18.0, 14.0, 18.0),
         look: vsdbox_abi::Vec3::new(0.0, 1.0, 0.0),
         fov: 55.0,
+        ortho: None,
+        follow: None,
     }
+}
+
+/// Apply optional `follow: <entity>` tracking offset from a `SceneSnapshot` to a `CameraConfig`.
+pub fn apply_camera_follow(cam_cfg: &CameraConfig, snapshot: &SceneSnapshot) -> CameraConfig {
+    let mut resolved = cam_cfg.clone();
+    if let Some(eid) = cam_cfg.follow {
+        if let Some(ent) = snapshot.entities.iter().find(|e| e.entity_id == eid) {
+            resolved.at = vsdbox_abi::Vec3::new(
+                ent.position[0] + cam_cfg.at.x,
+                ent.position[1] + cam_cfg.at.y,
+                ent.position[2] + cam_cfg.at.z,
+            );
+            resolved.look = vsdbox_abi::Vec3::new(
+                ent.position[0] + cam_cfg.look.x,
+                ent.position[1] + cam_cfg.look.y,
+                ent.position[2] + cam_cfg.look.z,
+            );
+        }
+    }
+    resolved
 }
 
 /// Render a `SceneSnapshot` to an RGBA8 framebuffer (zero GPU dependencies, deterministic CPU PBR rasterizer
@@ -354,7 +408,8 @@ pub fn render_snapshot_rgba(
     let mut color_buf = vec![[0.0f32; 3]; w * h];
     let mut depth_buf = vec![f32::INFINITY; w * h];
 
-    let cam = CameraBasis::from_config(cam_cfg, opts.width, opts.height);
+    let active_cam = apply_camera_follow(cam_cfg, snapshot);
+    let cam = CameraBasis::from_config(&active_cam, opts.width, opts.height);
     let sky = sky_preset(&snapshot.sky);
 
     // 1. Fill rich procedural sky gradient + solar disc + optional starfield
@@ -363,12 +418,16 @@ pub fn render_snapshot_rgba(
         let row = y * w;
         for x in 0..w {
             let ndc_x = 2.0 * ((x as f32 + 0.5) / w as f32) - 1.0;
-            let ray = cam
-                .forward
-                .add(cam.right.mul(ndc_x * cam.tan_half_fov * cam.aspect))
-                .add(cam.up.mul(ndc_y * cam.tan_half_fov))
-                .norm();
-            let ray_y = ray.1.clamp(-1.0, 1.0);
+            let (ray, ray_y) = if cam.ortho_half_h.is_some() {
+                (cam.forward, ndc_y * 0.6)
+            } else {
+                let r = cam
+                    .forward
+                    .add(cam.right.mul(ndc_x * cam.tan_half_fov * cam.aspect))
+                    .add(cam.up.mul(ndc_y * cam.tan_half_fov))
+                    .norm();
+                (r, r.1.clamp(-1.0, 1.0))
+            };
             let mut col = if ray_y >= 0.0 {
                 let t = ray_y.powf(0.52);
                 lerp3(sky.horizon, sky.zenith, t)
@@ -658,8 +717,13 @@ fn rasterize_mesh(
             continue;
         }
         let mut normal = raw_n.mul(1.0 / n_len);
-        let center = p0.add(p1).add(p2).mul(1.0 / 3.0);
-        let center_view = cam.eye.sub(center).norm();
+        let ortho_view_dir = cam.ortho_half_h.map(|_| cam.forward.mul(-1.0));
+        let center_view = if let Some(ovd) = ortho_view_dir {
+            ovd
+        } else {
+            let center = p0.add(p1).add(p2).mul(1.0 / 3.0);
+            cam.eye.sub(center).norm()
+        };
         if normal.dot(center_view) <= 0.0 {
             if transparent_pass {
                 normal = normal.mul(-1.0);
@@ -709,6 +773,7 @@ fn rasterize_mesh(
                 alpha,
                 transparent_pass,
                 cam.eye,
+                ortho_view_dir,
                 sky,
                 shadow_map,
                 point_lights,
@@ -931,6 +996,7 @@ fn rasterize_screen_tri_pbr(
     alpha: f32,
     transparent: bool,
     eye: V3,
+    ortho_view_dir: Option<V3>,
     sky: &SkyColors,
     shadow_map: &ShadowMap,
     point_lights: &[PointLight],
@@ -1021,30 +1087,46 @@ fn rasterize_screen_tri_pbr(
             if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
                 continue;
             }
-            let inv_z = b0 * inv_z0 + b1 * inv_z1 + b2 * inv_z2;
-            if inv_z <= 0.0 {
-                continue;
-            }
-            let z = 1.0 / inv_z;
+
+            let (z, wp) = if ortho_view_dir.is_some() {
+                let z = b0 * s0.2 + b1 * s1.2 + b2 * s2.2;
+                let wp = V3(
+                    b0 * wp0.0 + b1 * wp1.0 + b2 * wp2.0,
+                    b0 * wp0.1 + b1 * wp1.1 + b2 * wp2.1,
+                    b0 * wp0.2 + b1 * wp1.2 + b2 * wp2.2,
+                );
+                (z, wp)
+            } else {
+                let inv_z = b0 * inv_z0 + b1 * inv_z1 + b2 * inv_z2;
+                if inv_z <= 0.0 {
+                    continue;
+                }
+                let z = 1.0 / inv_z;
+                let wp = V3(
+                    (b0 * w0_z.0 + b1 * w1_z.0 + b2 * w2_z.0) * z,
+                    (b0 * w0_z.1 + b1 * w1_z.1 + b2 * w2_z.1) * z,
+                    (b0 * w0_z.2 + b1 * w1_z.2 + b2 * w2_z.2) * z,
+                );
+                (z, wp)
+            };
+
             let idx = row + x;
             if z >= depth_buf[idx] {
                 continue;
             }
 
-            // Reconstruct perspective-correct world position
-            let wp = V3(
-                (b0 * w0_z.0 + b1 * w1_z.0 + b2 * w2_z.0) * z,
-                (b0 * w0_z.1 + b1 * w1_z.1 + b2 * w2_z.1) * z,
-                (b0 * w0_z.2 + b1 * w1_z.2 + b2 * w2_z.2) * z,
-            );
-
             let (base, rough, emissive) = eval_procedural_material(wp, normal, mat);
-            let to_eye = eye.sub(wp);
-            let dist = to_eye.len();
-            let view_dir = if dist > 1e-5 {
-                to_eye.mul(1.0 / dist)
+            let (view_dir, dist) = if let Some(ovd) = ortho_view_dir {
+                (ovd, z)
             } else {
-                V3(0.0, 0.0, 1.0)
+                let to_eye = eye.sub(wp);
+                let d = to_eye.len();
+                let vd = if d > 1e-5 {
+                    to_eye.mul(1.0 / d)
+                } else {
+                    V3(0.0, 0.0, 1.0)
+                };
+                (vd, d)
             };
 
             // Shadowed directional key light + PBR Schlick-Fresnel specular

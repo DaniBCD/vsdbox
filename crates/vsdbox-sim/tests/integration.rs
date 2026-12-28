@@ -960,6 +960,97 @@ scenario blast_carves_crater {
     assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
 }
 
+#[test]
+fn native_2d_side_scroller_caverns_example() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/09_caverns_2d.vsd");
+    let game = vsdbox_dsl::compile_file(&path).expect("09_caverns_2d.vsd should compile");
+    assert_eq!(game.world.space, vsdbox_dsl::ir::WorldSpace::TwoD);
+    assert_eq!(game.world.sky, "flat");
+    assert!(game.cameras.iter().any(|c| c.ortho.is_some() && c.follow.is_some()));
+
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "09_caverns_2d verify failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+#[test]
+fn native_2d_topdown_mode_is_planar_and_deterministic() {
+    let src = r##"
+world {
+    title: "TopDown 2D Lab"
+    space: "2d"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -20..20, -5..5]
+    sky: "flat"
+    seed: 7
+    fuel_per_tick: 50000
+}
+
+part wall_m = rect(20.0, 1.0) | mat("#334155")
+part player_m = circle(0.45) | mat("#38bdf8", emissive=0.4)
+part crate_m = rect(1.0, 1.0) | mat("#f59e0b")
+
+prefab wall_p { mesh: wall_m, body: static, collider: box }
+prefab crate_p { mesh: crate_m, body: dynamic(mass=1.0), collider: box }
+
+entity top_wall: wall_p at (0.0, 8.0, 0.0)
+entity bot_wall: wall_p at (0.0, -8.0, 0.0)
+entity box_2d: crate_p at (2.0, 0.0, 0.0)
+
+player ship {
+    mode: topdown2d
+    mesh: player_m
+    spawn: (0.0, 0.0, 0.0)
+    speed: 6.0
+    radius: 0.45
+    height: 0.9
+}
+
+camera main {
+    at: (0.0, 0.0, 20.0)
+    look: (0.0, 0.0, 0.0)
+    ortho: 12.0
+    follow: ship
+}
+
+state {
+    @hud reached: bool = false
+}
+
+invariant planar_z {
+    abs(pos(ship).z) < 0.01 && abs(pos(box_2d).z) < 0.01
+}
+
+on_tick(dt) {
+    let p = pos(ship)
+    if p.x > 2.5 && p.y > 2.5 {
+        state.reached = true
+    }
+}
+
+scenario move_xy_topdown {
+    seed: 7
+    ticks: 60
+    inputs: [
+        at 0..60 => { move: (1.0, 0.0, 1.0) }
+    ]
+    expect: [
+        within 60 => state.reached,
+        always => abs(pos(ship).z) < 0.01 && abs(pos(box_2d).z) < 0.01
+    ]
+}
+"##;
+
+    let game = vsdbox_dsl::compile_source(src, Some("topdown_2d.vsd")).expect("compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "topdown2d failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
 
 
 

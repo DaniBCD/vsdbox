@@ -2,6 +2,7 @@ mod library;
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::ScalingMode;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -374,6 +375,15 @@ fn apply_sky_atmosphere(
     sun: &mut DirectionalLight,
 ) {
     match sky {
+        "flat" => {
+            clear_color.0 = Color::srgb(0.062, 0.092, 0.165);
+            ambient.color = Color::srgb(0.95, 0.97, 1.0);
+            ambient.brightness = 520.0;
+            sun.color = Color::srgb(0.98, 0.99, 1.0);
+            sun.illuminance = 8_500.0;
+            fog.color = Color::srgba(0.062, 0.092, 0.165, 0.0);
+            fog.falloff = FogFalloff::from_visibility(10_000.0);
+        }
         "sunset" => {
             clear_color.0 = Color::srgb(0.84, 0.50, 0.34);
             ambient.color = Color::srgb(1.0, 0.78, 0.62);
@@ -558,6 +568,11 @@ fn sky_palette(sky: &str, title: &str) -> (Color, Color, &'static str) {
         .bytes()
         .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
     match sky {
+        "flat" => (
+            Color::srgb(0.11, 0.14, 0.28),
+            Color::srgb(0.66, 0.54, 0.98),
+            "2D Arcade",
+        ),
         "night" => (
             Color::srgb(0.08, 0.13, 0.28),
             Color::srgb(0.18, 0.84, 0.98),
@@ -2854,10 +2869,10 @@ fn step_simulation_and_sync(
     if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
         frame.move_z -= 1.0;
     }
-    if keys.pressed(KeyCode::KeyD) {
+    if keys.pressed(KeyCode::KeyD) || (!sim.is_fps && keys.pressed(KeyCode::ArrowRight)) {
         frame.move_x += 1.0;
     }
-    if keys.pressed(KeyCode::KeyA) {
+    if keys.pressed(KeyCode::KeyA) || (!sim.is_fps && keys.pressed(KeyCode::ArrowLeft)) {
         frame.move_x -= 1.0;
     }
     frame.jump = keys.pressed(KeyCode::Space);
@@ -2952,10 +2967,45 @@ fn step_simulation_and_sync(
     }
 }
 
+fn set_camera_projection(proj: &mut Projection, ortho: Option<f32>, fov_deg: f32) {
+    match ortho {
+        Some(vh) => {
+            let needs_update = match proj {
+                Projection::Orthographic(o) => match o.scaling_mode {
+                    ScalingMode::FixedVertical { viewport_height } => {
+                        (viewport_height - vh).abs() > 1e-3
+                    }
+                    _ => true,
+                },
+                _ => true,
+            };
+            if needs_update {
+                *proj = Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical { viewport_height: vh },
+                    ..OrthographicProjection::default_3d()
+                });
+            }
+        }
+        None => {
+            let fov_rad = fov_deg.clamp(15.0, 120.0).to_radians();
+            let needs_update = match proj {
+                Projection::Perspective(p) => (p.fov - fov_rad).abs() > 1e-3,
+                _ => true,
+            };
+            if needs_update {
+                *proj = Projection::Perspective(PerspectiveProjection {
+                    fov: fov_rad,
+                    ..default()
+                });
+            }
+        }
+    }
+}
+
 fn update_camera(
     launcher: Res<LauncherState>,
     sim: Res<SimState>,
-    mut cam_q: Query<&mut Transform, With<MainCamera>>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     if launcher.screen != AppScreen::Playing {
         return;
@@ -2963,7 +3013,7 @@ fn update_camera(
     let Some(session) = sim.session.as_ref() else {
         return;
     };
-    let Ok(mut cam_tf) = cam_q.single_mut() else {
+    let Ok((mut cam_tf, mut cam_proj)) = cam_q.single_mut() else {
         return;
     };
     let game: &CompiledGame = session.game();
@@ -2975,21 +3025,40 @@ fn update_camera(
             let rot = Quat::from_xyzw(p_rot[0], p_rot[1], p_rot[2], p_rot[3]);
             match pl.mode {
                 PlayerMode::Fps => {
+                    set_camera_projection(&mut cam_proj, None, 65.0);
                     let eye = pos + Vec3::new(0.0, pl.height * 0.38, 0.0);
                     let look_rot = Quat::from_euler(EulerRot::YXZ, sim.yaw, sim.pitch, 0.0);
                     *cam_tf = Transform::from_translation(eye).with_rotation(look_rot);
                     return;
                 }
                 PlayerMode::Tps => {
+                    set_camera_projection(&mut cam_proj, None, 55.0);
                     let offset = Vec3::new(0.0, 3.0, 6.5);
                     *cam_tf = Transform::from_translation(pos + offset)
                         .looking_at(pos + Vec3::Y, Vec3::Y);
                     return;
                 }
                 PlayerMode::Vehicle { .. } => {
+                    set_camera_projection(&mut cam_proj, None, 55.0);
                     let back = rot * Vec3::new(0.0, 3.2, 8.5);
                     *cam_tf = Transform::from_translation(pos + back)
                         .looking_at(pos + Vec3::Y * 0.8, Vec3::Y);
+                    return;
+                }
+                PlayerMode::Side2D => {
+                    let vh = game.cameras.first().and_then(|c| c.ortho).unwrap_or(12.0);
+                    set_camera_projection(&mut cam_proj, Some(vh), 55.0);
+                    let focus = Vec3::new(pos.x, pos.y + 1.2, 0.0);
+                    *cam_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
+                        .looking_at(focus, Vec3::Y);
+                    return;
+                }
+                PlayerMode::TopDown2D => {
+                    let vh = game.cameras.first().and_then(|c| c.ortho).unwrap_or(14.0);
+                    set_camera_projection(&mut cam_proj, Some(vh), 55.0);
+                    let focus = Vec3::new(pos.x, pos.y, 0.0);
+                    *cam_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
+                        .looking_at(focus, Vec3::Y);
                     return;
                 }
             }
@@ -2998,8 +3067,10 @@ fn update_camera(
 
     let named_idx = sim.camera_idx.saturating_sub(1);
     if let Some(cam_cfg) = game.cameras.get(named_idx).or_else(|| game.cameras.first()) {
-        *cam_tf = Transform::from_xyz(cam_cfg.at.x, cam_cfg.at.y, cam_cfg.at.z)
-            .looking_at(Vec3::new(cam_cfg.look.x, cam_cfg.look.y, cam_cfg.look.z), Vec3::Y);
+        let active = vsdbox_render::apply_camera_follow(cam_cfg, &snap);
+        set_camera_projection(&mut cam_proj, active.ortho, active.fov);
+        *cam_tf = Transform::from_xyz(active.at.x, active.at.y, active.at.z)
+            .looking_at(Vec3::new(active.look.x, active.look.y, active.look.z), Vec3::Y);
     }
 }
 
