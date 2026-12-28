@@ -17,11 +17,13 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use clap::Parser;
 use library::{EntryKind, GameLibrary, LibraryEntry};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
-use vsdbox_abi::{InputFrame, TelemetryValue};
-use vsdbox_dsl::ir::{CompiledGame, PlayerMode};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vsdbox_abi::InputFrame;
+use vsdbox_dsl::ir::{CompiledGame, HudWidgetConfig, HudWidgetKind, PlayerMode};
 use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
+use vsdbox_render::hud as shared_hud;
 use vsdbox_sim::LiveSession;
 
 #[derive(Parser)]
@@ -90,11 +92,41 @@ struct AssetRegistry {
 #[derive(Resource, Default)]
 struct PendingUiActions(Vec<UiAction>);
 
+#[derive(Resource, Default)]
+struct ThumbnailCache {
+    handles: HashMap<PathBuf, Option<Handle<Image>>>,
+}
+
 #[derive(Component)]
 struct UiRoot;
 
 #[derive(Component)]
-struct HudText;
+struct HudTickText;
+
+#[derive(Clone)]
+enum HudUpdateKind {
+    Text,
+    BarReadout { max: f32 },
+    Table,
+    Banner(HudWidgetConfig),
+}
+
+#[derive(Component)]
+struct HudWidgetValueText {
+    field: String,
+    kind: HudUpdateKind,
+}
+
+#[derive(Component)]
+struct HudBarFill {
+    field: String,
+    max: f32,
+}
+
+#[derive(Component)]
+struct HudBannerContainer {
+    widget: HudWidgetConfig,
+}
 
 #[derive(Component)]
 struct SimVisualEntity;
@@ -220,6 +252,7 @@ fn main() {
         })
         .init_resource::<AssetRegistry>()
         .init_resource::<PendingUiActions>()
+        .init_resource::<ThumbnailCache>()
         .add_observer(on_pointer_enter)
         .add_observer(on_pointer_leave)
         .add_systems(Startup, setup_scene)
@@ -229,6 +262,7 @@ fn main() {
                 handle_text_input,
                 handle_ui_buttons,
                 handle_shortcuts,
+                generate_next_thumbnail,
                 rebuild_ui_when_dirty,
                 poll_hot_reload,
                 update_fps_look,
@@ -623,6 +657,140 @@ fn entry_friendly_status(entry: &LibraryEntry) -> (&'static str, Color) {
 }
 
 // ============================================================================
+// REAL 3D COVER THUMBNAIL GENERATION & DISK CACHE (~/.vsdbox/thumbs/)
+// ============================================================================
+
+const THUMB_W: u32 = 320;
+const THUMB_H: u32 = 180;
+
+fn generate_next_thumbnail(
+    mut launcher: ResMut<LauncherState>,
+    mut thumbs: ResMut<ThumbnailCache>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    if launcher.screen != AppScreen::Library {
+        return;
+    }
+
+    // Prioritize the currently selected entry so the hero banner appears first
+    let mut target_path: Option<PathBuf> = None;
+    if let Some(sel) = launcher.selected_idx {
+        if let Some(entry) = launcher.library.entries.get(sel) {
+            if !thumbs.handles.contains_key(&entry.path) {
+                target_path = Some(entry.path.clone());
+            }
+        }
+    }
+    if target_path.is_none() {
+        for entry in &launcher.library.entries {
+            if !thumbs.handles.contains_key(&entry.path) {
+                target_path = Some(entry.path.clone());
+                break;
+            }
+        }
+    }
+
+    let Some(path) = target_path else {
+        return;
+    };
+
+    let handle = load_or_render_thumbnail(&path).map(|(w, h, rgba)| {
+        let mut img = Image::new(
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            rgba,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
+        images.add(img)
+    });
+
+    thumbs.handles.insert(path, handle);
+    launcher.ui_dirty = true;
+}
+
+fn thumbnail_cache_path(game_path: &Path) -> PathBuf {
+    let mtime_secs = std::fs::metadata(game_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{}@{}", game_path.to_string_lossy(), mtime_secs);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    GameLibrary::default_root_dir()
+        .join("thumbs")
+        .join(format!("{:016x}.png", h))
+}
+
+fn load_cached_png(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some((info.width, info.height, buf))
+}
+
+fn save_cached_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(file) = std::fs::File::create(path) {
+        let mut encoder = png::Encoder::new(BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        if let Ok(mut writer) = encoder.write_header() {
+            let _ = writer.write_image_data(rgba);
+        }
+    }
+}
+
+fn load_or_render_thumbnail(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let cache_path = thumbnail_cache_path(path);
+    if let Some(cached) = load_cached_png(&cache_path) {
+        return Some(cached);
+    }
+
+    let is_pkg = EntryKind::from_path(path) == Some(EntryKind::Vsdpkg);
+    let game = if is_pkg {
+        let bytes = std::fs::read(path).ok()?;
+        let (_manifest, g, _glb) = vsdbox_dsl::pkg::unpack_vsdpkg(&bytes).ok()?;
+        g
+    } else {
+        vsdbox_dsl::compile_file(path).ok()?
+    };
+
+    let snap = vsdbox_sim::simulate_to_tick(&game, 0, None).ok()?;
+    let cam = vsdbox_render::resolve_camera(&game, None);
+    let rgba = vsdbox_render::render_snapshot_rgba(
+        &game,
+        &snap,
+        &cam,
+        vsdbox_render::RenderOptions {
+            width: THUMB_W,
+            height: THUMB_H,
+            show_hud: false,
+        },
+    );
+    save_cached_png(&cache_path, THUMB_W, THUMB_H, &rgba);
+    Some((THUMB_W, THUMB_H, rgba))
+}
+
+// ============================================================================
 // UI REBUILD & INTERACTION SYSTEMS
 // ============================================================================
 
@@ -630,6 +798,7 @@ fn rebuild_ui_when_dirty(
     mut commands: Commands,
     mut launcher: ResMut<LauncherState>,
     sim: Res<SimState>,
+    thumbs: Res<ThumbnailCache>,
     existing_roots: Query<Entity, With<UiRoot>>,
 ) {
     if !launcher.ui_dirty {
@@ -642,7 +811,7 @@ fn rebuild_ui_when_dirty(
     }
 
     match launcher.screen {
-        AppScreen::Library => spawn_library_ui(&mut commands, &launcher),
+        AppScreen::Library => spawn_library_ui(&mut commands, &launcher, &thumbs),
         AppScreen::Playing => spawn_playing_ui(&mut commands, &launcher, &sim),
     }
 }
@@ -746,7 +915,7 @@ fn spawn_nav_item(
         });
 }
 
-fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
+fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState, thumbs: &ThumbnailCache) {
     let selected_entry = launcher
         .selected_idx
         .and_then(|i| launcher.library.entries.get(i));
@@ -978,32 +1147,65 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
                                 ..default()
                             })
                             .with_children(|left| {
-                                // Emblem Tile
-                                left.spawn((
-                                    Node {
-                                        width: Val::Px(104.0),
-                                        height: Val::Px(104.0),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        border: UiRect::all(Val::Px(2.0)),
-                                        border_radius: BorderRadius::all(Val::Px(16.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(cover_bg),
-                                    BorderColor::all(accent_col),
-                                    Pickable::IGNORE,
-                                ))
-                                .with_children(|em| {
-                                    em.spawn((
-                                        Text::new(title_monogram(&entry.title)),
-                                        TextFont {
-                                            font_size: FontSize::Px(34.0),
+                                // Real 3D Cover Thumbnail (or monogram fallback while generating)
+                                let hero_thumb = thumbs
+                                    .handles
+                                    .get(&entry.path)
+                                    .and_then(|h| h.as_ref())
+                                    .cloned();
+                                if let Some(img_handle) = hero_thumb {
+                                    left.spawn((
+                                        Node {
+                                            width: Val::Px(214.0),
+                                            height: Val::Px(120.0),
+                                            border: UiRect::all(Val::Px(2.0)),
+                                            border_radius: BorderRadius::all(Val::Px(14.0)),
+                                            overflow: Overflow::clip(),
                                             ..default()
                                         },
-                                        TextColor(accent_col),
+                                        BackgroundColor(cover_bg),
+                                        BorderColor::all(accent_col),
                                         Pickable::IGNORE,
-                                    ));
-                                });
+                                    ))
+                                    .with_children(|cov| {
+                                        cov.spawn((
+                                            Node {
+                                                width: Val::Percent(100.0),
+                                                height: Val::Percent(100.0),
+                                                border_radius: BorderRadius::all(Val::Px(12.0)),
+                                                ..default()
+                                            },
+                                            ImageNode::new(img_handle),
+                                            Pickable::IGNORE,
+                                        ));
+                                    });
+                                } else {
+                                    left.spawn((
+                                        Node {
+                                            width: Val::Px(120.0),
+                                            height: Val::Px(120.0),
+                                            justify_content: JustifyContent::Center,
+                                            align_items: AlignItems::Center,
+                                            border: UiRect::all(Val::Px(2.0)),
+                                            border_radius: BorderRadius::all(Val::Px(14.0)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(cover_bg),
+                                        BorderColor::all(accent_col),
+                                        Pickable::IGNORE,
+                                    ))
+                                    .with_children(|em| {
+                                        em.spawn((
+                                            Text::new(title_monogram(&entry.title)),
+                                            TextFont {
+                                                font_size: FontSize::Px(34.0),
+                                                ..default()
+                                            },
+                                            TextColor(accent_col),
+                                            Pickable::IGNORE,
+                                        ));
+                                    });
+                                }
 
                                 // Title, friendly tags, and buttons
                                 left.spawn(Node {
@@ -1312,40 +1514,94 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
                                     },
                                 )
                                 .with_children(|card| {
-                                    // Cover Banner
-                                    card.spawn((
-                                        Node {
-                                            width: Val::Percent(100.0),
-                                            height: Val::Px(78.0),
-                                            justify_content: JustifyContent::SpaceBetween,
-                                            align_items: AlignItems::FlexEnd,
-                                            padding: UiRect::all(Val::Px(10.0)),
-                                            border_radius: BorderRadius::all(Val::Px(10.0)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(cover_bg),
-                                        Pickable::IGNORE,
-                                    ))
-                                    .with_children(|cov| {
-                                        cov.spawn((
-                                            Text::new(title_monogram(&entry.title)),
-                                            TextFont {
-                                                font_size: FontSize::Px(26.0),
+                                    // Cover Banner (Real 3D Thumbnail or Monogram Fallback)
+                                    let card_thumb = thumbs
+                                        .handles
+                                        .get(&entry.path)
+                                        .and_then(|h| h.as_ref())
+                                        .cloned();
+                                    if let Some(img_handle) = card_thumb {
+                                        card.spawn((
+                                            Node {
+                                                width: Val::Percent(100.0),
+                                                height: Val::Px(110.0),
+                                                border_radius: BorderRadius::all(Val::Px(10.0)),
+                                                overflow: Overflow::clip(),
                                                 ..default()
                                             },
-                                            TextColor(accent_col),
+                                            BackgroundColor(cover_bg),
                                             Pickable::IGNORE,
-                                        ));
-                                        cov.spawn((
-                                            Text::new(world_tag),
-                                            TextFont {
-                                                font_size: FontSize::Px(11.0),
+                                        ))
+                                        .with_children(|cov| {
+                                            cov.spawn((
+                                                Node {
+                                                    width: Val::Percent(100.0),
+                                                    height: Val::Percent(100.0),
+                                                    border_radius: BorderRadius::all(Val::Px(10.0)),
+                                                    ..default()
+                                                },
+                                                ImageNode::new(img_handle),
+                                                Pickable::IGNORE,
+                                            ));
+                                            cov.spawn((
+                                                Node {
+                                                    position_type: PositionType::Absolute,
+                                                    right: Val::Px(6.0),
+                                                    bottom: Val::Px(6.0),
+                                                    padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
+                                                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                                                    ..default()
+                                                },
+                                                BackgroundColor(Color::srgba(0.04, 0.06, 0.11, 0.80)),
+                                                Pickable::IGNORE,
+                                            ))
+                                            .with_children(|badge| {
+                                                badge.spawn((
+                                                    Text::new(world_tag),
+                                                    TextFont {
+                                                        font_size: FontSize::Px(10.0),
+                                                        ..default()
+                                                    },
+                                                    TextColor(TEXT_PRIMARY),
+                                                    Pickable::IGNORE,
+                                                ));
+                                            });
+                                        });
+                                    } else {
+                                        card.spawn((
+                                            Node {
+                                                width: Val::Percent(100.0),
+                                                height: Val::Px(110.0),
+                                                justify_content: JustifyContent::SpaceBetween,
+                                                align_items: AlignItems::FlexEnd,
+                                                padding: UiRect::all(Val::Px(10.0)),
+                                                border_radius: BorderRadius::all(Val::Px(10.0)),
                                                 ..default()
                                             },
-                                            TextColor(TEXT_SECONDARY),
+                                            BackgroundColor(cover_bg),
                                             Pickable::IGNORE,
-                                        ));
-                                    });
+                                        ))
+                                        .with_children(|cov| {
+                                            cov.spawn((
+                                                Text::new(title_monogram(&entry.title)),
+                                                TextFont {
+                                                    font_size: FontSize::Px(26.0),
+                                                    ..default()
+                                                },
+                                                TextColor(accent_col),
+                                                Pickable::IGNORE,
+                                            ));
+                                            cov.spawn((
+                                                Text::new(world_tag),
+                                                TextFont {
+                                                    font_size: FontSize::Px(11.0),
+                                                    ..default()
+                                                },
+                                                TextColor(TEXT_SECONDARY),
+                                                Pickable::IGNORE,
+                                            ));
+                                        });
+                                    }
 
                                     // Title
                                     card.spawn((
@@ -1600,6 +1856,27 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState) {
 }
 
 fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &SimState) {
+    let explicit_hud = sim
+        .session
+        .as_ref()
+        .map(|s| !s.game().hud_widgets.is_empty())
+        .unwrap_or(false);
+    let widgets: Vec<HudWidgetConfig> = if let Some(session) = sim.session.as_ref() {
+        let snap = session.snapshot();
+        shared_hud::resolve_hud_widgets(session.game(), &snap)
+    } else {
+        Vec::new()
+    };
+
+    let panel_widgets: Vec<&HudWidgetConfig> = widgets
+        .iter()
+        .filter(|w| !matches!(w.kind, HudWidgetKind::Banner { .. }))
+        .collect();
+    let banner_widgets: Vec<&HudWidgetConfig> = widgets
+        .iter()
+        .filter(|w| matches!(w.kind, HudWidgetKind::Banner { .. }))
+        .collect();
+
     commands
         .spawn((
             Node {
@@ -1611,33 +1888,293 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
             UiRoot,
         ))
         .with_children(|root| {
-            // Compact Top-Left HUD Card
+            // Unified Top-Left HUD Card (matches vsdbox-render CPU HUD)
             root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
                     top: Val::Px(14.0),
                     left: Val::Px(14.0),
-                    padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)),
+                    min_width: Val::Px(220.0),
+                    max_width: Val::Px(380.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(8.0),
+                    padding: UiRect::axes(Val::Px(14.0), Val::Px(12.0)),
                     border: UiRect::all(Val::Px(1.0)),
                     border_radius: BorderRadius::all(Val::Px(12.0)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.05, 0.08, 0.14, 0.72)),
-                BorderColor::all(BORDER_SUBTLE),
+                BackgroundColor(Color::srgba(0.043, 0.063, 0.110, 0.80)),
+                BorderColor::all(Color::srgba(0.38, 0.50, 0.72, 0.35)),
                 Pickable::IGNORE,
             ))
             .with_children(|hud| {
+                // Header row: Game Title + optional Dev Tick
                 hud.spawn((
-                    Text::new("Loading..."),
-                    TextFont {
-                        font_size: FontSize::Px(14.0),
+                    Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::bottom(Val::Px(6.0)),
+                        border: UiRect::bottom(Val::Px(1.0)),
                         ..default()
                     },
-                    TextColor(TEXT_PRIMARY),
+                    BorderColor::all(Color::srgba(0.45, 0.55, 0.72, 0.25)),
                     Pickable::IGNORE,
-                    HudText,
-                ));
+                ))
+                .with_children(|hdr| {
+                    let title_str = if sim.game_title.is_empty() {
+                        "Loading...".to_string()
+                    } else {
+                        sim.game_title.clone()
+                    };
+                    hdr.spawn((
+                        Text::new(title_str),
+                        TextFont {
+                            font_size: FontSize::Px(15.0),
+                            ..default()
+                        },
+                        TextColor(TEXT_PRIMARY),
+                        Pickable::IGNORE,
+                    ));
+                    if launcher.dev_mode {
+                        hdr.spawn((
+                            Text::new("t=0"),
+                            TextFont {
+                                font_size: FontSize::Px(11.0),
+                                ..default()
+                            },
+                            TextColor(ACCENT_CYAN),
+                            Pickable::IGNORE,
+                            HudTickText,
+                        ));
+                    }
+                });
+
+                if let Some(err) = &sim.status_error {
+                    hud.spawn((
+                        Text::new(err.clone()),
+                        TextFont {
+                            font_size: FontSize::Px(13.0),
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.98, 0.45, 0.45)),
+                        Pickable::IGNORE,
+                    ));
+                } else {
+                    for w in &panel_widgets {
+                        let label_txt = if explicit_hud {
+                            w.label.clone()
+                        } else {
+                            humanize_hud_key(&w.label)
+                        };
+                        let accent = Color::srgb(w.color[0], w.color[1], w.color[2]);
+
+                        match &w.kind {
+                            HudWidgetKind::Text => {
+                                hud.spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        align_items: AlignItems::Center,
+                                        column_gap: Val::Px(16.0),
+                                        ..default()
+                                    },
+                                    Pickable::IGNORE,
+                                ))
+                                .with_children(|row| {
+                                    row.spawn((
+                                        Text::new(label_txt),
+                                        TextFont {
+                                            font_size: FontSize::Px(13.0),
+                                            ..default()
+                                        },
+                                        TextColor(accent),
+                                        Pickable::IGNORE,
+                                    ));
+                                    row.spawn((
+                                        Text::new("-"),
+                                        TextFont {
+                                            font_size: FontSize::Px(14.0),
+                                            ..default()
+                                        },
+                                        TextColor(TEXT_PRIMARY),
+                                        Pickable::IGNORE,
+                                        HudWidgetValueText {
+                                            field: w.field.clone(),
+                                            kind: HudUpdateKind::Text,
+                                        },
+                                    ));
+                                });
+                            }
+                            HudWidgetKind::Bar { max } => {
+                                hud.spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: Val::Px(4.0),
+                                        ..default()
+                                    },
+                                    Pickable::IGNORE,
+                                ))
+                                .with_children(|bar_col| {
+                                    bar_col
+                                        .spawn((
+                                            Node {
+                                                width: Val::Percent(100.0),
+                                                justify_content: JustifyContent::SpaceBetween,
+                                                align_items: AlignItems::Center,
+                                                ..default()
+                                            },
+                                            Pickable::IGNORE,
+                                        ))
+                                        .with_children(|hdr| {
+                                            hdr.spawn((
+                                                Text::new(label_txt),
+                                                TextFont {
+                                                    font_size: FontSize::Px(12.0),
+                                                    ..default()
+                                                },
+                                                TextColor(TEXT_SECONDARY),
+                                                Pickable::IGNORE,
+                                            ));
+                                            hdr.spawn((
+                                                Text::new(format!("0/{}", *max as i64)),
+                                                TextFont {
+                                                    font_size: FontSize::Px(12.0),
+                                                    ..default()
+                                                },
+                                                TextColor(TEXT_PRIMARY),
+                                                Pickable::IGNORE,
+                                                HudWidgetValueText {
+                                                    field: w.field.clone(),
+                                                    kind: HudUpdateKind::BarReadout { max: *max },
+                                                },
+                                            ));
+                                        });
+                                    // Progress bar track
+                                    bar_col
+                                        .spawn((
+                                            Node {
+                                                width: Val::Percent(100.0),
+                                                height: Val::Px(8.0),
+                                                border_radius: BorderRadius::all(Val::Px(4.0)),
+                                                overflow: Overflow::clip(),
+                                                ..default()
+                                            },
+                                            BackgroundColor(Color::srgba(0.12, 0.16, 0.24, 0.95)),
+                                            Pickable::IGNORE,
+                                        ))
+                                        .with_children(|track| {
+                                            track.spawn((
+                                                Node {
+                                                    width: Val::Percent(0.0),
+                                                    height: Val::Percent(100.0),
+                                                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                                                    ..default()
+                                                },
+                                                BackgroundColor(accent),
+                                                Pickable::IGNORE,
+                                                HudBarFill {
+                                                    field: w.field.clone(),
+                                                    max: *max,
+                                                },
+                                            ));
+                                        });
+                                });
+                            }
+                            HudWidgetKind::Table => {
+                                hud.spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: Val::Px(3.0),
+                                        padding: UiRect::all(Val::Px(8.0)),
+                                        border_radius: BorderRadius::all(Val::Px(8.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgba(0.09, 0.13, 0.21, 0.80)),
+                                    Pickable::IGNORE,
+                                ))
+                                .with_children(|tbl| {
+                                    tbl.spawn((
+                                        Text::new(label_txt),
+                                        TextFont {
+                                            font_size: FontSize::Px(11.0),
+                                            ..default()
+                                        },
+                                        TextColor(accent),
+                                        Pickable::IGNORE,
+                                    ));
+                                    tbl.spawn((
+                                        Text::new("-"),
+                                        TextFont {
+                                            font_size: FontSize::Px(13.0),
+                                            ..default()
+                                        },
+                                        TextColor(TEXT_PRIMARY),
+                                        Pickable::IGNORE,
+                                        HudWidgetValueText {
+                                            field: w.field.clone(),
+                                            kind: HudUpdateKind::Table,
+                                        },
+                                    ));
+                                });
+                            }
+                            HudWidgetKind::Banner { .. } => {}
+                        }
+                    }
+                }
             });
+
+            // Top-Center Banner Stack (for `banner ...` HUD widgets)
+            if !banner_widgets.is_empty() {
+                root.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: Val::Px(16.0),
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Center,
+                        row_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|stack| {
+                    for w in banner_widgets {
+                        let accent = Color::srgb(w.color[0], w.color[1], w.color[2]);
+                        stack
+                            .spawn((
+                                Node {
+                                    display: Display::None,
+                                    padding: UiRect::axes(Val::Px(20.0), Val::Px(10.0)),
+                                    border: UiRect::all(Val::Px(1.5)),
+                                    border_radius: BorderRadius::all(Val::Px(10.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.06, 0.09, 0.16, 0.90)),
+                                BorderColor::all(accent),
+                                Pickable::IGNORE,
+                                HudBannerContainer { widget: w.clone() },
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    Text::new(w.label.clone()),
+                                    TextFont {
+                                        font_size: FontSize::Px(18.0),
+                                        ..default()
+                                    },
+                                    TextColor(TEXT_PRIMARY),
+                                    Pickable::IGNORE,
+                                    HudWidgetValueText {
+                                        field: w.field.clone(),
+                                        kind: HudUpdateKind::Banner(w.clone()),
+                                    },
+                                ));
+                            });
+                    }
+                });
+            }
 
             // Top-Right Menu Button (clickable!)
             root.spawn((
@@ -2466,56 +3003,75 @@ fn update_camera(
     }
 }
 
-fn format_telemetry_scalar(v: &TelemetryValue) -> String {
-    match v {
-        TelemetryValue::I32(x) => x.to_string(),
-        TelemetryValue::F32(x) => format!("{:.1}", x),
-        TelemetryValue::Bool(b) => if *b { "Yes".to_string() } else { "No".to_string() },
-        TelemetryValue::Str(s) => s.clone(),
-        TelemetryValue::Vec3(a) => format!("{:.1}, {:.1}, {:.1}", a[0], a[1], a[2]),
-        TelemetryValue::List(items) => {
-            if items.is_empty() {
-                "-".to_string()
-            } else {
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, it)| format!("#{}:{}", i + 1, format_telemetry_scalar(it)))
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            }
-        }
-    }
-}
-
 fn update_hud(
     launcher: Res<LauncherState>,
     sim: Res<SimState>,
-    mut hud_q: Query<&mut Text, With<HudText>>,
+    mut tick_q: Query<&mut Text, (With<HudTickText>, Without<HudWidgetValueText>)>,
+    mut val_q: Query<(&HudWidgetValueText, &mut Text)>,
+    mut bar_q: Query<(&HudBarFill, &mut Node), Without<HudBannerContainer>>,
+    mut banner_q: Query<(&HudBannerContainer, &mut Node)>,
 ) {
     if launcher.screen != AppScreen::Playing {
         return;
     }
-    let Ok(mut text) = hud_q.single_mut() else {
+    let Some(session) = sim.session.as_ref() else {
         return;
     };
+    let snap = session.snapshot();
 
-    if let Some(err) = &sim.status_error {
-        text.0 = err.clone();
-        return;
+    for mut txt in &mut tick_q {
+        txt.0 = format!("t={}", snap.tick);
     }
 
-    let mut lines = vec![sim.game_title.clone()];
-    if let Some(session) = sim.session.as_ref() {
-        let snap = session.snapshot();
-        if launcher.dev_mode {
-            lines.push(format!("Tick: {}", snap.tick));
-        }
-        for (k, v) in snap.hud {
-            lines.push(format!("{}: {}", humanize_hud_key(&k), format_telemetry_scalar(&v)));
+    for (widget_txt, mut txt) in &mut val_q {
+        let val = snap.hud.get(&widget_txt.field);
+        match &widget_txt.kind {
+            HudUpdateKind::Text | HudUpdateKind::Table => {
+                txt.0 = val
+                    .map(shared_hud::format_telemetry_scalar)
+                    .unwrap_or_else(|| "-".to_string());
+            }
+            HudUpdateKind::BarReadout { max } => {
+                let cur = val.map(shared_hud::telemetry_as_f32).unwrap_or(0.0);
+                let c_str = if (cur - cur.round()).abs() < 1e-2 {
+                    format!("{}", cur.round() as i64)
+                } else {
+                    format!("{:.1}", cur)
+                };
+                let m_str = if (*max - max.round()).abs() < 1e-2 {
+                    format!("{}", max.round() as i64)
+                } else {
+                    format!("{:.1}", max)
+                };
+                txt.0 = format!("{}/{}", c_str, m_str);
+            }
+            HudUpdateKind::Banner(cfg) => {
+                if let Some(banner_txt) = shared_hud::eval_banner_text(cfg, val) {
+                    txt.0 = banner_txt;
+                }
+            }
         }
     }
-    text.0 = lines.join("\n");
+
+    for (bar, mut node) in &mut bar_q {
+        let cur = snap
+            .hud
+            .get(&bar.field)
+            .map(shared_hud::telemetry_as_f32)
+            .unwrap_or(0.0);
+        let pct = if bar.max > 0.0 {
+            ((cur / bar.max).clamp(0.0, 1.0)) * 100.0
+        } else {
+            0.0
+        };
+        node.width = Val::Percent(pct);
+    }
+
+    for (banner, mut node) in &mut banner_q {
+        let val = snap.hud.get(&banner.widget.field);
+        let visible = shared_hud::eval_banner_text(&banner.widget, val).is_some();
+        node.display = if visible { Display::Flex } else { Display::None };
+    }
 }
 
 // ============================================================================

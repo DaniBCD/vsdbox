@@ -20,6 +20,8 @@ pub enum TopItem {
     Prefab(PrefabDecl),
     Entity(EntityDecl),
     Group(GroupDecl),
+    Repeat(RepeatDecl),
+    Hud(HudDecl),
     Joint(JointDecl),
     Player(PlayerDecl),
     Camera(CameraDecl),
@@ -33,9 +35,46 @@ pub enum TopItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeclParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum RepeatItem {
+    Entity(EntityDecl),
+    Repeat(RepeatDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct RepeatDecl {
+    pub var: String,
+    pub start: Expr,
+    pub end: Expr,
+    pub items: Vec<RepeatItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct GroupDecl {
     pub name: String,
-    pub entities: Vec<EntityDecl>,
+    pub items: Vec<RepeatItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HudWidgetDecl {
+    pub kind: String,
+    pub field: String,
+    pub props: Vec<(String, Expr, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HudDecl {
+    pub widgets: Vec<HudWidgetDecl>,
     pub span: Span,
 }
 
@@ -72,6 +111,7 @@ pub struct FieldInit {
 #[derive(Debug, Clone)]
 pub struct PartDecl {
     pub name: String,
+    pub params: Vec<DeclParam>,
     pub stages: Vec<PipeCall>,
     pub span: Span,
 }
@@ -93,6 +133,7 @@ pub struct CallArg {
 #[derive(Debug, Clone)]
 pub struct PrefabDecl {
     pub name: String,
+    pub params: Vec<DeclParam>,
     pub props: Vec<(String, PropValue, Span)>,
     pub span: Span,
 }
@@ -101,6 +142,7 @@ pub struct PrefabDecl {
 pub struct EntityDecl {
     pub name: String,
     pub prefab: String,
+    pub prefab_args: Vec<CallArg>,
     pub at: Expr,
     pub rot: Option<Expr>,
     pub span: Span,

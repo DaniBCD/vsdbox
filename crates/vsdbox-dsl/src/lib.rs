@@ -38,6 +38,7 @@ fn compile_program(program: Program, default_file: Option<&str>) -> Result<Compi
         prefabs: checked.prefabs,
         entities: checked.entities,
         groups: checked.groups,
+        hud_widgets: checked.hud_widgets,
         joints: checked.joints,
         player: checked.player,
         cameras: checked.cameras,

@@ -19,6 +19,9 @@ pub struct CheckedProgram {
     pub entity_ids: HashMap<String, u32>,
     pub groups: Vec<GroupConfig>,
     pub group_ids: HashMap<String, u32>,
+    pub hud_widgets: Vec<HudWidgetConfig>,
+    pub part_templates: HashMap<String, PartDecl>,
+    pub prefab_templates: HashMap<String, PrefabDecl>,
     pub joints: Vec<WheelJointConfig>,
     pub joint_ids: HashMap<String, u32>,
     pub player: Option<PlayerConfig>,
@@ -65,6 +68,9 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         entity_ids: HashMap::new(),
         groups: Vec::new(),
         group_ids: HashMap::new(),
+        hud_widgets: Vec::new(),
+        part_templates: HashMap::new(),
+        prefab_templates: HashMap::new(),
         joints: Vec::new(),
         joint_ids: HashMap::new(),
         player: None,
@@ -92,7 +98,9 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         }
     };
 
-    // Pass 1: World & Parts (Geometry)
+    let empty_env: ConstEnv = HashMap::new();
+
+    // Pass 1: World & Parts (Geometry + parameterized part templates)
     let mut seen_world = false;
     for (idx, item) in program.items.iter().enumerate() {
         let err_start = errors.len();
@@ -111,102 +119,61 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
                     eval_world(w, &mut checked.world, &mut errors);
                 }
             }
-            TopItem::Part(p) => match eval_pipe_stages(&p.stages, &checked.parts) {
-                Ok(mesh) => {
-                    let report = mesh.report(&p.name);
-                    if report.wt != "ok" && !mesh.is_plane {
-                        errors.push(Diagnostic::error(
-                            "E_GEOM_NOT_WATERTIGHT",
-                            format!("part '{}' is not a watertight closed solid", p.name),
-                            Some(p.span.line),
-                            Some(p.span.col),
-                            Some("Ensure all primitives are closed solids before exporting".to_string()),
-                        ));
+            TopItem::Part(p) => {
+                if !p.params.is_empty() {
+                    checked.part_templates.insert(p.name.clone(), p.clone());
+                } else {
+                    match eval_pipe_stages_env(&p.stages, &empty_env, &mut checked) {
+                        Ok(mesh) => register_concrete_part(&p.name, p.span, mesh, &mut checked, &mut errors),
+                        Err(d) => errors.push(d),
                     }
-                    if report.vol <= 0.0 && !mesh.is_plane {
-                        errors.push(Diagnostic::error(
-                            "E_GEOM_ZERO_VOLUME",
-                            format!("part '{}' has zero or degenerate volume", p.name),
-                            Some(p.span.line),
-                            Some(p.span.col),
-                            Some("Use positive dimensions for box/cyl/sphere/cone".to_string()),
-                        ));
-                    }
-                    let bb = mesh.aabb();
-                    checked.part_aabbs.insert(p.name.clone(), bb);
-                    checked.parts.insert(p.name.clone(), mesh);
-                    checked.part_order.push(p.name.clone());
-                    checked.geometry_reports.push(report);
                 }
-                Err(d) => errors.push(d),
-            },
+            }
             _ => {}
         }
         tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
     }
 
-    // Pass 2: Prefabs
+    // Pass 2: Prefabs (concrete + parameterized prefab templates)
     for (idx, item) in program.items.iter().enumerate() {
         if let TopItem::Prefab(pf) = item {
             let err_start = errors.len();
-            let id = (checked.prefabs.len() + 1) as u32;
-            match eval_prefab(id, pf, &mut checked) {
-                Ok(cfg) => {
-                    checked.prefab_ids.insert(cfg.name.clone(), id);
-                    checked.prefabs.push(cfg);
+            if !pf.params.is_empty() {
+                checked.prefab_templates.insert(pf.name.clone(), pf.clone());
+            } else {
+                let id = (checked.prefabs.len() + 1) as u32;
+                match eval_prefab_with_env(id, &pf.name, pf, &empty_env, &mut checked, &mut errors) {
+                    Ok(cfg) => {
+                        checked.prefab_ids.insert(cfg.name.clone(), id);
+                        checked.prefabs.push(cfg);
+                    }
+                    Err(d) => errors.push(d),
                 }
-                Err(d) => errors.push(d),
             }
             tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
         }
     }
 
-    // Pass 3: Entities & Player (entity IDs start at 1; 0 is reserved for `none`)
+    // Pass 3: Entities & Top-Level `repeat` blocks (entity IDs start at 1; 0 is reserved for `none`)
     for (idx, item) in program.items.iter().enumerate() {
-        if let TopItem::Entity(e) = item {
-            let err_start = errors.len();
-            let id = (checked.entities.len() + 1) as u32;
-            let Some(&prefab_id) = checked.prefab_ids.get(&e.prefab) else {
-                errors.push(Diagnostic::error(
-                    "E_UNKNOWN_PREFAB",
-                    format!("entity '{}' references unknown prefab '{}'", e.name, e.prefab),
-                    Some(e.span.line),
-                    Some(e.span.col),
-                    Some(format!("Define `prefab {} {{ ... }}` before entity '{}'", e.prefab, e.name)),
-                ));
+        match item {
+            TopItem::Entity(e) => {
+                let err_start = errors.len();
+                add_entity_with_env(e, "", &empty_env, &mut checked, &mut errors);
                 tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
-                continue;
-            };
-            let pos = match eval_const_vec3(&e.at) {
-                Ok(v) => v,
-                Err(d) => {
-                    errors.push(d);
-                    Vec3::ZERO
-                }
-            };
-            let rot = match &e.rot {
-                Some(r) => match eval_const_vec3(r) {
-                    Ok(v) => v,
-                    Err(d) => {
-                        errors.push(d);
-                        Vec3::ZERO
-                    }
-                },
-                None => Vec3::ZERO,
-            };
-            checked.entity_ids.insert(e.name.clone(), id);
-            checked.entities.push(EntityConfig {
-                id,
-                name: e.name.clone(),
-                prefab_id,
-                position: pos,
-                rotation_deg: rot,
-            });
-            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+            }
+            TopItem::Repeat(r) => {
+                let err_start = errors.len();
+                let mut env = HashMap::new();
+                let mut budget = 512usize;
+                expand_repeat_to_world(r, &mut env, "", &mut budget, &mut checked, &mut errors);
+                tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+            }
+            _ => {}
         }
     }
 
-    // Pass 3b: Declarative entity groups (loaded/unloaded on demand)
+    // Pass 3b: Declarative entity groups (loaded/unloaded on demand, supporting `repeat`)
     for (idx, item) in program.items.iter().enumerate() {
         if let TopItem::Group(g) = item {
             let err_start = errors.len();
@@ -223,41 +190,18 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             }
             let id = (checked.groups.len() + 1) as u32;
             let mut group_entities = Vec::new();
-            for e in &g.entities {
-                let Some(&prefab_id) = checked.prefab_ids.get(&e.prefab) else {
-                    errors.push(Diagnostic::error(
-                        "E_UNKNOWN_PREFAB",
-                        format!("group '{}' entity '{}' references unknown prefab '{}'", g.name, e.name, e.prefab),
-                        Some(e.span.line),
-                        Some(e.span.col),
-                        Some(format!("Define `prefab {} {{ ... }}` before group '{}'", e.prefab, g.name)),
-                    ));
-                    continue;
-                };
-                let pos = match eval_const_vec3(&e.at) {
-                    Ok(v) => v,
-                    Err(d) => {
-                        errors.push(d);
-                        Vec3::ZERO
-                    }
-                };
-                let rot = match &e.rot {
-                    Some(r) => match eval_const_vec3(r) {
-                        Ok(v) => v,
-                        Err(d) => {
-                            errors.push(d);
-                            Vec3::ZERO
-                        }
-                    },
-                    None => Vec3::ZERO,
-                };
-                group_entities.push(GroupEntityConfig {
-                    name: e.name.clone(),
-                    prefab_id,
-                    position: pos,
-                    rotation_deg: rot,
-                });
-            }
+            let mut env = HashMap::new();
+            let mut budget = 512usize;
+            expand_repeat_items_to_group(
+                &g.name,
+                &g.items,
+                &mut env,
+                "",
+                &mut budget,
+                &mut group_entities,
+                &mut checked,
+                &mut errors,
+            );
             checked.group_ids.insert(g.name.clone(), id);
             checked.groups.push(GroupConfig {
                 id,
@@ -361,6 +305,15 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
             _ => {}
         }
         tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+    }
+
+    // Pass 4b: Declarative unified HUD (`hud { bar/text/table/banner ... }`)
+    for (idx, item) in program.items.iter().enumerate() {
+        if let TopItem::Hud(h) = item {
+            let err_start = errors.len();
+            eval_hud_block(h, &mut checked, &mut errors);
+            tag_item_file(&mut errors[err_start..], program.file_for_item(idx));
+        }
     }
 
     // Pass 5: Static spatial checks (detect near-touch gaps & heavy overlaps between initial entities)
@@ -602,7 +555,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -756,58 +709,801 @@ fn eval_world(w: &WorldDecl, out: &mut WorldConfig, errors: &mut Vec<Diagnostic>
     }
 }
 
-fn eval_pipe_stages(
+#[derive(Debug, Clone)]
+enum ConstVal {
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    Vec3(Vec3),
+}
+
+impl ConstVal {
+    fn as_f32(&self) -> Option<f32> {
+        match self {
+            ConstVal::F32(v) => Some(*v),
+            ConstVal::I32(v) => Some(*v as f32),
+            _ => None,
+        }
+    }
+
+    fn as_i32(&self) -> Option<i32> {
+        match self {
+            ConstVal::I32(v) => Some(*v),
+            ConstVal::F32(v) => Some(*v as i32),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            ConstVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn key_part(&self) -> String {
+        match self {
+            ConstVal::I32(v) => format!("i{}", v),
+            ConstVal::F32(v) => format!("f{:08x}", v.to_bits()),
+            ConstVal::Bool(b) => format!("b{}", if *b { 1 } else { 0 }),
+            ConstVal::Str(s) => format!("s{}", s),
+            ConstVal::Vec3(v) => format!(
+                "v{:08x}_{:08x}_{:08x}",
+                v.x.to_bits(),
+                v.y.to_bits(),
+                v.z.to_bits()
+            ),
+        }
+    }
+}
+
+type ConstEnv = HashMap<String, ConstVal>;
+
+fn fnv1a_32_str(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn eval_const_val(expr: &Expr, env: &ConstEnv) -> Result<ConstVal, Diagnostic> {
+    match expr {
+        Expr::Int(v, _) => Ok(ConstVal::I32(*v)),
+        Expr::Float(v, _) => Ok(ConstVal::F32(*v)),
+        Expr::Bool(b, _) => Ok(ConstVal::Bool(*b)),
+        Expr::Str(s, _) => Ok(ConstVal::Str(s.clone())),
+        Expr::Ident(name, sp) => env.get(name).cloned().ok_or_else(|| {
+            Diagnostic::error(
+                "E_CONST_IDENT",
+                format!("unknown compile-time parameter '{}'", name),
+                Some(sp.line),
+                Some(sp.col),
+                None,
+            )
+        }),
+        Expr::Vec3(x, y, z, _) => Ok(ConstVal::Vec3(Vec3::new(
+            eval_const_f32_env(x, env)?,
+            eval_const_f32_env(y, env)?,
+            eval_const_f32_env(z, env)?,
+        ))),
+        Expr::Unary { op, expr, span } => match op {
+            UnaryOp::Neg => match eval_const_val(expr, env)? {
+                ConstVal::I32(v) => Ok(ConstVal::I32(-v)),
+                ConstVal::F32(v) => Ok(ConstVal::F32(-v)),
+                ConstVal::Vec3(v) => Ok(ConstVal::Vec3(Vec3::new(-v.x, -v.y, -v.z))),
+                _ => Err(Diagnostic::error("E_CONST_OP", "cannot negate non-numeric value", Some(span.line), Some(span.col), None)),
+            },
+            UnaryOp::Not => match eval_const_val(expr, env)? {
+                ConstVal::Bool(b) => Ok(ConstVal::Bool(!b)),
+                _ => Err(Diagnostic::error("E_CONST_OP", "cannot apply `!` to non-bool", Some(span.line), Some(span.col), None)),
+            },
+        },
+        Expr::Binary { op, left, right, span } => {
+            let lv = eval_const_val(left, env)?;
+            let rv = eval_const_val(right, env)?;
+            match (&lv, &rv) {
+                (ConstVal::I32(a), ConstVal::I32(b)) => match op {
+                    BinOp::Add => Ok(ConstVal::I32(a.wrapping_add(*b))),
+                    BinOp::Sub => Ok(ConstVal::I32(a.wrapping_sub(*b))),
+                    BinOp::Mul => Ok(ConstVal::I32(a.wrapping_mul(*b))),
+                    BinOp::Div if *b != 0 => Ok(ConstVal::I32(a / b)),
+                    BinOp::Rem if *b != 0 => Ok(ConstVal::I32(a % b)),
+                    BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+                    BinOp::NotEq => Ok(ConstVal::Bool(a != b)),
+                    BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+                    BinOp::LtEq => Ok(ConstVal::Bool(a <= b)),
+                    BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+                    BinOp::GtEq => Ok(ConstVal::Bool(a >= b)),
+                    _ => Err(Diagnostic::error("E_CONST_OP", "unsupported integer binary op", Some(span.line), Some(span.col), None)),
+                },
+                (ConstVal::Vec3(a), ConstVal::Vec3(b)) => match op {
+                    BinOp::Add => Ok(ConstVal::Vec3(Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z))),
+                    BinOp::Sub => Ok(ConstVal::Vec3(Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z))),
+                    _ => Err(Diagnostic::error("E_CONST_OP", "unsupported vec3 op", Some(span.line), Some(span.col), None)),
+                },
+                (ConstVal::Vec3(a), _) if rv.as_f32().is_some() => {
+                    let s = rv.as_f32().unwrap();
+                    match op {
+                        BinOp::Mul => Ok(ConstVal::Vec3(Vec3::new(a.x * s, a.y * s, a.z * s))),
+                        _ => Err(Diagnostic::error("E_CONST_OP", "unsupported vec3 scalar op", Some(span.line), Some(span.col), None)),
+                    }
+                }
+                _ if lv.as_f32().is_some() && rv.as_f32().is_some() => {
+                    let a = lv.as_f32().unwrap();
+                    let b = rv.as_f32().unwrap();
+                    match op {
+                        BinOp::Add => Ok(ConstVal::F32(a + b)),
+                        BinOp::Sub => Ok(ConstVal::F32(a - b)),
+                        BinOp::Mul => Ok(ConstVal::F32(a * b)),
+                        BinOp::Div if b != 0.0 => Ok(ConstVal::F32(a / b)),
+                        BinOp::Rem if b != 0.0 => Ok(ConstVal::F32(a % b)),
+                        BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+                        BinOp::NotEq => Ok(ConstVal::Bool(a != b)),
+                        BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+                        BinOp::LtEq => Ok(ConstVal::Bool(a <= b)),
+                        BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+                        BinOp::GtEq => Ok(ConstVal::Bool(a >= b)),
+                        _ => Err(Diagnostic::error("E_CONST_OP", "unsupported float binary op", Some(span.line), Some(span.col), None)),
+                    }
+                }
+                _ => Err(Diagnostic::error("E_CONST_OP", "incompatible types in constant expression", Some(span.line), Some(span.col), None)),
+            }
+        }
+        Expr::Call { name, args, span } => match name.as_str() {
+            "f32" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?)),
+            "i32" if args.len() == 1 => Ok(ConstVal::I32(eval_const_f32_env(&args[0].value, env)? as i32)),
+            "sin" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.sin())),
+            "cos" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.cos())),
+            "sqrt" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.max(0.0).sqrt())),
+            "abs" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.abs())),
+            "floor" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.floor())),
+            "ceil" if args.len() == 1 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.ceil())),
+            "min" if args.len() == 2 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.min(eval_const_f32_env(&args[1].value, env)?))),
+            "max" if args.len() == 2 => Ok(ConstVal::F32(eval_const_f32_env(&args[0].value, env)?.max(eval_const_f32_env(&args[1].value, env)?))),
+            _ => Err(Diagnostic::error(
+                "E_CONST_CALL",
+                format!("unsupported compile-time call '{}'", name),
+                Some(span.line),
+                Some(span.col),
+                None,
+            )),
+        },
+        other => Err(Diagnostic::error(
+            "E_CONST_EXPR",
+            "expected constant expression",
+            Some(other.span().line),
+            Some(other.span().col),
+            None,
+        )),
+    }
+}
+
+fn eval_const_i32_env(expr: &Expr, env: &ConstEnv) -> Result<i32, Diagnostic> {
+    eval_const_val(expr, env)?.as_i32().ok_or_else(|| {
+        Diagnostic::error(
+            "E_CONST_INT",
+            "expected constant integer",
+            Some(expr.span().line),
+            Some(expr.span().col),
+            None,
+        )
+    })
+}
+
+fn eval_const_f32_env(expr: &Expr, env: &ConstEnv) -> Result<f32, Diagnostic> {
+    eval_const_val(expr, env)?.as_f32().ok_or_else(|| {
+        Diagnostic::error(
+            "E_CONST_FLOAT",
+            "expected constant number",
+            Some(expr.span().line),
+            Some(expr.span().col),
+            None,
+        )
+    })
+}
+
+fn eval_const_vec3_env(expr: &Expr, env: &ConstEnv) -> Result<Vec3, Diagnostic> {
+    match eval_const_val(expr, env)? {
+        ConstVal::Vec3(v) => Ok(v),
+        _ => Err(Diagnostic::error(
+            "E_CONST_VEC3",
+            "expected constant vec3 `(x, y, z)`",
+            Some(expr.span().line),
+            Some(expr.span().col),
+            None,
+        )),
+    }
+}
+
+fn eval_const_str_env(expr: &Expr, env: &ConstEnv) -> Result<String, Diagnostic> {
+    match eval_const_val(expr, env)? {
+        ConstVal::Str(s) => Ok(s),
+        _ => Err(Diagnostic::error(
+            "E_CONST_STR",
+            "expected constant string",
+            Some(expr.span().line),
+            Some(expr.span().col),
+            None,
+        )),
+    }
+}
+
+fn arg_f32_env(
+    args: &[CallArg],
+    pos: usize,
+    name: Option<&str>,
+    span: Span,
+    env: &ConstEnv,
+) -> Result<f32, Diagnostic> {
+    opt_arg_f32_env(args, pos, name, env).ok_or_else(|| {
+        Diagnostic::error(
+            "E_MISSING_ARG",
+            "missing required numeric argument",
+            Some(span.line),
+            Some(span.col),
+            None,
+        )
+    })
+}
+
+fn opt_arg_f32_env(
+    args: &[CallArg],
+    pos: usize,
+    name: Option<&str>,
+    env: &ConstEnv,
+) -> Option<f32> {
+    if let Some(n) = name {
+        if let Some(a) = args.iter().find(|a| a.name.as_deref() == Some(n)) {
+            return eval_const_f32_env(&a.value, env).ok();
+        }
+    }
+    args.get(pos)
+        .filter(|a| a.name.is_none())
+        .and_then(|a| eval_const_f32_env(&a.value, env).ok())
+}
+
+fn bind_decl_params(
+    owner: &str,
+    params: &[DeclParam],
+    args: &[CallArg],
+    caller_env: &ConstEnv,
+    span: Span,
+) -> Result<(ConstEnv, String), Diagnostic> {
+    let mut bound = HashMap::new();
+    let mut key_parts = Vec::with_capacity(params.len());
+    let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
+
+    for (idx, p) in params.iter().enumerate() {
+        let arg_expr = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some(p.name.as_str()))
+            .map(|a| (&a.value, true))
+            .or_else(|| positional.get(idx).map(|a| (&a.value, true)))
+            .or_else(|| p.default.as_ref().map(|d| (d, false)));
+
+        let Some((expr, from_caller)) = arg_expr else {
+            return Err(Diagnostic::error(
+                "E_MISSING_PARAM",
+                format!("'{}' is missing required parameter '{}'", owner, p.name),
+                Some(span.line),
+                Some(span.col),
+                Some(format!("Pass `{}=...` when instantiating '{}'", p.name, owner)),
+            ));
+        };
+
+        let val = if from_caller {
+            eval_const_val(expr, caller_env)?
+        } else {
+            eval_const_val(expr, &bound)?
+        };
+        key_parts.push(format!("{}={}", p.name, val.key_part()));
+        bound.insert(p.name.clone(), val);
+    }
+
+    Ok((bound, key_parts.join(",")))
+}
+
+fn register_concrete_part(
+    name: &str,
+    span: Span,
+    mesh: GeomMesh,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let report = mesh.report(name);
+    if report.wt != "ok" && !mesh.is_plane {
+        errors.push(Diagnostic::error(
+            "E_GEOM_NOT_WATERTIGHT",
+            format!("part '{}' is not a watertight closed solid", name),
+            Some(span.line),
+            Some(span.col),
+            Some("Ensure all primitives are closed solids before exporting".to_string()),
+        ));
+    }
+    if report.vol <= 0.0 && !mesh.is_plane {
+        errors.push(Diagnostic::error(
+            "E_GEOM_ZERO_VOLUME",
+            format!("part '{}' has zero or degenerate volume", name),
+            Some(span.line),
+            Some(span.col),
+            Some("Use positive dimensions for box/cyl/sphere/cone".to_string()),
+        ));
+    }
+    let bb = mesh.aabb();
+    checked.part_aabbs.insert(name.to_string(), bb);
+    checked.parts.insert(name.to_string(), mesh);
+    checked.part_order.push(name.to_string());
+    checked.geometry_reports.push(report);
+}
+
+fn instantiate_part_template(
+    name: &str,
+    args: &[CallArg],
+    caller_env: &ConstEnv,
+    span: Span,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) -> Result<String, Diagnostic> {
+    let Some(tmpl) = checked.part_templates.get(name).cloned() else {
+        return Err(Diagnostic::error(
+            "E_UNKNOWN_PART",
+            format!("unknown parameterized part '{}'", name),
+            Some(span.line),
+            Some(span.col),
+            None,
+        ));
+    };
+    let (param_env, key) = bind_decl_params(name, &tmpl.params, args, caller_env, span)?;
+    let concrete_name = format!("{}__{:08x}", name, fnv1a_32_str(&key));
+    if checked.parts.contains_key(&concrete_name) {
+        return Ok(concrete_name);
+    }
+    let mesh = eval_pipe_stages_env(&tmpl.stages, &param_env, checked)?;
+    register_concrete_part(&concrete_name, tmpl.span, mesh, checked, errors);
+    Ok(concrete_name)
+}
+
+fn resolve_entity_prefab(
+    prefab_name: &str,
+    prefab_args: &[CallArg],
+    caller_env: &ConstEnv,
+    span: Span,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) -> Result<u32, Diagnostic> {
+    if prefab_args.is_empty() {
+        if let Some(&id) = checked.prefab_ids.get(prefab_name) {
+            return Ok(id);
+        }
+    }
+    if let Some(tmpl) = checked.prefab_templates.get(prefab_name).cloned() {
+        let (param_env, key) =
+            bind_decl_params(prefab_name, &tmpl.params, prefab_args, caller_env, span)?;
+        let concrete_name = format!("{}__{:08x}", prefab_name, fnv1a_32_str(&key));
+        if let Some(&id) = checked.prefab_ids.get(&concrete_name) {
+            return Ok(id);
+        }
+        let id = (checked.prefabs.len() + 1) as u32;
+        let cfg = eval_prefab_with_env(id, &concrete_name, &tmpl, &param_env, checked, errors)?;
+        checked.prefab_ids.insert(concrete_name, id);
+        checked.prefabs.push(cfg);
+        return Ok(id);
+    }
+    Err(Diagnostic::error(
+        "E_UNKNOWN_PREFAB",
+        format!("unknown prefab '{}'", prefab_name),
+        Some(span.line),
+        Some(span.col),
+        Some(format!("Define `prefab {} {{ ... }}` before referencing it", prefab_name)),
+    ))
+}
+
+fn add_entity_with_env(
+    e: &EntityDecl,
+    name_suffix: &str,
+    env: &ConstEnv,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let entity_name = format!("{}{}", e.name, name_suffix);
+    let prefab_id = match resolve_entity_prefab(
+        &e.prefab,
+        &e.prefab_args,
+        env,
+        e.span,
+        checked,
+        errors,
+    ) {
+        Ok(id) => id,
+        Err(d) => {
+            errors.push(d);
+            return;
+        }
+    };
+    let pos = match eval_const_vec3_env(&e.at, env) {
+        Ok(v) => v,
+        Err(d) => {
+            errors.push(d);
+            Vec3::ZERO
+        }
+    };
+    let rot = match &e.rot {
+        Some(r) => match eval_const_vec3_env(r, env) {
+            Ok(v) => v,
+            Err(d) => {
+                errors.push(d);
+                Vec3::ZERO
+            }
+        },
+        None => Vec3::ZERO,
+    };
+    let id = (checked.entities.len() + 1) as u32;
+    checked.entity_ids.insert(entity_name.clone(), id);
+    checked.entities.push(EntityConfig {
+        id,
+        name: entity_name,
+        prefab_id,
+        position: pos,
+        rotation_deg: rot,
+    });
+}
+
+fn expand_repeat_to_world(
+    r: &RepeatDecl,
+    env: &mut ConstEnv,
+    suffix: &str,
+    budget: &mut usize,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let start = match eval_const_i32_env(&r.start, env) {
+        Ok(v) => v,
+        Err(d) => {
+            errors.push(d);
+            return;
+        }
+    };
+    let end = match eval_const_i32_env(&r.end, env) {
+        Ok(v) => v,
+        Err(d) => {
+            errors.push(d);
+            return;
+        }
+    };
+    if end < start || (end - start) > 512 {
+        errors.push(Diagnostic::error(
+            "E_REPEAT_RANGE",
+            format!("invalid repeat range {}..{} (must satisfy 0 <= count <= 512)", start, end),
+            Some(r.span.line),
+            Some(r.span.col),
+            None,
+        ));
+        return;
+    }
+    let prev = env.get(&r.var).cloned();
+    for val in start..end {
+        env.insert(r.var.clone(), ConstVal::I32(val));
+        let next_suffix = format!("{}_{}", suffix, val);
+        for item in &r.items {
+            match item {
+                RepeatItem::Entity(e) => {
+                    if *budget == 0 {
+                        errors.push(Diagnostic::error(
+                            "E_REPEAT_LIMIT",
+                            "repeat block exceeded maximum of 512 generated entities",
+                            Some(e.span.line),
+                            Some(e.span.col),
+                            None,
+                        ));
+                        break;
+                    }
+                    *budget -= 1;
+                    add_entity_with_env(e, &next_suffix, env, checked, errors);
+                }
+                RepeatItem::Repeat(inner) => {
+                    expand_repeat_to_world(inner, env, &next_suffix, budget, checked, errors);
+                }
+            }
+        }
+    }
+    match prev {
+        Some(v) => {
+            env.insert(r.var.clone(), v);
+        }
+        None => {
+            env.remove(&r.var);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_repeat_items_to_group(
+    group_name: &str,
+    items: &[RepeatItem],
+    env: &mut ConstEnv,
+    suffix: &str,
+    budget: &mut usize,
+    out: &mut Vec<GroupEntityConfig>,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) {
+    for item in items {
+        match item {
+            RepeatItem::Entity(e) => {
+                if *budget == 0 {
+                    errors.push(Diagnostic::error(
+                        "E_REPEAT_LIMIT",
+                        format!("group '{}' exceeded maximum of 512 generated entities", group_name),
+                        Some(e.span.line),
+                        Some(e.span.col),
+                        None,
+                    ));
+                    return;
+                }
+                *budget -= 1;
+                let prefab_id = match resolve_entity_prefab(
+                    &e.prefab,
+                    &e.prefab_args,
+                    env,
+                    e.span,
+                    checked,
+                    errors,
+                ) {
+                    Ok(id) => id,
+                    Err(d) => {
+                        errors.push(d);
+                        continue;
+                    }
+                };
+                let pos = match eval_const_vec3_env(&e.at, env) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        errors.push(d);
+                        Vec3::ZERO
+                    }
+                };
+                let rot = match &e.rot {
+                    Some(r) => match eval_const_vec3_env(r, env) {
+                        Ok(v) => v,
+                        Err(d) => {
+                            errors.push(d);
+                            Vec3::ZERO
+                        }
+                    },
+                    None => Vec3::ZERO,
+                };
+                out.push(GroupEntityConfig {
+                    name: format!("{}{}", e.name, suffix),
+                    prefab_id,
+                    position: pos,
+                    rotation_deg: rot,
+                });
+            }
+            RepeatItem::Repeat(r) => {
+                let start = match eval_const_i32_env(&r.start, env) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        errors.push(d);
+                        continue;
+                    }
+                };
+                let end = match eval_const_i32_env(&r.end, env) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        errors.push(d);
+                        continue;
+                    }
+                };
+                if end < start || (end - start) > 512 {
+                    errors.push(Diagnostic::error(
+                        "E_REPEAT_RANGE",
+                        format!("invalid repeat range {}..{} (must satisfy 0 <= count <= 512)", start, end),
+                        Some(r.span.line),
+                        Some(r.span.col),
+                        None,
+                    ));
+                    continue;
+                }
+                let prev = env.get(&r.var).cloned();
+                for val in start..end {
+                    env.insert(r.var.clone(), ConstVal::I32(val));
+                    let next_suffix = format!("{}_{}", suffix, val);
+                    expand_repeat_items_to_group(
+                        group_name,
+                        &r.items,
+                        env,
+                        &next_suffix,
+                        budget,
+                        out,
+                        checked,
+                        errors,
+                    );
+                }
+                match prev {
+                    Some(v) => {
+                        env.insert(r.var.clone(), v);
+                    }
+                    None => {
+                        env.remove(&r.var);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn eval_hud_block(h: &HudDecl, checked: &mut CheckedProgram, errors: &mut Vec<Diagnostic>) {
+    let empty_env = HashMap::new();
+    for w in &h.widgets {
+        let Some(&slot_idx) = checked.state_index.get(&w.field) else {
+            errors.push(Diagnostic::error(
+                "E_UNKNOWN_STATE_FIELD",
+                format!("hud widget '{}' references unknown state field '{}'", w.kind, w.field),
+                Some(w.span.line),
+                Some(w.span.col),
+                Some(format!("Declare `{}` inside `state {{ ... }}`", w.field)),
+            ));
+            continue;
+        };
+        // Ensure referenced field is always exported in HUD snapshots
+        checked.state_slots[slot_idx].hud = true;
+
+        let mut label = w
+            .field
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut ch = s.chars();
+                match ch.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut color = match w.kind.as_str() {
+            "bar" => [0.22, 0.74, 0.97],
+            "banner" => [0.06, 0.73, 0.51],
+            _ => [0.95, 0.97, 1.0],
+        };
+        let mut max_val = 100.0f32;
+        let mut when_eq: Option<String> = None;
+        let mut unless_eq: Option<String> = None;
+
+        for (pk, pv, pspan) in &w.props {
+            match pk.as_str() {
+                "label" => match eval_const_str_env(pv, &empty_env) {
+                    Ok(s) => label = s,
+                    Err(d) => errors.push(d),
+                },
+                "max" => match eval_const_f32_env(pv, &empty_env) {
+                    Ok(v) if v > 0.0 => max_val = v,
+                    Ok(_) => errors.push(Diagnostic::error(
+                        "E_HUD_PROP",
+                        "hud bar `max` must be > 0",
+                        Some(pspan.line),
+                        Some(pspan.col),
+                        None,
+                    )),
+                    Err(d) => errors.push(d),
+                },
+                "color" => {
+                    if let Ok(hex) = eval_const_str_env(pv, &empty_env) {
+                        match parse_hex_color(&hex) {
+                            Ok(c) => color = c,
+                            Err(msg) => errors.push(Diagnostic::error(
+                                "E_BAD_COLOR",
+                                msg,
+                                Some(pspan.line),
+                                Some(pspan.col),
+                                Some("Use hex format \"#rrggbb\"".to_string()),
+                            )),
+                        }
+                    } else if let Ok(v) = eval_const_vec3_env(pv, &empty_env) {
+                        color = v.to_array();
+                    }
+                }
+                "when" => match eval_const_str_env(pv, &empty_env) {
+                    Ok(s) => when_eq = Some(s),
+                    Err(d) => errors.push(d),
+                },
+                "unless" => match eval_const_str_env(pv, &empty_env) {
+                    Ok(s) => unless_eq = Some(s),
+                    Err(d) => errors.push(d),
+                },
+                other => errors.push(Diagnostic::error(
+                    "E_HUD_PROP",
+                    format!("unknown hud property '{}'", other),
+                    Some(pspan.line),
+                    Some(pspan.col),
+                    Some("Valid hud properties: label, max, color, when, unless".to_string()),
+                )),
+            }
+        }
+
+        let kind = match w.kind.as_str() {
+            "bar" => HudWidgetKind::Bar { max: max_val },
+            "text" => HudWidgetKind::Text,
+            "table" => HudWidgetKind::Table,
+            "banner" => HudWidgetKind::Banner { when_eq, unless_eq },
+            other => {
+                errors.push(Diagnostic::error(
+                    "E_HUD_WIDGET",
+                    format!("unknown hud widget kind '{}'", other),
+                    Some(w.span.line),
+                    Some(w.span.col),
+                    Some("Valid hud widgets: bar, text, table, banner".to_string()),
+                ));
+                continue;
+            }
+        };
+
+        checked.hud_widgets.push(HudWidgetConfig {
+            field: w.field.clone(),
+            label,
+            color,
+            kind,
+        });
+    }
+}
+
+fn eval_pipe_stages_env(
     stages: &[PipeCall],
-    existing_parts: &HashMap<String, GeomMesh>,
+    env: &ConstEnv,
+    checked: &CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     if stages.is_empty() {
         return Err(Diagnostic::error("E_EMPTY_PART", "part has no geometry expression", None, None, None));
     }
-    let mut mesh = eval_primitive(&stages[0], existing_parts)?;
+    let mut mesh = eval_primitive_env(&stages[0], env, checked)?;
     for stage in &stages[1..] {
-        apply_pipe_op(&mut mesh, stage, existing_parts)?;
+        apply_pipe_op_env(&mut mesh, stage, env, checked)?;
     }
     Ok(mesh)
 }
 
-fn eval_primitive(
+fn eval_primitive_env(
     call: &PipeCall,
-    existing_parts: &HashMap<String, GeomMesh>,
+    env: &ConstEnv,
+    checked: &CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     match call.name.as_str() {
         "box" => {
-            let w = arg_f32(&call.args, 0, None, call.span)?;
-            let h = arg_f32(&call.args, 1, None, call.span)?;
-            let d = arg_f32(&call.args, 2, None, call.span)?;
+            let w = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let d = arg_f32_env(&call.args, 2, None, call.span, env)?;
             Ok(GeomMesh::make_box(w, h, d))
         }
         "cyl" => {
-            let r = arg_f32(&call.args, 0, None, call.span)?;
-            let h = arg_f32(&call.args, 1, None, call.span)?;
-            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(24.0) as u32;
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(24.0) as u32;
             Ok(GeomMesh::make_cylinder(r, h, segs))
         }
         "sphere" => {
-            let r = arg_f32(&call.args, 0, None, call.span)?;
-            let segs = opt_arg_f32(&call.args, 1, Some("segs")).unwrap_or(24.0) as u32;
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 1, Some("segs"), env).unwrap_or(24.0) as u32;
             Ok(GeomMesh::make_sphere(r, segs))
         }
         "cone" => {
-            let r = arg_f32(&call.args, 0, None, call.span)?;
-            let h = arg_f32(&call.args, 1, None, call.span)?;
-            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(24.0) as u32;
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(24.0) as u32;
             Ok(GeomMesh::make_cone(r, h, segs))
         }
         "plane" => {
-            let w = arg_f32(&call.args, 0, None, call.span)?;
-            let d = arg_f32(&call.args, 1, None, call.span)?;
+            let w = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let d = arg_f32_env(&call.args, 1, None, call.span, env)?;
             Ok(GeomMesh::make_plane(w, d))
         }
         "torus" => {
-            let major_r = arg_f32(&call.args, 0, Some("major"), call.span)?;
-            let minor_r = arg_f32(&call.args, 1, Some("minor"), call.span)?;
-            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(24.0) as u32;
-            let tube_segs = opt_arg_f32(&call.args, 3, Some("tube_segs")).unwrap_or(14.0) as u32;
+            let major_r = arg_f32_env(&call.args, 0, Some("major"), call.span, env)?;
+            let minor_r = arg_f32_env(&call.args, 1, Some("minor"), call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(24.0) as u32;
+            let tube_segs = opt_arg_f32_env(&call.args, 3, Some("tube_segs"), env).unwrap_or(14.0) as u32;
             Ok(GeomMesh::make_torus(major_r, minor_r, segs, tube_segs))
         }
         "extrude" => {
@@ -815,7 +1511,7 @@ fn eval_primitive(
                 Diagnostic::error("E_GEOM_ARG", "extrude([(x,z), ...], height) requires a 2D point list", Some(call.span.line), Some(call.span.col), None)
             })?;
             let pts = eval_const_vec2_list(&pts_arg.value)?;
-            let h = arg_f32(&call.args, 1, Some("height"), call.span)?;
+            let h = arg_f32_env(&call.args, 1, Some("height"), call.span, env)?;
             Ok(GeomMesh::make_extrude(&pts, h))
         }
         "revolve" => {
@@ -823,7 +1519,7 @@ fn eval_primitive(
                 Diagnostic::error("E_GEOM_ARG", "revolve([(r,y), ...], segs=24) requires a 2D profile list", Some(call.span.line), Some(call.span.col), None)
             })?;
             let pts = eval_const_vec2_list(&pts_arg.value)?;
-            let segs = opt_arg_f32(&call.args, 1, Some("segs")).unwrap_or(24.0) as u32;
+            let segs = opt_arg_f32_env(&call.args, 1, Some("segs"), env).unwrap_or(24.0) as u32;
             Ok(GeomMesh::make_revolve(&pts, segs))
         }
         "tube" => {
@@ -831,13 +1527,16 @@ fn eval_primitive(
                 Diagnostic::error("E_GEOM_ARG", "tube([(x,y,z), ...], radius, segs=12) requires a 3D point list", Some(call.span.line), Some(call.span.col), None)
             })?;
             let pts = eval_const_vec3_list(&pts_arg.value)?;
-            let radius = arg_f32(&call.args, 1, Some("radius"), call.span)?;
-            let segs = opt_arg_f32(&call.args, 2, Some("segs")).unwrap_or(12.0) as u32;
+            let radius = arg_f32_env(&call.args, 1, Some("radius"), call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(12.0) as u32;
             Ok(GeomMesh::make_tube(&pts, radius, segs))
         }
         other => {
-            if let Some(m) = existing_parts.get(other) {
+            if let Some(m) = checked.parts.get(other) {
                 Ok(m.clone())
+            } else if let Some(tmpl) = checked.part_templates.get(other) {
+                let (param_env, _) = bind_decl_params(other, &tmpl.params, &call.args, env, call.span)?;
+                eval_pipe_stages_env(&tmpl.stages, &param_env, checked)
             } else {
                 Err(Diagnostic::error(
                     "E_UNKNOWN_PRIM",
@@ -851,29 +1550,38 @@ fn eval_primitive(
     }
 }
 
-fn eval_mesh_expr(
+fn eval_mesh_expr_env(
     expr: &Expr,
-    existing_parts: &HashMap<String, GeomMesh>,
+    env: &ConstEnv,
+    checked: &CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     match expr {
-        Expr::Pipe { stages, .. } => eval_pipe_stages(stages, existing_parts),
-        Expr::Call { name, args, span } => eval_primitive(
+        Expr::Pipe { stages, .. } => eval_pipe_stages_env(stages, env, checked),
+        Expr::Call { name, args, span } => eval_primitive_env(
             &PipeCall {
                 name: name.clone(),
                 args: args.clone(),
                 span: *span,
             },
-            existing_parts,
+            env,
+            checked,
         ),
-        Expr::Ident(name, span) => existing_parts.get(name).cloned().ok_or_else(|| {
-            Diagnostic::error(
-                "E_UNKNOWN_PART",
-                format!("unknown part '{}'", name),
-                Some(span.line),
-                Some(span.col),
-                None,
-            )
-        }),
+        Expr::Ident(name, span) => {
+            if let Some(m) = checked.parts.get(name) {
+                Ok(m.clone())
+            } else if let Some(tmpl) = checked.part_templates.get(name) {
+                let (param_env, _) = bind_decl_params(name, &tmpl.params, &[], env, *span)?;
+                eval_pipe_stages_env(&tmpl.stages, &param_env, checked)
+            } else {
+                Err(Diagnostic::error(
+                    "E_UNKNOWN_PART",
+                    format!("unknown part '{}'", name),
+                    Some(span.line),
+                    Some(span.col),
+                    None,
+                ))
+            }
+        }
         other => Err(Diagnostic::error(
             "E_BAD_GEOM_ARG",
             "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/part)",
@@ -884,28 +1592,29 @@ fn eval_mesh_expr(
     }
 }
 
-fn apply_pipe_op(
+fn apply_pipe_op_env(
     mesh: &mut GeomMesh,
     op: &PipeCall,
-    existing_parts: &HashMap<String, GeomMesh>,
+    env: &ConstEnv,
+    checked: &CheckedProgram,
 ) -> Result<(), Diagnostic> {
     match op.name.as_str() {
         "at" => {
-            let x = arg_f32(&op.args, 0, None, op.span)?;
-            let y = arg_f32(&op.args, 1, None, op.span)?;
-            let z = arg_f32(&op.args, 2, None, op.span)?;
+            let x = arg_f32_env(&op.args, 0, None, op.span, env)?;
+            let y = arg_f32_env(&op.args, 1, None, op.span, env)?;
+            let z = arg_f32_env(&op.args, 2, None, op.span, env)?;
             mesh.translate(x, y, z);
         }
         "rot" => {
-            let rx = arg_f32(&op.args, 0, None, op.span)?;
-            let ry = arg_f32(&op.args, 1, None, op.span)?;
-            let rz = arg_f32(&op.args, 2, None, op.span)?;
+            let rx = arg_f32_env(&op.args, 0, None, op.span, env)?;
+            let ry = arg_f32_env(&op.args, 1, None, op.span, env)?;
+            let rz = arg_f32_env(&op.args, 2, None, op.span, env)?;
             mesh.rotate_deg(rx, ry, rz);
         }
         "scale" => {
-            let sx = arg_f32(&op.args, 0, None, op.span)?;
-            let sy = opt_arg_f32(&op.args, 1, None).unwrap_or(sx);
-            let sz = opt_arg_f32(&op.args, 2, None).unwrap_or(sx);
+            let sx = arg_f32_env(&op.args, 0, None, op.span, env)?;
+            let sy = opt_arg_f32_env(&op.args, 1, None, env).unwrap_or(sx);
+            let sz = opt_arg_f32_env(&op.args, 2, None, env).unwrap_or(sx);
             mesh.scale(sx, sy, sz);
         }
         "bevel" => {
@@ -913,29 +1622,29 @@ fn apply_pipe_op(
                 Some(Expr::Ident(s, _)) => s.as_str(),
                 _ => "all",
             };
-            let r = arg_f32(&op.args, 1, Some("r"), op.span).unwrap_or(0.05);
-            let segs = opt_arg_f32(&op.args, 2, Some("segs")).unwrap_or(4.0) as u32;
+            let r = arg_f32_env(&op.args, 1, Some("r"), op.span, env).unwrap_or(0.05);
+            let segs = opt_arg_f32_env(&op.args, 2, Some("segs"), env).unwrap_or(4.0) as u32;
             mesh.bevel(mode, r, segs);
         }
         "add" | "join" => {
             let first = op.args.first().ok_or_else(|| {
                 Diagnostic::error("E_PIPE_ARG", format!("{}() requires a part argument", op.name), Some(op.span.line), Some(op.span.col), None)
             })?;
-            let other = eval_mesh_expr(&first.value, existing_parts)?;
+            let other = eval_mesh_expr_env(&first.value, env, checked)?;
             mesh.merge_with(&other, &op.name);
         }
         "cut" => {
             let first = op.args.first().ok_or_else(|| {
                 Diagnostic::error("E_PIPE_ARG", "cut() requires a tool part argument", Some(op.span.line), Some(op.span.col), None)
             })?;
-            let tool = eval_mesh_expr(&first.value, existing_parts)?;
+            let tool = eval_mesh_expr_env(&first.value, env, checked)?;
             mesh.csg_subtract(&tool);
         }
         "intersect" => {
             let first = op.args.first().ok_or_else(|| {
                 Diagnostic::error("E_PIPE_ARG", "intersect() requires a tool part argument", Some(op.span.line), Some(op.span.col), None)
             })?;
-            let tool = eval_mesh_expr(&first.value, existing_parts)?;
+            let tool = eval_mesh_expr_env(&first.value, env, checked)?;
             mesh.csg_intersect(&tool);
         }
         "mirror" => {
@@ -946,12 +1655,12 @@ fn apply_pipe_op(
             mesh.mirror(axis);
         }
         "array" => {
-            let n = arg_f32(&op.args, 0, None, op.span)? as u32;
+            let n = arg_f32_env(&op.args, 0, None, op.span, env)? as u32;
             let step = op
                 .args
                 .iter()
                 .find(|a| a.name.as_deref() == Some("step"))
-                .map(|a| eval_const_vec3(&a.value))
+                .map(|a| eval_const_vec3_env(&a.value, env))
                 .transpose()?
                 .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
             mesh.array(n, step.to_array());
@@ -964,43 +1673,43 @@ fn apply_pipe_op(
             };
             if let Some(first) = op.args.first() {
                 if first.name.is_none() {
-                    if let Expr::Str(hex, sp) = &first.value {
-                        mat.color = parse_hex_color(hex).map_err(|msg| {
-                            Diagnostic::error("E_BAD_COLOR", msg, Some(sp.line), Some(sp.col), Some("Use hex format \"#rrggbb\"".to_string()))
+                    if let Ok(hex) = eval_const_str_env(&first.value, env) {
+                        mat.color = parse_hex_color(&hex).map_err(|msg| {
+                            Diagnostic::error("E_BAD_COLOR", msg, Some(first.span.line), Some(first.span.col), Some("Use hex format \"#rrggbb\"".to_string()))
                         })?;
-                    } else if let Ok(v) = eval_const_vec3(&first.value) {
+                    } else if let Ok(v) = eval_const_vec3_env(&first.value, env) {
                         mat.color = v.to_array();
                     }
                 }
             }
-            if let Some(v) = opt_arg_f32(&op.args, 99, Some("metallic")) {
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("metallic"), env) {
                 mat.metallic = v;
             }
-            if let Some(v) = opt_arg_f32(&op.args, 99, Some("roughness")) {
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("roughness"), env) {
                 mat.roughness = v;
             }
-            if let Some(v) = opt_arg_f32(&op.args, 99, Some("emissive")) {
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("emissive"), env) {
                 mat.emissive = v;
             }
-            if let Some(v) = opt_arg_f32(&op.args, 99, Some("opacity")) {
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("opacity"), env) {
                 mat.opacity = v;
             }
             if let Some(p_arg) = op.args.iter().find(|a| a.name.as_deref() == Some("pattern")) {
-                let name = match &p_arg.value {
-                    Expr::Str(s, _) | Expr::Ident(s, _) => s.as_str(),
-                    _ => "",
-                };
-                mat.pattern = SurfacePattern::parse(name).ok_or_else(|| {
+                let pname = eval_const_str_env(&p_arg.value, env).unwrap_or_else(|_| match &p_arg.value {
+                    Expr::Ident(s, _) => s.clone(),
+                    _ => String::new(),
+                });
+                mat.pattern = SurfacePattern::parse(&pname).ok_or_else(|| {
                     Diagnostic::error(
                         "E_BAD_PATTERN",
-                        format!("unknown surface pattern '{}'", name),
+                        format!("unknown surface pattern '{}'", pname),
                         Some(p_arg.span.line),
                         Some(p_arg.span.col),
                         Some("Valid patterns: solid, asphalt, grid, windows, metal, carbon, checker, concrete, hex".to_string()),
                     )
                 })?;
             }
-            if let Some(v) = opt_arg_f32(&op.args, 99, Some("scale")) {
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("scale"), env) {
                 mat.pattern_scale = v.max(0.05);
             }
             mesh.apply_material(mat);
@@ -1018,15 +1727,19 @@ fn apply_pipe_op(
     Ok(())
 }
 
-fn eval_prefab(
+fn eval_prefab_with_env(
     id: u32,
+    concrete_name: &str,
     pf: &PrefabDecl,
+    env: &ConstEnv,
     checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
 ) -> Result<PrefabConfig, Diagnostic> {
     let mut part_name = String::new();
     let mut body = BodyKind::Static;
     let mut collider = ColliderKind::Auto;
     let mut trigger = false;
+    let mut destructible = false;
     let mut friction = 0.7;
     let mut restitution = 0.1;
     let mut linear_damping = 0.05;
@@ -1035,9 +1748,13 @@ fn eval_prefab(
 
     for (k, v, span) in &pf.props {
         match k.as_str() {
-            "mesh" => {
-                if let PropValue::Expr(Expr::Ident(n, _)) = v {
-                    if !checked.parts.contains_key(n) {
+            "mesh" => match v {
+                PropValue::Expr(Expr::Ident(n, _)) => {
+                    if checked.parts.contains_key(n) {
+                        part_name = n.clone();
+                    } else if checked.part_templates.contains_key(n) {
+                        part_name = instantiate_part_template(n, &[], env, *span, checked, errors)?;
+                    } else {
                         return Err(Diagnostic::error(
                             "E_UNKNOWN_PART",
                             format!("prefab '{}' references unknown part '{}'", pf.name, n),
@@ -1046,15 +1763,26 @@ fn eval_prefab(
                             Some(format!("Define `part {} = ...` before prefab '{}'", n, pf.name)),
                         ));
                     }
-                    part_name = n.clone();
                 }
-            }
+                PropValue::Call { name, args } => {
+                    part_name = instantiate_part_template(name, args, env, *span, checked, errors)?;
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E_PREFAB_MESH",
+                        "prefab `mesh:` must be a part name or parameterized part call",
+                        Some(span.line),
+                        Some(span.col),
+                        None,
+                    ));
+                }
+            },
             "body" => match v {
                 PropValue::Expr(Expr::Ident(s, _)) if s == "static" => body = BodyKind::Static,
                 PropValue::Expr(Expr::Ident(s, _)) if s == "kinematic" => body = BodyKind::Kinematic,
                 PropValue::Expr(Expr::Ident(s, _)) if s == "decorative" => body = BodyKind::Decorative,
                 PropValue::Call { name, args } if name == "dynamic" => {
-                    let mass = opt_arg_f32(args, 0, Some("mass")).unwrap_or(10.0);
+                    let mass = opt_arg_f32_env(args, 0, Some("mass"), env).unwrap_or(10.0);
                     if mass <= 0.0 {
                         return Err(Diagnostic::error(
                             "E_BAD_MASS",
@@ -1098,28 +1826,33 @@ fn eval_prefab(
                 }
             }
             "trigger" => {
-                if let PropValue::Expr(Expr::Bool(b, _)) = v {
-                    trigger = *b;
+                if let PropValue::Expr(e) = v {
+                    trigger = eval_const_val(e, env)?.as_bool().unwrap_or(false);
+                }
+            }
+            "destructible" => {
+                if let PropValue::Expr(e) = v {
+                    destructible = eval_const_val(e, env)?.as_bool().unwrap_or(false);
                 }
             }
             "friction" => {
                 if let PropValue::Expr(e) = v {
-                    friction = eval_const_f32(e)?;
+                    friction = eval_const_f32_env(e, env)?;
                 }
             }
             "restitution" => {
                 if let PropValue::Expr(e) = v {
-                    restitution = eval_const_f32(e)?;
+                    restitution = eval_const_f32_env(e, env)?;
                 }
             }
             "linear_damping" => {
                 if let PropValue::Expr(e) = v {
-                    linear_damping = eval_const_f32(e)?;
+                    linear_damping = eval_const_f32_env(e, env)?;
                 }
             }
             "angular_damping" => {
                 if let PropValue::Expr(e) = v {
-                    angular_damping = eval_const_f32(e)?;
+                    angular_damping = eval_const_f32_env(e, env)?;
                 }
             }
             "tags" => {
@@ -1145,6 +1878,11 @@ fn eval_prefab(
         }
     }
 
+    if destructible && !tags.iter().any(|t| t == "destructible") {
+        checked.intern_string("destructible");
+        tags.push("destructible".to_string());
+    }
+
     if part_name.is_empty() {
         return Err(Diagnostic::error(
             "E_PREFAB_NO_MESH",
@@ -1157,11 +1895,12 @@ fn eval_prefab(
 
     Ok(PrefabConfig {
         id,
-        name: pf.name.clone(),
+        name: concrete_name.to_string(),
         part_name,
         body,
         collider,
         trigger,
+        destructible,
         friction,
         restitution,
         linear_damping,
@@ -2055,6 +2794,9 @@ fn check_expr(
                 "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "despawn" => Ok(TypeExpr::Unit),
                 "spawn" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
                 "raycast" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Hit))),
+                "explode" => Ok(TypeExpr::I32),
+                "count_in_radius" => Ok(TypeExpr::I32),
+                "find_in_radius" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
                 "has_tag" => Ok(TypeExpr::Bool),
                 "f32" => {
                     if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {
@@ -2203,19 +2945,4 @@ fn eval_const_vec3(expr: &Expr) -> Result<Vec3, Diagnostic> {
         Expr::Vec3(x, y, z, _) => Ok(Vec3::new(eval_const_f32(x)?, eval_const_f32(y)?, eval_const_f32(z)?)),
         other => Err(Diagnostic::error("E_CONST_VEC3", "expected constant vec3 `(x, y, z)`", Some(other.span().line), Some(other.span().col), None)),
     }
-}
-
-fn arg_f32(args: &[CallArg], pos: usize, name: Option<&str>, span: Span) -> Result<f32, Diagnostic> {
-    opt_arg_f32(args, pos, name).ok_or_else(|| {
-        Diagnostic::error("E_MISSING_ARG", "missing required numeric argument", Some(span.line), Some(span.col), None)
-    })
-}
-
-fn opt_arg_f32(args: &[CallArg], pos: usize, name: Option<&str>) -> Option<f32> {
-    if let Some(n) = name {
-        if let Some(a) = args.iter().find(|a| a.name.as_deref() == Some(n)) {
-            return eval_const_f32(&a.value).ok();
-        }
-    }
-    args.get(pos).filter(|a| a.name.is_none()).and_then(|a| eval_const_f32(&a.value).ok())
 }

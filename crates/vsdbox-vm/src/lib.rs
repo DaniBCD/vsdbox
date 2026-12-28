@@ -31,6 +31,9 @@ pub trait HostWorld: Send + 'static {
     fn has_tag(&self, entity_id: u32, tag_str_id: i32) -> bool;
     fn rand_f32(&mut self) -> f32;
     fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit>;
+    fn explode(&mut self, center: Vec3, radius: f32, force: f32) -> i32;
+    fn count_in_radius(&self, center: Vec3, radius: f32, tag_str_id: i32) -> i32;
+    fn find_in_radius(&self, center: Vec3, radius: f32, tag_str_id: i32) -> u32;
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +291,63 @@ impl<H: HostWorld> SandboxVm<H> {
             .func_wrap("env", "host_atan2", |y: f32, x: f32| -> f32 {
                 libm::atan2f(y, x)
             })
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_explode",
+                |mut caller: Caller<'_, VmState<H>>,
+                 cx: f32,
+                 cy: f32,
+                 cz: f32,
+                 radius: f32,
+                 force: f32|
+                 -> i32 {
+                    caller
+                        .data_mut()
+                        .host
+                        .explode(Vec3::new(cx, cy, cz), radius, force)
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_count_in_radius",
+                |caller: Caller<'_, VmState<H>>,
+                 cx: f32,
+                 cy: f32,
+                 cz: f32,
+                 radius: f32,
+                 tag_id: i32|
+                 -> i32 {
+                    caller
+                        .data()
+                        .host
+                        .count_in_radius(Vec3::new(cx, cy, cz), radius, tag_id)
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_find_in_radius",
+                |caller: Caller<'_, VmState<H>>,
+                 cx: f32,
+                 cy: f32,
+                 cz: f32,
+                 radius: f32,
+                 tag_id: i32|
+                 -> i32 {
+                    caller
+                        .data()
+                        .host
+                        .find_in_radius(Vec3::new(cx, cy, cz), radius, tag_id) as i32
+                },
+            )
             .map_err(|e| VmError::Compile(e.to_string()))?;
 
         let mut store = Store::new(

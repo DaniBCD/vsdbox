@@ -769,6 +769,198 @@ scenario jump_directly_to_level_2 {
     );
 }
 
+#[test]
+fn parameterized_parts_prefabs_and_repeat_groups() {
+    let src = r##"
+world {
+    title: "Param & Repeat Arena"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-40..40, -10..40, -40..40]
+    sky: "day"
+    seed: 42
+    fuel_per_tick: 50000
+}
+
+part ground_mesh = box(30, 1, 30) | mat("#2e4053")
+part crate_mesh(col: color, h: f32) = box(1.0, h, 1.0) | mat(col)
+
+prefab ground {
+    mesh: ground_mesh
+    body: static
+    collider: box
+}
+
+prefab crate(col: color, h: f32) {
+    mesh: crate_mesh(col, h)
+    body: static
+    collider: box
+    tags: ["crate"]
+}
+
+entity floor: ground at (0, -0.5, 0)
+
+// Top-level nested repeat with parameterized prefab calls
+repeat x in 0..3 {
+    repeat z in 0..2 {
+        entity : crate("#ff6b6b", 1.0) at (x * 2.0, 0.5, z * 2.0)
+    }
+}
+
+// Group using repeat + distinct color/height specialization
+group wave_a {
+    repeat i in 0..4 {
+        entity : crate("#22c55e", 1.5) at (i * 2.0 - 3.0, 0.75, -6.0)
+    }
+}
+
+state {
+    @hud initial_crates: i32 = 0
+    @hud wave_crates: i32 = 0
+    @hud after_unload: i32 = 0
+}
+
+on_init {
+    state.initial_crates = count_in_radius((2.0, 0.5, 1.0), 4.5, "crate")
+    load_group(wave_a)
+    state.wave_crates = count_in_radius((0.0, 0.75, -6.0), 4.5, "crate")
+    unload_group(wave_a)
+    state.after_unload = count_in_radius((0.0, 0.75, -6.0), 4.5, "crate")
+}
+
+scenario check_counts {
+    seed: 42
+    ticks: 10
+    expect: [
+        always => state.initial_crates == 6 && state.wave_crates == 4 && state.after_unload == 0
+    ]
+}
+"##;
+
+    let game = vsdbox_dsl::compile_source(src, Some("param_repeat.vsd")).expect("compile");
+    // Monomorphization deduplicates identical (col, h) pairs:
+    // ground_mesh + crate_mesh("#ff6b6b", 1.0) + crate_mesh("#22c55e", 1.5) = 3 concrete parts
+    assert_eq!(game.parts.len(), 3, "expected 3 deduplicated parts, got {:?}", game.parts.keys().collect::<Vec<_>>());
+    // Floor + 3*2 top-level crates = 7 static entities
+    assert_eq!(game.entities.len(), 7);
+    assert_eq!(game.groups.len(), 1);
+    assert_eq!(game.groups[0].entities.len(), 4);
+
+    let rep = verify_game(&game, 0);
+    assert_eq!(rep.verdict, "PASS", "verify failed: {:?}", rep);
+}
+
+#[test]
+fn destructible_blocks_explode_and_radius_queries() {
+    let src = r##"
+world {
+    title: "Demolition Lab"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-40..40, -10..40, -40..40]
+    sky: "day"
+    seed: 42
+    fuel_per_tick: 50000
+}
+
+part floor_mesh = box(30, 1, 30) | mat("#334155")
+part brick_mesh = box(1.0, 1.0, 1.0) | mat("#d97706")
+part pillar_mesh = box(1.0, 3.0, 1.0) | mat("#38bdf8")
+part barrel_mesh = box(0.8, 0.8, 0.8) | mat("#ef4444")
+
+prefab floor_p {
+    mesh: floor_mesh
+    body: static
+    collider: box
+}
+
+prefab brick {
+    mesh: brick_mesh
+    body: static
+    collider: box
+    destructible: true
+    tags: ["wall"]
+}
+
+prefab pillar {
+    mesh: pillar_mesh
+    body: static
+    collider: box
+    tags: ["backstop"]
+}
+
+prefab barrel {
+    mesh: barrel_mesh
+    body: dynamic(mass=2.0)
+    collider: box
+    tags: ["barrel"]
+}
+
+entity ground: floor_p at (0, -0.5, 0)
+// Wall of 5 destructible bricks along X at z = 0
+repeat i in -2..3 {
+    entity : brick at (i * 1.1, 0.5, 0.0)
+}
+// Indestructible pillar directly behind center brick at z = -4
+entity back_pillar: pillar at (0.0, 1.5, -4.0)
+// Dynamic barrel near blast zone to verify radial impulse
+entity dyn_barrel: barrel at (0.0, 0.5, 1.4)
+
+state {
+    @hud wall_before: i32 = 0
+    @hud found_before: bool = false
+    @hud hit_wall_before: bool = false
+    @hud destroyed_count: i32 = 0
+    @hud wall_after: i32 = 0
+    @hud hit_pillar_after: bool = false
+    @hud barrel_moved: bool = false
+    detonated: bool = false
+}
+
+on_tick(dt) {
+    if !state.detonated {
+        state.detonated = true
+        state.wall_before = count_in_radius((0.0, 0.5, 0.0), 1.6, "wall")
+        if let e = find_in_radius((0.0, 0.5, 0.0), 1.6, "wall") {
+            state.found_before = has_tag(e, "destructible")
+        }
+        // Ray along -Z right in front of the wall; must hit wall first
+        if let h2 = raycast((0.0, 0.5, 0.9), (0.0, 0.0, -1.0), 20.0) {
+            state.hit_wall_before = has_tag(h2.entity, "wall")
+        }
+
+        // Detonate right at center brick with radius 1.6 -> destroys center + 2 neighbors (3 bricks)
+        state.destroyed_count = explode((0.0, 0.5, 0.0), 1.6, 18.0)
+        state.wall_after = count_in_radius((0.0, 0.5, 0.0), 1.6, "wall")
+
+        // Immediately cast the exact same ray: center brick collider is gone, so ray reaches back_pillar!
+        if let h3 = raycast((0.0, 0.5, 0.9), (0.0, 0.0, -1.0), 20.0) {
+            state.hit_pillar_after = has_tag(h3.entity, "backstop")
+        }
+    }
+    let bp = pos(dyn_barrel)
+    if bp.z > 1.7 || bp.y > 0.7 {
+        state.barrel_moved = true
+    }
+}
+
+scenario blast_carves_crater {
+    seed: 42
+    ticks: 30
+    expect: [
+        within 30 => state.wall_before == 3 && state.found_before && state.hit_wall_before && state.destroyed_count == 3 && state.wall_after == 0 && state.hit_pillar_after && state.barrel_moved
+    ]
+}
+"##;
+
+    let game = vsdbox_dsl::compile_source(src, Some("demolition.vsd")).expect("compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "verify failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+
 
 
 
