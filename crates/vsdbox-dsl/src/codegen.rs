@@ -30,7 +30,10 @@ const IMP_COS: u32 = 17;
 const IMP_ATAN2: u32 = 18;
 const IMP_LOAD_GROUP: u32 = 19;
 const IMP_UNLOAD_GROUP: u32 = 20;
-const NUM_IMPORTS: u32 = 21;
+const IMP_EXPLODE: u32 = 21;
+const IMP_COUNT_IN_RADIUS: u32 = 22;
+const IMP_FIND_IN_RADIUS: u32 = 23;
+const NUM_IMPORTS: u32 = 24;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -937,6 +940,27 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_UNLOAD_GROUP));
                         Ok(TypeExpr::Unit)
                     }
+                    "explode" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_as_f32(&args[1].value)?;
+                        self.emit_as_f32(&args[2].value)?;
+                        self.insns.push(Instruction::Call(IMP_EXPLODE));
+                        Ok(TypeExpr::I32)
+                    }
+                    "count_in_radius" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_as_f32(&args[1].value)?;
+                        self.emit_expr(&args[2].value)?;
+                        self.insns.push(Instruction::Call(IMP_COUNT_IN_RADIUS));
+                        Ok(TypeExpr::I32)
+                    }
+                    "find_in_radius" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_as_f32(&args[1].value)?;
+                        self.emit_expr(&args[2].value)?;
+                        self.insns.push(Instruction::Call(IMP_FIND_IN_RADIUS));
+                        Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity)))
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1695,6 +1719,9 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_atan2", &[ValType::F32, ValType::F32], &[ValType::F32]),
         ("host_load_group", &[ValType::I32], &[]),
         ("host_unload_group", &[ValType::I32], &[]),
+        ("host_explode", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[ValType::I32]),
+        ("host_count_in_radius", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[ValType::I32]),
+        ("host_find_in_radius", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[ValType::I32]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);

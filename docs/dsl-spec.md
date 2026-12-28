@@ -117,26 +117,39 @@ Cada `part` evaluado reporta automáticamente en JSON:
 - `gap_warnings`: aviso si dos sub-partes en un `join` o prefab casi se tocan (`0 < gap < 0.02 m`) sin estar unidas (detecta piezas flotantes).
 - `collider_fit`: error si el collider elegido degenera (volumen <= 0 o escala inválida).
 
-### 4.3 `prefab` y `entity` — Física, Colliders e Instancias
+### 4.3 `prefab`, `entity`, `repeat` y `group` — Física, Colliders, Parametrización e Instancias
+
+Tanto `part` como `prefab` aceptan parámetros estáticos (`i32`, `f32`, `bool`, `str`, `color`, `vec3`) que se monomorfizan y deduplican en Capa 1 con coste cero en runtime. Además, `repeat i in a..b { ... }` permite generar cuadrículas, plataformas o muros declarativamente (en nivel superior o dentro de un `group`):
 
 ```vsd
-prefab crate {
-  mesh: crate_part
-  body: dynamic(mass=25.0)         // static | dynamic(mass=...) | kinematic | decorative
+part brick_mesh(col: color) = box(1.0, 1.0, 1.0) | mat(col, roughness=0.7)
+
+prefab brick(col: color) {
+  mesh: brick_mesh(col)
+  body: static                     // static | dynamic(mass=...) | kinematic | decorative
   collider: box                    // auto | box | sphere | capsule | convex | trimesh
+  destructible: true               // destruible por explode() con eliminación real de collider
   friction: 0.7
   restitution: 0.1
-  linear_damping: 0.05
-  angular_damping: 0.1
-  tags: ["movable", "crate"]
-  fields: { hp: i32 = 100 }
+  tags: ["wall"]
 }
 
-entity box_1: crate at (4, 1.5, -8) rot (0, 15, 0)
+entity box_1: brick("#d97706") at (4, 1.5, -8) rot (0, 15, 0)
+
+repeat i in -3..4 {
+  entity : brick("#e07a5f") at (i * 1.1, 0.5, 0)
+}
+
+group level_2 {
+  repeat x in 0..4 {
+    entity : brick("#38bdf8") at (x * 2.0, 0.5, -6)
+  }
+}
 ```
 
 - **Decoración (`body: decorative`):** entidad puramente visual y opaca sin collider físico (coste cero en Rapier3D; sigue soportando `pos`, `rot`, `set_pos`, `set_rot`, `spawn`, `despawn` y `has_tag`).
 - **Zonas sensoras (`trigger: true`):** no genera respuesta de colisión física, pero dispara `on_trigger(zone, other)`.
+- **Bloques destruibles (`destructible: true`):** añade automáticamente la etiqueta `"destructible"` y permite que `explode(center, radius, force)` elimine tanto la entidad como su collider real en Rapier3D de inmediato.
 
 ### 4.4 `joint` — Articulaciones y Vehículos
 
@@ -181,23 +194,31 @@ camera overview {
   fov: 55
 }
 ```
-Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales y bloom.
+Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales, bloom y el HUD unificado (desactivable con `--no-hud`).
 
 ---
 
-## 5. Estado y Lógica Reactiva
+## 5. Estado, HUD Unificado y Lógica Reactiva
 
-### 5.1 `state` — Estado global observable
+### 5.1 `state` y `hud` — Estado global observable y marcador unificado
 
 ```vsd
 state {
   @hud score: i32 = 0
-  @hud time_left: f32 = 60.0
+  @hud hp: i32 = 100
+  @hud scorecard: list<i32, 9> = []
   @hud status: str = "playing"     // "playing" | "won" | "lost"
   gravity_flipped: bool = false
 }
+
+hud {
+  bar hp label="Salud" max=100 color="#22c55e"
+  text score label="Puntos" color="#38bdf8"
+  table scorecard label="Tarjeta"
+  banner status label="VICTORIA" when="won" color="#f59e0b"
+}
 ```
-El atributo `@hud` muestra automáticamente el valor en el HUD mínimo del cliente Desktop y lo incluye en la telemetría JSON del simulador.
+El bloque opcional `hud { ... }` (widgets `bar`, `text`, `table`, `banner`) se dibuja de forma idéntica tanto en el cliente de escritorio Bevy (`vsdbox play`) como sobre los PNGs headless (`vsdbox render`, salvo `--no-hud`). Si se omite `hud { ... }`, ambos renderizadores generan automáticamente un panel con todos los campos marcados `@hud`.
 
 ### 5.2 Eventos del ciclo de vida
 
@@ -230,7 +251,7 @@ Declaradas como `hazards: list<entity, 16> = []` (con `T` en `i32|f32|bool|str|e
 
 **API estándar de host (`std`):**
 - Física y transformaciones: `pos(e)`, `vel(e)`, `rot(e)` (Euler XYZ en grados), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, f)`, `apply_impulse(e, imp)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- Escena y raycasting: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>` (donde `Hit` expone `h.entity`, `h.dist`, `h.point`, `h.normal`).
+- Escena, grupos, destrucción y consultas espaciales: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>` (`h.entity`, `h.dist`, `h.point`, `h.normal`), `explode(center, radius, force) -> i32` (elimina bloques `destructible: true` y aplica impulso radial a cuerpos dinámicos), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
 - Matemáticas deterministas (`libm`) y casts: `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp(x, lo, hi)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32() -> f32`, `rand_range(a, b) -> f32`.
 
 ---

@@ -71,6 +71,9 @@ enum Commands {
         /// Image height in pixels
         #[arg(long, default_value_t = 450)]
         height: u32,
+        /// Disable the unified HUD overlay in the rendered PNG
+        #[arg(long)]
+        no_hud: bool,
         /// Emit JSON report with separate compile/sim/draw/encode timings
         #[arg(long)]
         json: bool,
@@ -136,8 +139,9 @@ fn main() -> ExitCode {
             out,
             width,
             height,
+            no_hud,
             json,
-        } => run_render(file, cam, at, scenario, out, width, height, json),
+        } => run_render(file, cam, at, scenario, out, width, height, no_hud, json),
         Commands::Pack {
             file,
             out,
@@ -358,6 +362,7 @@ fn run_render(
     out: PathBuf,
     width: u32,
     height: u32,
+    no_hud: bool,
     json: bool,
 ) -> ExitCode {
     let fname = file.display().to_string();
@@ -404,7 +409,11 @@ fn run_render(
     let sim_ms = t_sim.elapsed().as_millis() as u64;
 
     let cam_cfg = resolve_camera(&game, cam.as_deref());
-    let opts = RenderOptions { width, height };
+    let opts = RenderOptions {
+        width,
+        height,
+        show_hud: !no_hud,
+    };
     let timings =
         match vsdbox_render::render_snapshot_to_png_timed(&game, &snap, &cam_cfg, opts, &out) {
             Ok(t) => t,

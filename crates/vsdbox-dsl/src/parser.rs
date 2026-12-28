@@ -139,6 +139,8 @@ impl Parser {
             "prefab" => Ok(TopItem::Prefab(self.parse_prefab()?)),
             "entity" => Ok(TopItem::Entity(self.parse_entity()?)),
             "group" => Ok(TopItem::Group(self.parse_group()?)),
+            "repeat" => Ok(TopItem::Repeat(self.parse_repeat()?)),
+            "hud" => Ok(TopItem::Hud(self.parse_hud()?)),
             "joint" => Ok(TopItem::Joint(self.parse_joint()?)),
             "player" => Ok(TopItem::Player(self.parse_player()?)),
             "camera" => Ok(TopItem::Camera(self.parse_camera()?)),
@@ -185,12 +187,49 @@ impl Parser {
         Ok(WorldDecl { span, props })
     }
 
+    fn parse_decl_params(&mut self) -> Result<Vec<DeclParam>, Diagnostic> {
+        let mut params = Vec::new();
+        if !self.eat(&TokenKind::LParen) {
+            return Ok(params);
+        }
+        while !self.check(&TokenKind::RParen) && !self.is_eof() {
+            let (name, span) = self.expect_ident("parameter name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let default = if self.eat(&TokenKind::Eq) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            params.push(DeclParam {
+                name,
+                ty,
+                default,
+                span,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(params)
+    }
+
     fn parse_part(&mut self) -> Result<PartDecl, Diagnostic> {
         let span = self.expect_kw("part")?;
         let (name, _) = self.expect_ident("part name")?;
+        let params = self.parse_decl_params()?;
         self.expect(&TokenKind::Eq, "'='")?;
         let stages = self.parse_pipe_stages()?;
-        Ok(PartDecl { name, stages, span })
+        Ok(PartDecl {
+            name,
+            params,
+            stages,
+            span,
+        })
     }
 
     fn parse_pipe_stages(&mut self) -> Result<Vec<PipeCall>, Diagnostic> {
@@ -238,15 +277,32 @@ impl Parser {
     fn parse_prefab(&mut self) -> Result<PrefabDecl, Diagnostic> {
         let span = self.expect_kw("prefab")?;
         let (name, _) = self.expect_ident("prefab name")?;
+        let params = self.parse_decl_params()?;
         let props = self.parse_prop_block()?;
-        Ok(PrefabDecl { name, props, span })
+        Ok(PrefabDecl {
+            name,
+            params,
+            props,
+            span,
+        })
     }
 
     fn parse_entity(&mut self) -> Result<EntityDecl, Diagnostic> {
         let span = self.expect_kw("entity")?;
-        let (name, _) = self.expect_ident("entity name")?;
+        let name = if self.check(&TokenKind::Colon) {
+            "_".to_string()
+        } else {
+            self.expect_ident("entity name")?.0
+        };
         self.expect(&TokenKind::Colon, "':'")?;
         let (prefab, _) = self.expect_ident("prefab name")?;
+        let prefab_args = if self.eat(&TokenKind::LParen) {
+            let args = self.parse_call_args()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            args
+        } else {
+            Vec::new()
+        };
         self.expect_kw("at")?;
         let at = self.parse_expr()?;
         let rot = if self.eat_kw("rot") {
@@ -257,6 +313,7 @@ impl Parser {
         Ok(EntityDecl {
             name,
             prefab,
+            prefab_args,
             at,
             rot,
             span,
@@ -585,18 +642,88 @@ impl Parser {
         Ok(EventDecl { kind, body, span })
     }
 
-    fn parse_group(&mut self) -> Result<GroupDecl, Diagnostic> {
-        let span = self.expect_kw("group")?;
-        let (name, _) = self.expect_ident("group name")?;
+    fn parse_repeat_item(&mut self) -> Result<RepeatItem, Diagnostic> {
+        if self.check_kw("repeat") {
+            Ok(RepeatItem::Repeat(self.parse_repeat()?))
+        } else {
+            Ok(RepeatItem::Entity(self.parse_entity()?))
+        }
+    }
+
+    fn parse_repeat(&mut self) -> Result<RepeatDecl, Diagnostic> {
+        let span = self.expect_kw("repeat")?;
+        let (var, _) = self.expect_ident("repeat loop variable")?;
+        self.expect_kw("in")?;
+        let start = self.parse_expr()?;
+        self.expect(&TokenKind::DotDot, "'..'")?;
+        let end = self.parse_expr()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
-        let mut entities = Vec::new();
+        let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
-            entities.push(self.parse_entity()?);
+            items.push(self.parse_repeat_item()?);
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semi);
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(GroupDecl { name, entities, span })
+        Ok(RepeatDecl {
+            var,
+            start,
+            end,
+            items,
+            span,
+        })
+    }
+
+    fn parse_group(&mut self) -> Result<GroupDecl, Diagnostic> {
+        let span = self.expect_kw("group")?;
+        let (name, _) = self.expect_ident("group name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut items = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            items.push(self.parse_repeat_item()?);
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semi);
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(GroupDecl { name, items, span })
+    }
+
+    fn parse_hud(&mut self) -> Result<HudDecl, Diagnostic> {
+        let span = self.expect_kw("hud")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut widgets = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            let (kind, wspan) = self.expect_ident("hud widget kind (bar, text, table, banner)")?;
+            let (field, _) = self.expect_ident("state field name")?;
+            let mut props = Vec::new();
+            while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+                if self.eat(&TokenKind::Comma) || self.eat(&TokenKind::Semi) {
+                    continue;
+                }
+                let is_prop = matches!(&self.peek().kind, TokenKind::Ident(_))
+                    && matches!(
+                        self.peek_next().map(|t| &t.kind),
+                        Some(TokenKind::Eq | TokenKind::Colon)
+                    );
+                if !is_prop {
+                    break;
+                }
+                let (pk, pspan) = self.expect_ident("hud property name")?;
+                if !self.eat(&TokenKind::Eq) {
+                    self.expect(&TokenKind::Colon, "'=' or ':'")?;
+                }
+                let pv = self.parse_expr()?;
+                props.push((pk, pv, pspan));
+            }
+            widgets.push(HudWidgetDecl {
+                kind,
+                field,
+                props,
+                span: wspan,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(HudDecl { widgets, span })
     }
 
     fn parse_scenario(&mut self) -> Result<ScenarioDecl, Diagnostic> {

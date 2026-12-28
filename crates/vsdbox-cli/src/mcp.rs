@@ -94,7 +94,8 @@ pub fn run_mcp_stdio() -> io::Result<()> {
                                     "at": { "type": "integer", "description": "Tick to simulate to (default 0)" },
                                     "out": { "type": "string", "description": "Output PNG file path" },
                                     "width": { "type": "integer", "description": "Width in pixels (default 800)" },
-                                    "height": { "type": "integer", "description": "Height in pixels (default 450)" }
+                                    "height": { "type": "integer", "description": "Height in pixels (default 450)" },
+                                    "no_hud": { "type": "boolean", "description": "Disable unified HUD overlay in the output PNG (default false)" }
                                 },
                                 "required": ["out"]
                             }
@@ -226,6 +227,7 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
             let at = args.get("at").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(450) as u32;
+            let no_hud = args.get("no_hud").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let t_compile = Instant::now();
             let compiled = match compile_from_args(args) {
@@ -250,7 +252,11 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
                 &game,
                 &snap,
                 &cam_cfg,
-                RenderOptions { width, height },
+                RenderOptions {
+                    width,
+                    height,
+                    show_hud: !no_hud,
+                },
                 Path::new(out_str),
             ) {
                 Ok(timings) => json!({

@@ -75,6 +75,7 @@ struct SimEntityMeta {
     is_trigger: bool,
     is_dynamic: bool,
     is_player: bool,
+    destructible: bool,
     tags: HashSet<i32>,
 }
 
@@ -193,6 +194,7 @@ impl RapierHostWorld {
                         is_trigger: false,
                         is_dynamic: true,
                         is_player: true,
+                        destructible: false,
                         tags: HashSet::new(),
                     },
                 );
@@ -347,6 +349,7 @@ impl RapierHostWorld {
                 is_trigger: prefab.trigger,
                 is_dynamic,
                 is_player: false,
+                destructible: prefab.destructible,
                 tags,
             },
         );
@@ -874,6 +877,144 @@ impl HostWorld for RapierHostWorld {
             point: from_rapier_vec(pt),
             normal: from_rapier_vec(inter.normal),
         })
+    }
+
+    fn explode(&mut self, center: AbiVec3, radius: f32, force: f32) -> i32 {
+        if !radius.is_finite() || radius <= 0.0 {
+            return 0;
+        }
+        let c = to_rapier_vec(center);
+        let mut to_destroy: Vec<u32> = Vec::new();
+        let mut impulses: Vec<(RigidBodyHandle, Vector)> = Vec::new();
+
+        for (&eid, meta) in &self.entities {
+            let Some(rb) = self.rigid_body_set.get(meta.body_handle) else {
+                continue;
+            };
+            let pos = rb.translation();
+            let dist = if let Some(col) = self.collider_set.get(meta.collider_handle) {
+                col.shape().distance_to_point(col.position(), c, true)
+            } else {
+                (pos - c).length()
+            };
+            if !dist.is_finite() || dist > radius {
+                continue;
+            }
+            if meta.destructible {
+                to_destroy.push(eid);
+            } else if meta.is_dynamic && force.is_finite() && force != 0.0 {
+                let delta = pos - c;
+                let dlen = delta.length();
+                let dir = if dlen > 1e-4 {
+                    let mut v = delta / dlen;
+                    // Add a subtle upward lift so grounded bodies react crisply to explosions
+                    v.y = (v.y + 0.35).min(1.0);
+                    let nlen = v.length();
+                    if nlen > 1e-4 { v / nlen } else { Vector::Y }
+                } else {
+                    Vector::Y
+                };
+                let falloff = (1.0 - (dist / radius).clamp(0.0, 1.0)).max(0.15);
+                impulses.push((meta.body_handle, dir * (force * falloff)));
+            }
+        }
+
+        let destroyed = to_destroy.len() as i32;
+        for eid in to_destroy {
+            self.despawn_now(eid);
+        }
+        for (bh, imp) in impulses {
+            if let Some(rb) = self.rigid_body_set.get_mut(bh) {
+                RigidBody::apply_impulse(rb, imp, true);
+            }
+        }
+        destroyed
+    }
+
+    fn count_in_radius(&self, center: AbiVec3, radius: f32, tag_str_id: i32) -> i32 {
+        if !radius.is_finite() || radius <= 0.0 {
+            return 0;
+        }
+        let c = to_rapier_vec(center);
+        let any_tag = tag_str_id == 0 || self.game.string_by_id(tag_str_id).is_empty();
+        let mut count = 0i32;
+
+        for meta in self.entities.values() {
+            if !any_tag && !meta.tags.contains(&tag_str_id) {
+                continue;
+            }
+            let dist = if let Some(col) = self.collider_set.get(meta.collider_handle) {
+                col.shape().distance_to_point(col.position(), c, true)
+            } else if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                (rb.translation() - c).length()
+            } else {
+                continue;
+            };
+            if dist.is_finite() && dist <= radius {
+                count += 1;
+            }
+        }
+
+        for dec in self.decorative_entities.values() {
+            if !any_tag && !dec.tags.contains(&tag_str_id) {
+                continue;
+            }
+            let dist = (to_rapier_vec(dec.position) - c).length();
+            if dist.is_finite() && dist <= radius {
+                count += 1;
+            }
+        }
+
+        count
+    }
+
+    fn find_in_radius(&self, center: AbiVec3, radius: f32, tag_str_id: i32) -> u32 {
+        if !radius.is_finite() || radius <= 0.0 {
+            return 0;
+        }
+        let c = to_rapier_vec(center);
+        let any_tag = tag_str_id == 0 || self.game.string_by_id(tag_str_id).is_empty();
+        let mut best: Option<(f32, u32)> = None;
+
+        for (&eid, meta) in &self.entities {
+            if !any_tag && !meta.tags.contains(&tag_str_id) {
+                continue;
+            }
+            let dist = if let Some(col) = self.collider_set.get(meta.collider_handle) {
+                col.shape().distance_to_point(col.position(), c, true)
+            } else if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                (rb.translation() - c).length()
+            } else {
+                continue;
+            };
+            if dist.is_finite() && dist <= radius {
+                let better = match best {
+                    None => true,
+                    Some((bd, beid)) => dist < bd || (dist == bd && eid < beid),
+                };
+                if better {
+                    best = Some((dist, eid));
+                }
+            }
+        }
+
+        for (&eid, dec) in &self.decorative_entities {
+            if !any_tag && !dec.tags.contains(&tag_str_id) {
+                continue;
+            }
+            let dist = (to_rapier_vec(dec.position) - c).length();
+            if dist.is_finite() && dist <= radius {
+                let better = match best {
+                    None => true,
+                    Some((bd, beid)) => dist < bd || (dist == bd && eid < beid),
+                };
+                if better {
+                    best = Some((dist, eid));
+                }
+            }
+        }
+
+        best.map(|(_, eid)| eid).unwrap_or(0)
     }
 }
 

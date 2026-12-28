@@ -15,27 +15,42 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            asset: vsdbox-linux-x86_64
-            bin: vsdbox
+            asset: vsdbox-linux-x86_64.tar.gz
+            archive: tar.gz
+            cli_bin: vsdbox
+            client_bin: vsdbox-client
           - os: macos-latest
-            asset: vsdbox-macos-aarch64
-            bin: vsdbox
+            asset: vsdbox-macos-aarch64.tar.gz
+            archive: tar.gz
+            cli_bin: vsdbox
+            client_bin: vsdbox-client
           - os: windows-latest
-            asset: vsdbox-windows-x86_64.exe
-            bin: vsdbox.exe
+            asset: vsdbox-windows-x86_64.zip
+            archive: zip
+            cli_bin: vsdbox.exe
+            client_bin: vsdbox-client.exe
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --bin vsdbox
-      - name: Stage release asset
+      - name: Install Linux X11 dev libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev pkg-config
+      - name: Build CLI and Desktop Launcher release binaries
+        run: cargo build --release --bin vsdbox --bin vsdbox-client
+      - name: Package release bundle
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          mkdir -p dist stage
+          cp "target/release/${{ matrix.cli_bin }}" "stage/${{ matrix.cli_bin }}"
+          cp "target/release/${{ matrix.client_bin }}" "stage/${{ matrix.client_bin }}"
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            tar -czf "dist/${{ matrix.asset }}" -C stage "${{ matrix.cli_bin }}" "${{ matrix.client_bin }}"
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'dist/${{ matrix.asset }}' -Force"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

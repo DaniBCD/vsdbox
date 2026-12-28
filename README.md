@@ -4,18 +4,18 @@
 
 Inspirado en la filosofía de verificación por contratos de **Rattle** (Anthropic) y el bucle ultrarrápido de modelado + checks geométricos de **`Bndrwe/bob`**, `vsdbox` cierra el hueco entre los agentes de código y los motores de videojuegos 3D:
 
-- **Un único DSL unificado (`.vsd` v0.2)** que cabe en ~1.500 tokens (`vsdbox spec`): geometría 3D procedural (*pipe-DSL* con CSG exacto `cut`/`intersect`, `torus`, `extrude`, `revolve`, `tube`), multi-material PBR con 9 texturas procedurales, `body: decorative`, `player { mesh }`, luces puntuales (`light`), matemáticas deterministas (`libm`), `raycast()`, listas acotadas (`list<T, N>`) y contratos `requires`/`ensures`/`invariant`.
+- **Un único DSL unificado (`.vsd` v0.2)** que cabe en ~1.600 tokens (`vsdbox spec`): geometría 3D procedural (*pipe-DSL* con CSG exacto `cut`/`intersect`, `torus`, `extrude`, `revolve`, `tube`), `part`/`prefab` parametrizados, bucles declarativos `repeat` y `group`, bloques destruibles (`destructible: true` + `explode()` / `count_in_radius()` / `find_in_radius()`), multi-material PBR con 9 texturas procedurales, `body: decorative`, `player { mesh }`, luces puntuales (`light`), HUD declarativo unificado (`hud { bar/text/table/banner }`), matemáticas deterministas (`libm`), `raycast()`, listas acotadas (`list<T, N>`) y contratos `requires`/`ensures`/`invariant`.
 - **Verificación en 2 capas + Inspección visual sin GPU:**
   1. *Compilación estática (`vsdbox check`):* `< 1–8 ms` — tipado estricto, pureza en invariantes, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos (`WT`, `vol`, `bbox`, `gap`) y exportación GLB 2.0 multi-material.
   2. *Simulación headless determinista (`vsdbox verify`):* **167x–500x tiempo real** (hasta **30.000 ticks/s**) en **Rapier3D (`enhanced-determinism`) + Wasmtime**, validando contratos, `scenario` y `fuzz` con hash de estado bit a bit.
-  3. *Renders headless en CPU (`vsdbox render`):* PNG 800×450 con sombras direccionales PCF, luces puntuales, reflejos Fresnel, texturas triplanares PBR y *bloom* emisivo **sin GPU/Vulkan/X11**.
+  3. *Renders headless en CPU (`vsdbox render`):* PNG 800×450 con sombras direccionales PCF, luces puntuales, reflejos Fresnel, texturas triplanares PBR, *bloom* emisivo y el **mismo HUD unificado** (`--no-hud` opcional) **sin GPU/Vulkan/X11**.
 - **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + certificado de verificación e integridad, jugables directamente sin compilador.
-- **Desktop Launcher & Player nativo en Bevy 0.20 (`vsdbox play`):** biblioteca persistente de juegos y mods (`~/.vsdbox/library.json`), creación de nuevos mods, verificación/empaquetado in-app, menú de pausa, apuntado FPS y *hot-reload* (`--watch`).
-- **Dev/Agent-first:** instalador de una línea, servidor **MCP** (`vsdbox mcp`) y `skills/vsdbox/SKILL.md`.
+- **Desktop Launcher & Player nativo en Bevy 0.20 (`vsdbox play`):** instalado en un paso junto a la CLI, con **portadas 3D reales** renderizadas y cacheadas en `~/.vsdbox/thumbs/`, biblioteca persistente de juegos y mods (`~/.vsdbox/library.json`), creación de nuevos mundos, verificación/empaquetado in-app, HUD unificado, menú de pausa, apuntado FPS y *hot-reload* (`--watch`).
+- **Dev/Agent-first:** instalador de una línea (instala `vsdbox` + `vsdbox-client` juntos), servidor **MCP** (`vsdbox mcp`) y `skills/vsdbox/SKILL.md`.
 
 ---
 
-## Instalación rápida (1 línea)
+## Instalación rápida (1 paso — CLI + Desktop Launcher)
 
 **Linux / macOS:**
 ```sh
@@ -27,13 +27,13 @@ curl -fsSL https://raw.githubusercontent.com/DaniBCD/vsdbox/main/tools/install.s
 irm https://raw.githubusercontent.com/DaniBCD/vsdbox/main/tools/install.ps1 | iex
 ```
 
-El instalador descarga el binario precompilado (o compila con `cargo` como fallback), instala `skills/vsdbox/SKILL.md` para agentes externos e imprime la configuración JSON de MCP lista para copiar.
+El instalador descarga e instala **ambos binarios juntos (`vsdbox` + `vsdbox-client`)** desde GitHub Releases (o compila con `cargo` como fallback), instala `skills/vsdbox/SKILL.md` para agentes externos e imprime la configuración JSON de MCP. Tras instalar, basta ejecutar `vsdbox play` para abrir el Launcher.
 
 ---
 
 ## Cliente Desktop Launcher y Biblioteca de Mods
 
-`vsdbox-client` es una aplicación de escritorio nativa (Bevy 0.20) que incluye una **biblioteca persistente de juegos y mods**, verificación/empaquetado integrado y reproductor 3D con *hot-reload*.
+`vsdbox-client` es una aplicación de escritorio nativa (Bevy 0.20) que incluye una **biblioteca persistente de juegos y mods**, portadas 3D reales generadas automáticamente, verificación/empaquetado integrado y reproductor 3D con *hot-reload*.
 
 ### Requisitos (si compilas desde código fuente en Linux)
 En Ubuntu/Debian, instala las librerías de desarrollo de X11 antes de compilar `vsdbox-client`:
@@ -43,7 +43,12 @@ sudo apt-get install -y libx11-dev pkg-config
 
 ### Cómo arrancar el Launcher
 
-**Desde el binario instalado (o tras compilar en release):**
+**Desde el instalador oficial (1 paso):**
+```bash
+vsdbox play
+```
+
+**Tras compilar desde código fuente en release:**
 ```bash
 # Compilar ambos binarios (CLI + Launcher Desktop)
 cargo build --release --bin vsdbox --bin vsdbox-client
@@ -78,7 +83,7 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 > Al abrir un archivo directamente desde CLI, también se añade automáticamente a tu biblioteca.
 
 ### Qué puedes hacer dentro del Launcher
-- **Diseño limpio orientado a jugadores:** barra lateral de navegación (`My Library`, `+ Add Game`, `+ Create World`), banner destacado del juego seleccionado y cuadrícula visual de tarjetas con portadas temáticas y botón **Play** directo.
+- **Diseño limpio orientado a jugadores con portadas 3D reales:** barra lateral de navegación (`My Library`, `+ Add Game`, `+ Create World`), banner destacado del juego seleccionado y cuadrícula visual de tarjetas con vistas previas 3D reales cacheadas en `~/.vsdbox/thumbs/` y botón **Play** directo.
 - **Biblioteca persistente:** se guarda automáticamente en `~/.vsdbox/library.json` (Windows: `%USERPROFILE%\.vsdbox\library.json`). La primera vez auto-descubre los ejemplos de `examples/` y tus mundos en `~/.vsdbox/mods/`.
 - **`+ Add Game`:** añade juegos detectados automáticamente en un clic, escanea `examples/` o indica la ruta a un `.vsd`, `.vsdpkg` o carpeta.
 - **`+ Create World`:** crea un nuevo mundo 3D jugable dándole solo un nombre y lo añade listo para jugar.

@@ -13,7 +13,9 @@ vsdbox-abi = { workspace = true }
 vsdbox-geom = { workspace = true }
 vsdbox-dsl = { workspace = true }
 vsdbox-sim = { workspace = true }
+vsdbox-render = { workspace = true }
 bevy = { workspace = true }
 clap = { workspace = true }
+png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

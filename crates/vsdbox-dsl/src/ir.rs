@@ -55,6 +55,8 @@ pub struct PrefabConfig {
     pub body: BodyKind,
     pub collider: ColliderKind,
     pub trigger: bool,
+    #[serde(default)]
+    pub destructible: bool,
     pub friction: f32,
     pub restitution: f32,
     pub linear_damping: f32,
@@ -250,6 +252,27 @@ pub struct FuzzConfig {
     pub expects: Vec<ExpectKind>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HudWidgetKind {
+    Bar { max: f32 },
+    Text,
+    Table,
+    Banner {
+        #[serde(default)]
+        when_eq: Option<String>,
+        #[serde(default)]
+        unless_eq: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudWidgetConfig {
+    pub field: String,
+    pub label: String,
+    pub color: [f32; 3],
+    pub kind: HudWidgetKind,
+}
+
 /// Complete Layer-1 compiled output ready for `vsdbox-sim` + `vsdbox-vm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledGame {
@@ -263,6 +286,8 @@ pub struct CompiledGame {
     pub entities: Vec<EntityConfig>,
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
+    #[serde(default)]
+    pub hud_widgets: Vec<HudWidgetConfig>,
     pub joints: Vec<WheelJointConfig>,
     pub player: Option<PlayerConfig>,
     pub cameras: Vec<CameraConfig>,

@@ -1,3 +1,5 @@
+pub mod hud;
+
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
@@ -9,6 +11,7 @@ use vsdbox_sim::SceneSnapshot;
 pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
+    pub show_hud: bool,
 }
 
 impl Default for RenderOptions {
@@ -16,6 +19,7 @@ impl Default for RenderOptions {
         Self {
             width: 800,
             height: 450,
+            show_hud: true,
         }
     }
 }
@@ -549,6 +553,9 @@ pub fn render_snapshot_rgba(
             rgba.push(aces_to_u8(c[2] * vig));
             rgba.push(255);
         }
+    }
+    if opts.show_hud {
+        hud::draw_hud_overlay(&mut rgba, w, h, game, snapshot);
     }
     rgba
 }
