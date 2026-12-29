@@ -34,6 +34,8 @@ pub trait HostWorld: Send + 'static {
     fn explode(&mut self, center: Vec3, radius: f32, force: f32) -> i32;
     fn count_in_radius(&self, center: Vec3, radius: f32, tag_str_id: i32) -> i32;
     fn find_in_radius(&self, center: Vec3, radius: f32, tag_str_id: i32) -> u32;
+    fn vfx(&mut self, kind_str_id: i32, pos: Vec3, color_str_id: i32, scale: f32);
+    fn camera_shake(&mut self, intensity: f32, duration: f32);
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +348,35 @@ impl<H: HostWorld> SandboxVm<H> {
                         .data()
                         .host
                         .find_in_radius(Vec3::new(cx, cy, cz), radius, tag_id) as i32
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_vfx",
+                |mut caller: Caller<'_, VmState<H>>,
+                 kind_id: i32,
+                 x: f32,
+                 y: f32,
+                 z: f32,
+                 color_id: i32,
+                 scale: f32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .vfx(kind_id, Vec3::new(x, y, z), color_id, scale);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_camera_shake",
+                |mut caller: Caller<'_, VmState<H>>, intensity: f32, duration: f32| {
+                    caller.data_mut().host.camera_shake(intensity, duration);
                 },
             )
             .map_err(|e| VmError::Compile(e.to_string()))?;

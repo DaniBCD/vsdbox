@@ -30,13 +30,14 @@ world {
 ```
 
 ## 2. Geometry (`part`, pipe-DSL)
-3D Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`.  
+3D Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `terrain(w,d,seed=42,amp=2.5,freq=0.08,segs=24)` (watertight procedural heightfield; `collider: auto` uses exact `trimesh`), `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`.  
 2D XY Primitives (watertight): `rect(w,h,depth=0.4)`, `circle(r,segs=24,depth=0.4)`, `capsule2d(r,h,segs=16,depth=0.4)`, `poly([(x,y),...], depth=0.4)`.  
-Pipe ops (`|`): `at(x,y,z)`, `layer(z)` (2D depth layer = `at(0,0,z)`), `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)` / `join(p)` (preserves per-subpart materials), `cut(p)` / `intersect(p)` (exact watertight CSG), `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)`.  
-Patterns: `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`.  
+Pipe ops (`|`): `at(x,y,z)`, `layer(z)` (2D depth layer = `at(0,0,z)`), `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)` / `join(p)` (preserves per-subpart materials), `cut(p)` / `intersect(p)` (exact watertight CSG), `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `smooth(angle=60.0)` / `flat()` (auto-smooth crease angle; default `42°`), `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, clearcoat=0.0, pattern="solid", scale=1.0)`.  
+Patterns (15, with procedural Normal + Roughness/Metallic maps): `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`, `"brick"`, `"wood"`, `"grass"`, `"water"`, `"sand"`, `"marble"`.  
 Parameterized parts (`i32|f32|bool|str|color|vec3`) are monomorphized and deduplicated at compile time:
 ```vsd
-part ship = extrude([(0,-1.5),(1,0.8),(-1,0.8)], 0.3) | mat("#cbd5e1", metallic=0.85, pattern="carbon")
+part hills = terrain(48, 48, seed=17, amp=2.1, freq=0.07, segs=24) | smooth(68) | mat("#3b7c46", pattern="grass")
+part ship = extrude([(0,-1.5),(1,0.8),(-1,0.8)], 0.3) | mat("#cbd5e1", metallic=0.85, clearcoat=1.0, pattern="carbon")
   | add(cyl(0.2, 0.4) | at(0, 0, 1.0) | mat("#22d3ee", emissive=1.4))
 part crate_mesh(col: color, h: f32) = box(1.0, h, 1.0) | mat(col)
 part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
@@ -114,7 +115,8 @@ List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if fu
 
 ## 5. Host Stdlib
 - Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- World & Destruction: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius & pushes dynamic bodies), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
+- World & Destruction: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
+- Visual VFX & Game Feel (purely visual, never affects physics or `state_hash`): `vfx(kind, at[, color[, scale]])` (`kind`: `"explosion"|"sparks"|"smoke"|"ring"|"hit"|"dust"`), `camera_shake(intensity[, duration])`.
 - Math/RNG (deterministic `libm`): `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32()`, `rand_range(a, b)`.
 
 ## 6. Contracts, Scenarios & Fuzzing

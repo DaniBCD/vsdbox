@@ -98,6 +98,7 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 **Primitivas v0.2:**
 - 3D básicas: `box(w, h, d)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
 - 3D avanzadas (sólidos *watertight*):
+  - `terrain(w, d, seed=42, amp=2.5, freq=0.08, segs=24)` — terreno procedural orgánico cerrado (*watertight* con base y paredes laterales); con `collider: auto` usa automáticamente `trimesh` exacto en Rapier3D.
   - `torus(major_r, minor_r, segs=24, tube_segs=14)` — toroide en plano XZ.
   - `extrude([(x0, z0), ...], height)` — extrusión de polígono 2D arbitrario (cóncavo o convexo) con triangulación *ear-clipping*.
   - `revolve([(r0, y0), ...], segs=24)` — torneado de perfil 2D alrededor del eje Y con tapas cerradas.
@@ -111,8 +112,12 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 **Operaciones pipe (`|`):**
 - Transformaciones: `at(x, y, z)`, `layer(z)` (capa Z para fondos/*parallax* 2D), `rot(rx, ry, rz)`, `scale(sx, sy, sz)`.
 - Booleanas y composición: `add(part)` / `join(part)` (conservan los materiales independientes de cada sub-pieza), `cut(part)` / `intersect(part)` (CSG booleano exacto en `f64` con resolución de *T-junctions* y estanqueidad garantizada), `mirror(x|y|z)`, `array(n, step=(dx, dy, dz))`.
-- Detalle: `bevel(all|vertical|top|bottom, r, segs=4)`.
-- Material PBR + texturas procedurales: `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, pattern="solid", scale=1.0)` con patrones `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`.
+- Detalle y normales: `bevel(all|vertical|top|bottom, r, segs=4)`, `smooth(angle=60.0)` / `flat()` (suavizado automático de normales por ángulo de arista, `42°` por defecto).
+- Material PBR + mapas procedurales (Normal Map + Roughness/Metallic Map + Clearcoat): `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, clearcoat=0.0, pattern="solid", scale=1.0)` con 15 patrones: `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`, `"brick"`, `"wood"`, `"grass"`, `"water"`, `"sand"`, `"marble"`.
+
+**VFX y Game Feel (puramente visuales, no alteran física ni `state_hash`):**
+- `vfx(kind, at[, color[, scale]])` — emite ráfagas visuales (`"explosion"`, `"sparks"`, `"smoke"`, `"ring"`, `"hit"`, `"dust"`) renderizadas como partículas 3D/2D + ondas expansivas + flashes en Bevy y *billboards* volumétricos con luz transitoria en CPU.
+- `camera_shake(intensity[, duration])` — sacudida de cámara amortiguada en el cliente Bevy (también disparada automáticamente por `explode()`).
 
 **Checks geométricos automáticos (Capa 1):**
 Cada `part` evaluado reporta automáticamente en JSON:

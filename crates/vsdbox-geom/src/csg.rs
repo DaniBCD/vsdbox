@@ -408,6 +408,7 @@ fn polygons_to_mesh(polys: &[Polygon], materials: Vec<Material>) -> GeomMesh {
         materials,
         tri_materials,
         has_explicit_mat: true,
+        smooth_angle_deg: 42.0,
         is_plane: false,
         warnings: Vec::new(),
     }

@@ -555,7 +555,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -1569,6 +1569,15 @@ fn eval_primitive_env(
             let depth = opt_arg_f32_env(&call.args, 1, Some("depth"), env).unwrap_or(0.4);
             Ok(GeomMesh::make_poly_xy(&pts, depth))
         }
+        "terrain" => {
+            let w = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let d = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let seed = opt_arg_f32_env(&call.args, 2, Some("seed"), env).unwrap_or(42.0).max(0.0) as u32;
+            let amp = opt_arg_f32_env(&call.args, 3, Some("amp"), env).unwrap_or(2.5);
+            let freq = opt_arg_f32_env(&call.args, 4, Some("freq"), env).unwrap_or(0.08);
+            let segs = opt_arg_f32_env(&call.args, 5, Some("segs"), env).unwrap_or(24.0) as u32;
+            Ok(GeomMesh::make_terrain(w, d, seed, amp, freq, segs))
+        }
         other => {
             if let Some(m) = checked.parts.get(other) {
                 Ok(m.clone())
@@ -1581,7 +1590,7 @@ fn eval_primitive_env(
                     format!("unknown geometry primitive '{}'", other),
                     Some(call.span.line),
                     Some(call.span.col),
-                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube, rect, circle, capsule2d, poly".to_string()),
+                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube, rect, circle, capsule2d, poly, terrain".to_string()),
                 ))
             }
         }
@@ -1622,7 +1631,7 @@ fn eval_mesh_expr_env(
         }
         other => Err(Diagnostic::error(
             "E_BAD_GEOM_ARG",
-            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/rect/circle/capsule2d/poly/part)",
+            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/rect/circle/capsule2d/poly/terrain/part)",
             Some(other.span().line),
             Some(other.span().col),
             None,
@@ -1646,6 +1655,13 @@ fn apply_pipe_op_env(
         "layer" => {
             let z = arg_f32_env(&op.args, 0, None, op.span, env)?;
             mesh.translate(0.0, 0.0, z);
+        }
+        "smooth" => {
+            let angle = opt_arg_f32_env(&op.args, 0, Some("angle"), env).unwrap_or(60.0);
+            mesh.smooth_angle_deg = angle.clamp(0.0, 180.0);
+        }
+        "flat" => {
+            mesh.smooth_angle_deg = 0.0;
         }
         "rot" => {
             let rx = arg_f32_env(&op.args, 0, None, op.span, env)?;
@@ -1736,6 +1752,9 @@ fn apply_pipe_op_env(
             if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("opacity"), env) {
                 mat.opacity = v;
             }
+            if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("clearcoat"), env) {
+                mat.clearcoat = v.clamp(0.0, 1.0);
+            }
             if let Some(p_arg) = op.args.iter().find(|a| a.name.as_deref() == Some("pattern")) {
                 let pname = eval_const_str_env(&p_arg.value, env).unwrap_or_else(|_| match &p_arg.value {
                     Expr::Ident(s, _) => s.clone(),
@@ -1747,7 +1766,7 @@ fn apply_pipe_op_env(
                         format!("unknown surface pattern '{}'", pname),
                         Some(p_arg.span.line),
                         Some(p_arg.span.col),
-                        Some("Valid patterns: solid, asphalt, grid, windows, metal, carbon, checker, concrete, hex".to_string()),
+                        Some("Valid patterns: solid, asphalt, grid, windows, metal, carbon, checker, concrete, hex, brick, wood, grass, water, sand, marble".to_string()),
                     )
                 })?;
             }
@@ -1762,7 +1781,7 @@ fn apply_pipe_op_env(
                 format!("unknown pipe operation '{}'", other),
                 Some(op.span.line),
                 Some(op.span.col),
-                Some("Valid ops: at, rot, scale, bevel, add, cut, intersect, join, mirror, array, mat".to_string()),
+                Some("Valid ops: at, layer, smooth, flat, rot, scale, bevel, add, cut, intersect, join, mirror, array, mat".to_string()),
             ));
         }
     }
@@ -2877,6 +2896,7 @@ fn check_expr(
                 "explode" => Ok(TypeExpr::I32),
                 "count_in_radius" => Ok(TypeExpr::I32),
                 "find_in_radius" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
+                "vfx" | "camera_shake" => Ok(TypeExpr::Unit),
                 "has_tag" => Ok(TypeExpr::Bool),
                 "f32" => {
                     if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {

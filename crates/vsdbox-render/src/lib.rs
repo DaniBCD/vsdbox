@@ -473,14 +473,26 @@ pub fn render_snapshot_rgba(
             roughness: 0.4,
             emissive: 0.15,
             opacity: 1.0,
+            clearcoat: 0.25,
             pattern: SurfacePattern::Solid,
             pattern_scale: 1.0,
         });
         m
     });
 
-    // 2. Collect point lights (explicit `light` blocks + auto-harvested bright emissive entities)
-    let mut point_lights: Vec<PointLight> = Vec::with_capacity(game.lights.len() + 10);
+    // Precompute area-weighted auto-smooth vertex normals per part once per frame
+    let mut part_normals: std::collections::HashMap<&str, Vec<[f32; 3]>> =
+        std::collections::HashMap::with_capacity(game.parts.len());
+    for (name, mesh) in &game.parts {
+        part_normals.insert(name.as_str(), mesh.compute_vertex_normals());
+    }
+    let fallback_player_normals = fallback_player_mesh
+        .as_ref()
+        .map(|m| m.compute_vertex_normals());
+
+    // 2. Collect point lights (explicit `light` blocks + auto-harvested bright emissive entities + VFX flashes)
+    let mut point_lights: Vec<PointLight> =
+        Vec::with_capacity(game.lights.len() + 10 + snapshot.vfx.len());
     for l in &game.lights {
         let lin = [
             l.color[0].clamp(0.0, 1.0).powf(2.2) * l.intensity,
@@ -493,6 +505,27 @@ pub fn render_snapshot_rgba(
             radius: l.radius,
             inv_radius_sq: 1.0 / (l.radius * l.radius).max(0.25),
         });
+    }
+    // Dynamic transient point lights from active explosions/sparks/hits
+    for ev in &snapshot.vfx {
+        if matches!(ev.kind.as_str(), "explosion" | "sparks" | "hit") {
+            let fade = (1.0 - ev.age_secs / 0.55).clamp(0.0, 1.0);
+            if fade <= 0.02 {
+                continue;
+            }
+            let strength = if ev.kind == "explosion" { 16.0 } else { 7.0 } * fade * fade * ev.scale.clamp(0.3, 4.0);
+            let radius = (8.0 + ev.scale * 6.0).clamp(6.0, 28.0);
+            point_lights.push(PointLight {
+                pos: V3(ev.position[0], ev.position[1], ev.position[2]),
+                color: [
+                    ev.color[0].clamp(0.0, 1.0).powf(2.2) * strength,
+                    ev.color[1].clamp(0.0, 1.0).powf(2.2) * strength,
+                    ev.color[2].clamp(0.0, 1.0).powf(2.2) * strength,
+                ],
+                radius,
+                inv_radius_sq: 1.0 / (radius * radius),
+            });
+        }
     }
     // Auto-extract compact dynamic emissive lights (cores, plasma bolts, drones) so they light nearby wet surfaces
     let mut auto_lights = 0usize;
@@ -553,12 +586,20 @@ pub fn render_snapshot_rgba(
     // 4. Render opaque pass first, then transparent/trigger pass (per-triangle material support!)
     for transparent_pass in [false, true] {
         for ent in &snapshot.entities {
-            let mesh_opt = match &ent.part_name {
-                Some(name) => game.parts.get(name),
-                None if ent.is_player => fallback_player_mesh.as_ref(),
-                None => None,
+            let (mesh_opt, vnorms_opt) = match &ent.part_name {
+                Some(name) => (
+                    game.parts.get(name),
+                    part_normals.get(name.as_str()).map(|v| v.as_slice()),
+                ),
+                None if ent.is_player => (
+                    fallback_player_mesh.as_ref(),
+                    fallback_player_normals.as_deref(),
+                ),
+                None => (None, None),
             };
-            let Some(mesh) = mesh_opt else { continue };
+            let (Some(mesh), Some(vnorms)) = (mesh_opt, vnorms_opt) else {
+                continue;
+            };
 
             // Quick coarse skip if entire mesh only belongs to the other pass
             let any_matching = if ent.is_trigger {
@@ -577,6 +618,7 @@ pub fn render_snapshot_rgba(
 
             rasterize_mesh(
                 mesh,
+                vnorms,
                 pos,
                 rot,
                 ent.is_trigger,
@@ -591,6 +633,16 @@ pub fn render_snapshot_rgba(
                 &mut depth_buf,
             );
         }
+    }
+
+    // 4b. Fast depth-buffer Screen-Space Ambient Occlusion (3D scenes)
+    if cam.ortho_half_h.is_none() {
+        apply_ssao(&mut color_buf, &depth_buf, w, h);
+    }
+
+    // 4c. Volumetric VFX bursts (explosions, shockwave rings, sparks, smoke)
+    if !snapshot.vfx.is_empty() {
+        draw_vfx_billboards(&snapshot.vfx, &cam, w, h, &mut color_buf, &depth_buf);
     }
 
     // 5. Post-process cinematic emissive bloom (half-res separable Gaussian glow)
@@ -676,11 +728,13 @@ pub fn render_snapshot_to_png(
 struct ClipVert {
     cam: V3,
     world: V3,
+    normal: V3,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rasterize_mesh(
     mesh: &GeomMesh,
+    vnorms: &[[f32; 3]],
     pos: V3,
     rot: [f32; 4],
     is_trigger: bool,
@@ -716,7 +770,7 @@ fn rasterize_mesh(
         if n_len < 1e-6 {
             continue;
         }
-        let mut normal = raw_n.mul(1.0 / n_len);
+        let face_n = raw_n.mul(1.0 / n_len);
         let ortho_view_dir = cam.ortho_half_h.map(|_| cam.forward.mul(-1.0));
         let center_view = if let Some(ovd) = ortho_view_dir {
             ovd
@@ -724,25 +778,41 @@ fn rasterize_mesh(
             let center = p0.add(p1).add(p2).mul(1.0 / 3.0);
             cam.eye.sub(center).norm()
         };
-        if normal.dot(center_view) <= 0.0 {
-            if transparent_pass {
-                normal = normal.mul(-1.0);
-            } else {
-                continue;
-            }
+        let flipped = face_n.dot(center_view) <= 0.0;
+        if flipped && !transparent_pass {
+            continue;
+        }
+
+        let base_idx = ti * 3;
+        let (mut n0, mut n1, mut n2) = if base_idx + 2 < vnorms.len() {
+            (
+                quat_rotate(rot, arr_to_v3(vnorms[base_idx])).norm(),
+                quat_rotate(rot, arr_to_v3(vnorms[base_idx + 1])).norm(),
+                quat_rotate(rot, arr_to_v3(vnorms[base_idx + 2])).norm(),
+            )
+        } else {
+            (face_n, face_n, face_n)
+        };
+        if flipped {
+            n0 = n0.mul(-1.0);
+            n1 = n1.mul(-1.0);
+            n2 = n2.mul(-1.0);
         }
 
         let v0 = ClipVert {
             cam: cam.world_to_cam(p0),
             world: p0,
+            normal: n0,
         };
         let v1 = ClipVert {
             cam: cam.world_to_cam(p1),
             world: p1,
+            normal: n1,
         };
         let v2 = ClipVert {
             cam: cam.world_to_cam(p2),
             world: p2,
+            normal: n2,
         };
 
         let clipped = clip_tri_near(v0, v1, v2, Z_NEAR);
@@ -768,7 +838,9 @@ fn rasterize_mesh(
                 a.world,
                 b.world,
                 c.world,
-                normal,
+                a.normal,
+                b.normal,
+                c.normal,
                 mat,
                 alpha,
                 transparent_pass,
@@ -786,14 +858,14 @@ fn rasterize_mesh(
     }
 }
 
-/// Evaluate triplanar procedural PBR surface detail at a world-space point.
-/// Returns `(linear_base_rgb, roughness, emissive_rgb)`.
+/// Evaluate triplanar procedural PBR surface detail and micro-bump normal perturbation at a world-space point.
+/// Returns `(linear_base_rgb, roughness, emissive_rgb, bumped_world_normal)`.
 #[inline]
 fn eval_procedural_material(
     wp: V3,
     n: V3,
     mat: &Material,
-) -> ([f32; 3], f32, [f32; 3]) {
+) -> ([f32; 3], f32, [f32; 3], V3) {
     let base_lin = [
         mat.color[0].clamp(0.0, 1.0).powf(2.2),
         mat.color[1].clamp(0.0, 1.0).powf(2.2),
@@ -801,16 +873,16 @@ fn eval_procedural_material(
     ];
     let scale = mat.pattern_scale.max(0.05);
 
-    // Choose dominant triplanar 2D UV coordinates (u, v)
+    // Choose dominant triplanar 2D UV coordinates (u, v) and tangent basis (t_u, t_v)
     let ax = n.0.abs();
     let ay = n.1.abs();
     let az = n.2.abs();
-    let (u, v) = if ay >= ax && ay >= az {
-        (wp.0 * scale, wp.2 * scale)
+    let (u, v, t_u, t_v) = if ay >= ax && ay >= az {
+        (wp.0 * scale, wp.2 * scale, V3(1.0, 0.0, 0.0), V3(0.0, 0.0, 1.0))
     } else if ax >= az {
-        (wp.2 * scale, wp.1 * scale)
+        (wp.2 * scale, wp.1 * scale, V3(0.0, 0.0, 1.0), V3(0.0, 1.0, 0.0))
     } else {
-        (wp.0 * scale, wp.1 * scale)
+        (wp.0 * scale, wp.1 * scale, V3(1.0, 0.0, 0.0), V3(0.0, 1.0, 0.0))
     };
 
     let mut col = base_lin;
@@ -820,27 +892,34 @@ fn eval_procedural_material(
         base_lin[1] * mat.emissive * 2.4,
         base_lin[2] * mat.emissive * 2.4,
     ];
+    let mut du = 0.0f32;
+    let mut dv = 0.0f32;
 
     match mat.pattern {
         SurfacePattern::Solid => {}
         SurfacePattern::Asphalt => {
-            // Coarse road aggregate + wet specular rain streaks
+            // Coarse road aggregate + wet specular rain streaks + micro-bump
             let g1 = value_noise_2d(u * 4.5, v * 4.5);
             let g2 = value_noise_2d(u * 14.0, v * 14.0);
+            let gx = value_noise_2d(u * 14.0 + 0.35, v * 14.0) - g2;
+            let gy = value_noise_2d(u * 14.0, v * 14.0 + 0.35) - g2;
             let puddle = value_noise_2d(u * 0.35, v * 0.25);
             let grain = 0.78 + 0.28 * g1 + 0.14 * g2;
             for ch in 0..3 {
                 col[ch] *= grain;
             }
-            // Wet patches become darker and mirror-glossy to catch neon reflections!
             if puddle > 0.56 {
                 let wet = ((puddle - 0.56) / 0.44).clamp(0.0, 1.0);
                 for ch in 0..3 {
                     col[ch] *= 1.0 - 0.38 * wet;
                 }
                 rough = rough * (1.0 - wet) + 0.10 * wet;
+                du = gx * 0.14 * (1.0 - wet);
+                dv = gy * 0.14 * (1.0 - wet);
             } else {
                 rough = (rough + 0.18 * (g2 - 0.5)).clamp(0.18, 0.92);
+                du = gx * 0.22;
+                dv = gy * 0.22;
             }
         }
         SurfacePattern::Grid => {
@@ -848,7 +927,6 @@ fn eval_procedural_material(
             let fy = (v * 0.5).rem_euclid(1.0);
             let d = fx.min(1.0 - fx).min(fy.min(1.0 - fy));
             if d < 0.032 {
-                // Crisp glowing/metallic panel grid line
                 for ch in 0..3 {
                     col[ch] = col[ch] * 1.45 + 0.04;
                     emissive[ch] += (base_lin[ch] * 0.8 + 0.06) * 0.85;
@@ -858,10 +936,19 @@ fn eval_procedural_material(
                 for ch in 0..3 {
                     col[ch] *= 0.72;
                 }
+                if fx < 0.07 {
+                    du = -0.25;
+                } else if fx > 0.93 {
+                    du = 0.25;
+                }
+                if fy < 0.07 {
+                    dv = -0.25;
+                } else if fy > 0.93 {
+                    dv = 0.25;
+                }
             }
         }
         SurfacePattern::Windows => {
-            // Illuminated skyscraper window facade on vertical walls; concrete roof on top
             if ay < 0.55 {
                 let cell_x = (u * 0.42).floor() as i32;
                 let cell_y = (v * 0.30).floor() as i32;
@@ -871,13 +958,12 @@ fn eval_procedural_material(
                 if in_pane {
                     let h = hash2i(cell_x, cell_y);
                     if h > 0.64 {
-                        // Lit cyberpunk office/apartment window (cyan, warm amber, or rose)
                         let tint = if h > 0.90 {
-                            [1.15, 0.28, 0.68] // neon magenta
+                            [1.15, 0.28, 0.68]
                         } else if h > 0.77 {
-                            [0.24, 0.88, 1.25] // cool cyan
+                            [0.24, 0.88, 1.25]
                         } else {
-                            [1.20, 0.82, 0.38] // warm amber
+                            [1.20, 0.82, 0.38]
                         };
                         let strength = 0.65 + (h - 0.64) * 2.4;
                         for ch in 0..3 {
@@ -886,21 +972,28 @@ fn eval_procedural_material(
                         }
                         rough = 0.14;
                     } else {
-                        // Dark reflective skyscraper glass
                         for ch in 0..3 {
                             col[ch] *= 0.55;
                         }
                         rough = 0.14;
                     }
                 } else {
-                    // Structural concrete/titanium mullion frame
                     for ch in 0..3 {
                         col[ch] *= 0.85;
                     }
                     rough = 0.65;
+                    if (fx - 0.16).abs() < 0.04 {
+                        du = 0.28;
+                    } else if (fx - 0.84).abs() < 0.04 {
+                        du = -0.28;
+                    }
+                    if (fy - 0.22).abs() < 0.04 {
+                        dv = 0.28;
+                    } else if (fy - 0.78).abs() < 0.04 {
+                        dv = -0.28;
+                    }
                 }
             } else {
-                // Dark concrete rooftop
                 let nval = value_noise_2d(u * 0.8, v * 0.8);
                 for ch in 0..3 {
                     col[ch] *= 0.75 + 0.25 * nval;
@@ -910,6 +1003,7 @@ fn eval_procedural_material(
         }
         SurfacePattern::BrushedMetal => {
             let streak = value_noise_2d(u * 1.6, v * 22.0);
+            let streak_y = value_noise_2d(u * 1.6, v * 22.0 + 0.4) - streak;
             let seam_x = (u * 0.45).rem_euclid(1.0);
             let seam_y = (v * 0.45).rem_euclid(1.0);
             let seam = seam_x < 0.025 || seam_y < 0.025;
@@ -918,10 +1012,19 @@ fn eval_procedural_material(
                 col[ch] *= mul;
             }
             rough = (rough + (streak - 0.5) * 0.14).clamp(0.10, 0.75);
+            dv = streak_y * 0.15;
+            if seam_x < 0.025 {
+                du = -0.35;
+            }
+            if seam_y < 0.025 {
+                dv = -0.35;
+            }
         }
         SurfacePattern::Carbon => {
             let cx = (u * 10.0).floor() as i32;
             let cy = (v * 10.0).floor() as i32;
+            let fx = (u * 10.0).rem_euclid(1.0) - 0.5;
+            let fy = (v * 10.0).rem_euclid(1.0) - 0.5;
             let weave = ((cx + cy) & 1) == 0;
             let f = if weave { 1.18 } else { 0.68 };
             for ch in 0..3 {
@@ -932,6 +1035,8 @@ fn eval_procedural_material(
             } else {
                 (rough * 1.25).min(0.75)
             };
+            du = if weave { fx * 0.22 } else { -fx * 0.14 };
+            dv = if weave { -fy * 0.14 } else { fy * 0.22 };
         }
         SurfacePattern::Checker => {
             let cx = u.floor() as i32;
@@ -945,6 +1050,8 @@ fn eval_procedural_material(
         SurfacePattern::Concrete => {
             let n1 = value_noise_2d(u * 1.8, v * 1.8);
             let n2 = value_noise_2d(u * 7.5, v * 7.5);
+            let nx = value_noise_2d(u * 7.5 + 0.3, v * 7.5) - n2;
+            let ny = value_noise_2d(u * 7.5, v * 7.5 + 0.3) - n2;
             let seam_x = (u * 0.35).rem_euclid(1.0);
             let seam_y = (v * 0.35).rem_euclid(1.0);
             let seam = seam_x < 0.02 || seam_y < 0.02;
@@ -957,9 +1064,10 @@ fn eval_procedural_material(
                 col[ch] *= f;
             }
             rough = (0.72 + 0.18 * n2).clamp(0.55, 0.96);
+            du = nx * 0.24 + if seam_x < 0.02 { -0.35 } else { 0.0 };
+            dv = ny * 0.24 + if seam_y < 0.02 { -0.35 } else { 0.0 };
         }
         SurfacePattern::Hex => {
-            // Hexagonal honeycomb tech plating
             let hx = u * 1.8;
             let hy = v * 1.8;
             let row = (hy * 1.1547).floor();
@@ -971,6 +1079,8 @@ fn eval_procedural_material(
                     col[ch] *= 0.45;
                 }
                 rough = 0.7;
+                du = rx.signum() * 0.28;
+                dv = ry.signum() * 0.28;
             } else {
                 let bevel = (1.0 - (d / 0.44).powi(4)) * 0.18 + 0.92;
                 for ch in 0..3 {
@@ -978,9 +1088,152 @@ fn eval_procedural_material(
                 }
             }
         }
+        SurfacePattern::Brick => {
+            // Running-bond masonry bricks with recessed sandy mortar and per-brick shade variation
+            let row_f = v * 2.4;
+            let row_i = row_f.floor() as i32;
+            let fy = row_f.rem_euclid(1.0);
+            let stagger = if (row_i & 1) != 0 { 0.5 } else { 0.0 };
+            let col_f = u * 1.2 + stagger;
+            let col_i = col_f.floor() as i32;
+            let fx = col_f.rem_euclid(1.0);
+            let mortar_x = fx < 0.055 || fx > 0.945;
+            let mortar_y = fy < 0.10 || fy > 0.90;
+            if mortar_x || mortar_y {
+                // Recessed mortar grout
+                col = [
+                    base_lin[0] * 0.42 + 0.14,
+                    base_lin[1] * 0.42 + 0.13,
+                    base_lin[2] * 0.42 + 0.11,
+                ];
+                rough = 0.94;
+                if fx < 0.055 {
+                    du = 0.35;
+                } else if fx > 0.945 {
+                    du = -0.35;
+                }
+                if fy < 0.10 {
+                    dv = 0.35;
+                } else if fy > 0.90 {
+                    dv = -0.35;
+                }
+            } else {
+                let bhash = hash2i(col_i, row_i);
+                let grain = value_noise_2d(u * 9.0, v * 9.0);
+                let shade = 0.78 + 0.34 * bhash + 0.10 * (grain - 0.5);
+                col[0] *= shade * (0.96 + 0.08 * bhash);
+                col[1] *= shade * (0.94 + 0.06 * grain);
+                col[2] *= shade * 0.92;
+                rough = (0.68 + 0.20 * grain).clamp(0.55, 0.92);
+                let gx = value_noise_2d(u * 9.0 + 0.3, v * 9.0) - grain;
+                let gy = value_noise_2d(u * 9.0, v * 9.0 + 0.3) - grain;
+                du = gx * 0.24;
+                dv = gy * 0.24;
+            }
+        }
+        SurfacePattern::Wood => {
+            // Planked timber with organic warped wood grain rings
+            let plank_i = (v * 1.4).floor() as i32;
+            let py = (v * 1.4).rem_euclid(1.0);
+            let phash = hash2i(plank_i, 17);
+            let warp = value_noise_2d(u * 0.7 + phash * 5.0, v * 2.2) * 2.4;
+            let rings = ((v * 8.5 + warp).sin() * 0.5 + 0.5).powf(1.4);
+            let fine = value_noise_2d(u * 2.0, v * 18.0);
+            let seam = py < 0.035 || py > 0.965;
+            if seam {
+                for ch in 0..3 {
+                    col[ch] *= 0.38;
+                }
+                rough = 0.85;
+                dv = if py < 0.035 { 0.38 } else { -0.38 };
+            } else {
+                let shade = (0.76 + 0.28 * rings + 0.12 * (fine - 0.5)) * (0.88 + 0.22 * phash);
+                for ch in 0..3 {
+                    col[ch] *= shade;
+                }
+                rough = (0.42 + 0.26 * (1.0 - rings)).clamp(0.30, 0.76);
+                let rings_v = (((v + 0.04) * 8.5 + warp).sin() * 0.5 + 0.5) - rings;
+                dv = rings_v * 0.22;
+            }
+        }
+        SurfacePattern::Grass => {
+            // Multi-scale lush meadow foliage + fine blades + sunlit hill slopes
+            let macro_n = value_noise_2d(u * 0.22, v * 0.22);
+            let mid_n = value_noise_2d(u * 1.4, v * 1.4);
+            let blade = value_noise_2d(u * 11.0, v * 11.0);
+            let bx = value_noise_2d(u * 11.0 + 0.35, v * 11.0) - blade;
+            let by = value_noise_2d(u * 11.0, v * 11.0 + 0.35) - blade;
+            let lush = 0.72 + 0.34 * macro_n + 0.16 * mid_n + 0.14 * (blade - 0.5);
+            // Slight warm sunlit chlorophyll shift on high spots & rockier tint on steep slopes
+            let slope = (1.0 - n.1.clamp(0.0, 1.0)).powf(1.6);
+            let rock_col = [0.16, 0.15, 0.14];
+            let grass_col = [
+                col[0] * lush * (0.90 + 0.25 * macro_n),
+                col[1] * lush * (0.98 + 0.12 * mid_n),
+                col[2] * lush * 0.84,
+            ];
+            col = lerp3(grass_col, rock_col, (slope * 1.25).clamp(0.0, 0.78));
+            rough = (0.80 + 0.14 * blade).clamp(0.68, 0.96);
+            du = bx * 0.32;
+            dv = by * 0.32;
+        }
+        SurfacePattern::Water => {
+            // Glossy reflective water with layered directional wave ripples & subtle caustics
+            let w1 = (u * 2.8 + v * 1.6 + value_noise_2d(u * 0.9, v * 0.9) * 2.2).sin();
+            let w2 = (u * -1.9 + v * 3.4 + value_noise_2d(u * 1.6, v * 1.6) * 1.8).cos();
+            let caustic = ((w1 * w2).abs()).powf(3.0);
+            let depth_tint = 0.82 + 0.22 * (w1 * 0.5 + 0.5);
+            col[0] = col[0] * depth_tint + caustic * 0.08;
+            col[1] = col[1] * depth_tint + caustic * 0.14;
+            col[2] = col[2] * (depth_tint + 0.08) + caustic * 0.16;
+            rough = (0.055 + 0.045 * (1.0 - w1 * w1)).clamp(0.04, 0.14);
+            // Smooth rippling wave normals catch specular sun glints and sky reflections!
+            let dw1 = (u * 2.8 + v * 1.6 + value_noise_2d(u * 0.9, v * 0.9) * 2.2).cos();
+            let dw2 = -(u * -1.9 + v * 3.4 + value_noise_2d(u * 1.6, v * 1.6) * 1.8).sin();
+            du = dw1 * 0.09 - dw2 * 0.07;
+            dv = dw1 * 0.06 + dw2 * 0.09;
+        }
+        SurfacePattern::Sand => {
+            // Wind-sculpted desert/beach dune ripples + mineral micro-sparkle
+            let warp = value_noise_2d(u * 0.5, v * 0.5) * 2.0;
+            let ripple = (u * 3.6 + v * 0.8 + warp).sin();
+            let grain = value_noise_2d(u * 16.0, v * 16.0);
+            let shade = 0.86 + 0.14 * ripple + 0.10 * (grain - 0.5);
+            for ch in 0..3 {
+                col[ch] *= shade;
+            }
+            let glint = if grain > 0.92 { 0.20 } else { 0.0 };
+            rough = (0.82 - glint + 0.10 * (grain - 0.5)).clamp(0.55, 0.95);
+            let drip = (u * 3.6 + v * 0.8 + warp).cos();
+            du = drip * 0.18;
+            dv = drip * 0.05;
+        }
+        SurfacePattern::Marble => {
+            // Polished veined architectural marble
+            let fbm = value_noise_2d(u * 1.1, v * 1.1) * 0.65
+                + value_noise_2d(u * 2.8, v * 2.8) * 0.35;
+            let vein = (u * 1.4 + v * 0.9 + fbm * 4.2).sin().abs();
+            let vein_sharp = (1.0 - vein).powf(5.0);
+            let shade = 1.04 - 0.34 * vein_sharp + 0.06 * (fbm - 0.5);
+            for ch in 0..3 {
+                col[ch] *= shade;
+            }
+            // Subtle warm gold/grey vein tint
+            col[0] += vein_sharp * 0.02;
+            col[1] += vein_sharp * 0.015;
+            rough = (0.12 + 0.16 * vein_sharp).clamp(0.08, 0.32);
+            let gx = value_noise_2d(u * 2.8 + 0.25, v * 2.8) - value_noise_2d(u * 2.8, v * 2.8);
+            du = gx * 0.08;
+        }
     }
 
-    (col, rough, emissive)
+    let bumped_n = if du != 0.0 || dv != 0.0 {
+        n.sub(t_u.mul(du)).sub(t_v.mul(dv)).norm()
+    } else {
+        n
+    };
+
+    (col, rough, emissive, bumped_n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -991,7 +1244,9 @@ fn rasterize_screen_tri_pbr(
     wp0: V3,
     wp1: V3,
     wp2: V3,
-    normal: V3,
+    n0: V3,
+    n1: V3,
+    n2: V3,
     mat: &Material,
     alpha: f32,
     transparent: bool,
@@ -1022,15 +1277,16 @@ fn rasterize_screen_tri_pbr(
     let inv_z1 = 1.0 / s1.2;
     let inv_z2 = 1.0 / s2.2;
 
-    // Pre-divide world positions by z for perspective-correct interpolation
+    // Pre-divide world positions and smooth normals by z for perspective-correct interpolation
     let w0_z = wp0.mul(inv_z0);
     let w1_z = wp1.mul(inv_z1);
     let w2_z = wp2.mul(inv_z2);
+    let n0_z = n0.mul(inv_z0);
+    let n1_z = n1.mul(inv_z1);
+    let n2_z = n2.mul(inv_z2);
 
-    let ndotl = normal.dot(sky.sun_dir).max(0.0);
-    let hemi_t = normal.1 * 0.5 + 0.5;
-    let ambient = lerp3(sky.ambient_ground, sky.ambient_sky, hemi_t);
     let metallic = mat.metallic.clamp(0.0, 1.0);
+    let clearcoat = mat.clearcoat.clamp(0.0, 1.0);
 
     // Quick triangle AABB filter for point lights so each pixel only evaluates relevant lights!
     let tri_min = V3(
@@ -1088,14 +1344,20 @@ fn rasterize_screen_tri_pbr(
                 continue;
             }
 
-            let (z, wp) = if ortho_view_dir.is_some() {
+            let (z, wp, interp_n) = if ortho_view_dir.is_some() {
                 let z = b0 * s0.2 + b1 * s1.2 + b2 * s2.2;
                 let wp = V3(
                     b0 * wp0.0 + b1 * wp1.0 + b2 * wp2.0,
                     b0 * wp0.1 + b1 * wp1.1 + b2 * wp2.1,
                     b0 * wp0.2 + b1 * wp1.2 + b2 * wp2.2,
                 );
-                (z, wp)
+                let vn = V3(
+                    b0 * n0.0 + b1 * n1.0 + b2 * n2.0,
+                    b0 * n0.1 + b1 * n1.1 + b2 * n2.1,
+                    b0 * n0.2 + b1 * n1.2 + b2 * n2.2,
+                )
+                .norm();
+                (z, wp, vn)
             } else {
                 let inv_z = b0 * inv_z0 + b1 * inv_z1 + b2 * inv_z2;
                 if inv_z <= 0.0 {
@@ -1107,7 +1369,13 @@ fn rasterize_screen_tri_pbr(
                     (b0 * w0_z.1 + b1 * w1_z.1 + b2 * w2_z.1) * z,
                     (b0 * w0_z.2 + b1 * w1_z.2 + b2 * w2_z.2) * z,
                 );
-                (z, wp)
+                let vn = V3(
+                    (b0 * n0_z.0 + b1 * n1_z.0 + b2 * n2_z.0) * z,
+                    (b0 * n0_z.1 + b1 * n1_z.1 + b2 * n2_z.1) * z,
+                    (b0 * n0_z.2 + b1 * n1_z.2 + b2 * n2_z.2) * z,
+                )
+                .norm();
+                (z, wp, vn)
             };
 
             let idx = row + x;
@@ -1115,7 +1383,7 @@ fn rasterize_screen_tri_pbr(
                 continue;
             }
 
-            let (base, rough, emissive) = eval_procedural_material(wp, normal, mat);
+            let (base, rough, emissive, normal) = eval_procedural_material(wp, interp_n, mat);
             let (view_dir, dist) = if let Some(ovd) = ortho_view_dir {
                 (ovd, z)
             } else {
@@ -1129,9 +1397,13 @@ fn rasterize_screen_tri_pbr(
                 (vd, d)
             };
 
+            let ndotl = normal.dot(sky.sun_dir).max(0.0);
+            let hemi_t = normal.1 * 0.5 + 0.5;
+            let ambient = lerp3(sky.ambient_ground, sky.ambient_sky, hemi_t);
+
             // Shadowed directional key light + PBR Schlick-Fresnel specular
             let shadow = if ndotl > 0.0 && !transparent {
-                shadow_map.sample_pcf(wp, normal, ndotl)
+                shadow_map.sample_pcf(wp, interp_n, ndotl)
             } else {
                 1.0
             };
@@ -1142,7 +1414,7 @@ fn rasterize_screen_tri_pbr(
             let spec_norm = (shininess + 8.0) * 0.04;
             let spec_sun = ndoth.powf(shininess) * spec_norm * (1.0 - rough * 0.65) * shadow;
 
-            // Environment Fresnel sky reflection (huge boost on wet asphalt & metallic hulls)
+            // Environment Fresnel sky reflection (huge boost on wet asphalt, water & metallic hulls)
             let fresnel = (1.0 - ndotv).powi(5);
             let refl_dir = normal.mul(2.0 * ndotv).sub(view_dir);
             let env_col = if refl_dir.1 >= 0.0 {
@@ -1150,7 +1422,17 @@ fn rasterize_screen_tri_pbr(
             } else {
                 sky.ground
             };
-            let env_strength = (1.0 - rough) * (1.0 - rough) * (0.14 + 0.55 * metallic + 0.45 * fresnel);
+            let env_strength =
+                (1.0 - rough) * (1.0 - rough) * (0.16 + 0.56 * metallic + 0.48 * fresnel);
+
+            // Optional secondary clearcoat gloss lobe (lacquered paint, vehicles, marble, sci-fi armor)
+            let cc_fres = 0.04 + 0.96 * fresnel;
+            let cc_spec = if clearcoat > 0.001 {
+                ndoth.powf(210.0) * 9.5 * shadow * clearcoat * cc_fres
+            } else {
+                0.0
+            };
+            let cc_env = clearcoat * cc_fres * 0.55;
 
             let mut col = [0.0f32; 3];
             for ch in 0..3 {
@@ -1159,8 +1441,8 @@ fn rasterize_screen_tri_pbr(
                 let diff = base[ch]
                     * (1.0 - metallic * 0.72)
                     * (ambient[ch] + sky.sun_color[ch] * ndotl * 1.15 * shadow);
-                let spec = sky.sun_color[ch] * fres_ch * spec_sun;
-                let env_refl = env_col[ch] * (0.35 + 0.65 * fres_ch) * env_strength;
+                let spec = sky.sun_color[ch] * (fres_ch * spec_sun + cc_spec);
+                let env_refl = env_col[ch] * ((0.35 + 0.65 * fres_ch) * env_strength + cc_env);
                 col[ch] = diff + spec + env_refl + emissive[ch];
             }
 
@@ -1188,7 +1470,9 @@ fn rasterize_screen_tri_pbr(
                 for ch in 0..3 {
                     let f0 = 0.04 * (1.0 - metallic) + base[ch] * metallic;
                     let lc = pl.color[ch] * atten;
-                    col[ch] += lc * (base[ch] * (1.0 - metallic * 0.65) * l_ndotl * 0.85 + f0 * l_spec * 1.6);
+                    col[ch] += lc
+                        * (base[ch] * (1.0 - metallic * 0.65) * l_ndotl * 0.85
+                            + f0 * l_spec * 1.6);
                 }
             }
 
@@ -1207,6 +1491,169 @@ fn rasterize_screen_tri_pbr(
             } else {
                 depth_buf[idx] = z;
                 color_buf[idx] = shaded;
+            }
+        }
+    }
+}
+
+/// Fast screen-space ambient occlusion from the linear depth buffer.
+/// Adds crisp contact grounding and depth in corners, creases, and terrain folds.
+fn apply_ssao(color_buf: &mut [[f32; 3]], depth_buf: &[f32], w: usize, h: usize) {
+    let rad_s = ((w as f32) / 160.0).clamp(3.0, 9.0);
+    let r1 = rad_s.round() as i32;
+    let r2 = (rad_s * 1.8).round() as i32;
+    let offsets: [(i32, i32); 8] = [
+        (r1, 0),
+        (-r1, 0),
+        (0, r1),
+        (0, -r1),
+        (r2, r2),
+        (-r2, r2),
+        (r2, -r2),
+        (-r2, -r2),
+    ];
+    let wi = w as i32;
+    let hi = h as i32;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let z = depth_buf[row + x];
+            if !z.is_finite() || z > 160.0 {
+                continue;
+            }
+            let bias = (0.04 + z * 0.008).min(0.45);
+            let range = (0.85 + z * 0.085).min(6.5);
+            let mut occ = 0.0f32;
+            for &(dx, dy) in &offsets {
+                let nx = (x as i32 + dx).clamp(0, wi - 1) as usize;
+                let ny = (y as i32 + dy).clamp(0, hi - 1) as usize;
+                let nz = depth_buf[ny * w + nx];
+                if nz.is_finite() {
+                    let dz = z - nz;
+                    if dz > bias && dz < range {
+                        let falloff = 1.0 - (dz / range);
+                        occ += falloff * falloff;
+                    }
+                }
+            }
+            let ao = (1.0 - (occ * (1.0 / 8.0)) * 0.72).clamp(0.54, 1.0);
+            let c = &mut color_buf[row + x];
+            c[0] *= ao;
+            c[1] *= ao;
+            c[2] *= ao;
+        }
+    }
+}
+
+/// Draw volumetric HDR VFX billboards (explosions, shockwave rings, sparks, smoke) before bloom.
+fn draw_vfx_billboards(
+    events: &[vsdbox_sim::VfxEvent],
+    cam: &CameraBasis,
+    w: usize,
+    h: usize,
+    color_buf: &mut [[f32; 3]],
+    depth_buf: &[f32],
+) {
+    let wf = w as f32;
+    let hf = h as f32;
+
+    for ev in events {
+        let wp = V3(ev.position[0], ev.position[1], ev.position[2]);
+        let cp = cam.world_to_cam(wp);
+        if cp.2 < 0.2 {
+            continue;
+        }
+        let (sx, sy, z) = cam.project(cp, wf, hf);
+        let max_age = match ev.kind.as_str() {
+            "smoke" | "dust" => 0.65,
+            "ring" => 0.45,
+            _ => 0.50,
+        };
+        let t = (ev.age_secs / max_age).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            continue;
+        }
+        let fade = (1.0 - t) * (1.0 - t);
+        let world_r = match ev.kind.as_str() {
+            "ring" => ev.scale * (0.45 + t * 2.8),
+            "smoke" | "dust" => ev.scale * (0.55 + t * 1.4),
+            "explosion" => ev.scale * (0.65 + t * 1.15),
+            _ => ev.scale * (0.40 + t * 0.65),
+        }
+        .clamp(0.15, 16.0);
+
+        let px_r = if let Some(half_h) = cam.ortho_half_h {
+            (world_r / half_h) * (hf * 0.5)
+        } else {
+            (world_r / (z * cam.tan_half_fov)) * (hf * 0.5)
+        }
+        .clamp(2.0, wf * 0.48);
+
+        let min_x = (sx - px_r).floor().max(0.0) as usize;
+        let max_x = (sx + px_r).ceil().min((w - 1) as f32) as usize;
+        let min_y = (sy - px_r).floor().max(0.0) as usize;
+        let max_y = (sy + px_r).ceil().min((h - 1) as f32) as usize;
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let base_col = [
+            ev.color[0].clamp(0.0, 1.0).powf(2.2),
+            ev.color[1].clamp(0.0, 1.0).powf(2.2),
+            ev.color[2].clamp(0.0, 1.0).powf(2.2),
+        ];
+        let inv_r = 1.0 / px_r;
+        let depth_slop = world_r * 0.75;
+
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5 - sy) * inv_r;
+            let row = y * w;
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5 - sx) * inv_r;
+                let r2 = dx * dx + dy * dy;
+                if r2 > 1.0 {
+                    continue;
+                }
+                let idx = row + x;
+                if z > depth_buf[idx] + depth_slop {
+                    continue;
+                }
+                let r = r2.sqrt();
+                let dst = &mut color_buf[idx];
+                match ev.kind.as_str() {
+                    "ring" => {
+                        let band = (1.0 - ((r - 0.80).abs() / 0.16)).clamp(0.0, 1.0);
+                        let glow = band * band * fade * 2.8;
+                        dst[0] += (base_col[0] + 0.25) * glow;
+                        dst[1] += (base_col[1] + 0.20) * glow;
+                        dst[2] += (base_col[2] + 0.15) * glow;
+                    }
+                    "smoke" | "dust" => {
+                        let puff = (1.0 - r).powf(1.6) * fade * 0.42;
+                        dst[0] = dst[0] * (1.0 - puff) + base_col[0] * 0.65 * puff;
+                        dst[1] = dst[1] * (1.0 - puff) + base_col[1] * 0.65 * puff;
+                        dst[2] = dst[2] * (1.0 - puff) + base_col[2] * 0.65 * puff;
+                    }
+                    "explosion" => {
+                        let core = (1.0 - r).powf(2.4) * fade;
+                        let hot = (1.0 - (r * 1.9).min(1.0)).powi(2) * fade;
+                        let n_turb = value_noise_2d(dx * 5.0 + ev.position[0], dy * 5.0 + ev.position[2]);
+                        let flame = core * (0.75 + 0.55 * n_turb) * 3.4;
+                        dst[0] += base_col[0] * flame + hot * 2.6;
+                        dst[1] += base_col[1] * flame + hot * 2.1;
+                        dst[2] += base_col[2] * flame + hot * 1.1;
+                    }
+                    _ => {
+                        // "sparks" | "hit"
+                        let ang = dy.atan2(dx);
+                        let rays = ((ang * 7.0).cos() * 0.5 + 0.5).powi(3);
+                        let star = (1.0 - r).powf(2.0) * (0.55 + 0.85 * rays) * fade * 3.2;
+                        dst[0] += (base_col[0] + 0.3) * star;
+                        dst[1] += (base_col[1] + 0.3) * star;
+                        dst[2] += (base_col[2] + 0.2) * star;
+                    }
+                }
             }
         }
     }
@@ -1355,6 +1802,12 @@ fn intersect_near(a: ClipVert, b: ClipVert, z_near: f32) -> ClipVert {
             a.world.1 + (b.world.1 - a.world.1) * t,
             a.world.2 + (b.world.2 - a.world.2) * t,
         ),
+        normal: V3(
+            a.normal.0 + (b.normal.0 - a.normal.0) * t,
+            a.normal.1 + (b.normal.1 - a.normal.1) * t,
+            a.normal.2 + (b.normal.2 - a.normal.2) * t,
+        )
+        .norm(),
     }
 }
 

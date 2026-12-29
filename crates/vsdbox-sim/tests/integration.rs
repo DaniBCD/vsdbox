@@ -1051,8 +1051,94 @@ scenario move_xy_topdown {
     assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
 }
 
+#[test]
+fn aaa_emerald_valley_showcase_verifies_deterministically() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/10_emerald_valley_aaa.vsd");
+    let game = vsdbox_dsl::compile_file(&path).expect("10_emerald_valley_aaa.vsd should compile");
 
+    let terrain = game
+        .parts
+        .get("valley_terrain")
+        .expect("valley_terrain part should exist");
+    assert!(terrain.triangles.len() > 2000);
+    assert!((terrain.smooth_angle_deg - 68.0).abs() < 1e-3);
+    assert!(terrain.compute_vertex_normals().len() == terrain.triangles.len() * 3);
 
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "10_emerald_valley_aaa verify failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
 
+#[test]
+fn vfx_and_camera_shake_are_visual_only_and_preserve_state_hash() {
+    let base_src = r##"
+world {
+    title: "VFX Determinism"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "sunset"
+    seed: 9
+    fuel_per_tick: 50000
+}
 
+part floor_m = terrain(16.0, 16.0, seed=5, amp=0.8, freq=0.1, segs=10) | smooth(60.0) | mat("#447744", pattern="grass")
+part ball_m = sphere(0.5, segs=12) | smooth(70.0) | mat("#ff5522", clearcoat=1.0, pattern="marble")
 
+prefab floor_p { mesh: floor_m, body: static, collider: auto }
+prefab ball_p { mesh: ball_m, body: dynamic(mass=2.0), collider: sphere }
+
+entity ground: floor_p at (0.0, -1.0, 0.0)
+entity orb: ball_p at (0.0, 3.0, 0.0)
+
+state {
+    @hud ticks: i32 = 0
+}
+
+on_tick(dt) {
+    state.ticks = state.ticks + 1
+    __VFX_HOOK__
+}
+
+scenario drop_test {
+    seed: 9
+    ticks: 30
+    inputs: []
+    expect: [ within 30 => state.ticks == 30 ]
+}
+"##;
+
+    let src_plain = base_src.replace("__VFX_HOOK__", "");
+    let src_vfx = base_src.replace(
+        "__VFX_HOOK__",
+        "if state.ticks == 10 { vfx(\"explosion\", pos(orb), \"#ff8822\", 1.5)\n vfx(\"ring\", pos(orb), \"#38e8ff\", 1.2)\n camera_shake(0.6, 0.3) }",
+    );
+
+    let g_plain = vsdbox_dsl::compile_source(&src_plain, Some("plain.vsd")).expect("compile plain");
+    let g_vfx = vsdbox_dsl::compile_source(&src_vfx, Some("vfx.vsd")).expect("compile vfx");
+
+    let r_plain = verify_game(&g_plain, 0);
+    let r_vfx = verify_game(&g_vfx, 0);
+    assert_eq!(r_plain.verdict, "PASS");
+    assert_eq!(r_vfx.verdict, "PASS");
+    // Visual VFX & camera shake must NEVER perturb deterministic physics or state_hash!
+    assert_eq!(r_plain.scenarios[0].state_hash, r_vfx.scenarios[0].state_hash);
+
+    // LiveSession must emit both VFX and Shake events at tick 10
+    let mut sess = vsdbox_sim::LiveSession::new(&g_vfx, 9).expect("live session");
+    let mut total_vfx = 0usize;
+    let mut got_shake = false;
+    for _ in 0..12 {
+        sess.step(&vsdbox_abi::InputFrame::default()).expect("step");
+        let (vfxs, sh) = sess.drain_vfx_and_shake();
+        total_vfx += vfxs.len();
+        if sh.is_some() {
+            got_shake = true;
+        }
+    }
+    assert_eq!(total_vfx, 2, "expected 2 VFX events from tick 10");
+    assert!(got_shake, "expected camera_shake event from tick 10");
+    assert_eq!(sess.snapshot().vfx.len(), 2, "snapshot should expose active VFX for CPU renderer");
+}

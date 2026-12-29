@@ -2,19 +2,24 @@ mod library;
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::ScalingMode;
+use bevy::camera::{Hdr, ScalingMode};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::ButtonState;
-use bevy::light::GlobalAmbientLight;
+use bevy::light::{
+    CascadeShadowConfigBuilder, EnvironmentMapLight, GeneratedEnvironmentMapLight,
+    GlobalAmbientLight, Skybox,
+};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::picking::events::{PointerClick, PointerEnter, PointerLeave};
 use bevy::picking::Pickable;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+};
 use clap::Parser;
 use library::{EntryKind, GameLibrary, LibraryEntry};
 use std::collections::{HashMap, HashSet};
@@ -82,12 +87,62 @@ struct SimState {
     is_fps: bool,
 }
 
+#[derive(Clone, Copy)]
+enum LivingMatKind {
+    Water,
+    EmissivePulse,
+}
+
 #[derive(Resource, Default)]
 struct AssetRegistry {
+    cam_ent: Option<Entity>,
+    active_sky: String,
     part_meshes: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     player_mesh: Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    /// Compact emissive parts `(color, emissive_strength, local_center)` eligible for dynamic point lights.
+    emissive_parts: HashMap<String, ([f32; 3], f32, Vec3)>,
+    living_materials: Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
     spawned: HashMap<u32, Entity>,
     spawned_lights: Vec<Entity>,
+    dynamic_lights: Vec<Entity>,
+    vfx_entities: Vec<Entity>,
+    weather_entities: Vec<Entity>,
+    vfx_sphere: Option<Handle<Mesh>>,
+    vfx_ring: Option<Handle<Mesh>>,
+    weather_mesh: Option<Handle<Mesh>>,
+}
+
+#[derive(Resource, Default)]
+struct CameraShakeState {
+    intensity: f32,
+    time_left: f32,
+    total_dur: f32,
+    phase: f32,
+}
+
+#[derive(Component)]
+struct VfxParticle {
+    vel: Vec3,
+    gravity: f32,
+    age: f32,
+    max_age: f32,
+    start_scale: f32,
+    end_scale: f32,
+    is_ring: bool,
+}
+
+#[derive(Component)]
+struct VfxFlashLight {
+    age: f32,
+    max_age: f32,
+    peak_intensity: f32,
+}
+
+#[derive(Component)]
+struct AmbientWeatherParticle {
+    vel: Vec3,
+    offset: Vec3,
+    phase: f32,
 }
 
 #[derive(Resource, Default)]
@@ -252,6 +307,7 @@ fn main() {
             is_fps: false,
         })
         .init_resource::<AssetRegistry>()
+        .init_resource::<CameraShakeState>()
         .init_resource::<PendingUiActions>()
         .init_resource::<ThumbnailCache>()
         .add_observer(on_pointer_enter)
@@ -267,7 +323,7 @@ fn main() {
                 rebuild_ui_when_dirty,
                 poll_hot_reload,
                 update_fps_look,
-                update_camera,
+                (update_camera, update_vfx_and_atmosphere).chain(),
                 update_hud,
             ),
         )
@@ -308,11 +364,16 @@ fn setup_scene(
 ) {
     clear_color.0 = BG_CANVAS;
 
-    // Use AcesFitted tonemapping so no LUT assets (`tonemapping_luts`) are needed,
-    // avoiding the magenta fallback texture on Windows/Linux/macOS.
+    // Shared lightweight meshes for real-time VFX bursts and ambient weather
+    registry.vfx_sphere = Some(meshes.add(Sphere::new(0.5).mesh().ico(1).unwrap()));
+    registry.vfx_ring = Some(meshes.add(Torus::new(0.82, 1.0)));
+    registry.weather_mesh = Some(meshes.add(Cuboid::new(0.035, 0.42, 0.035)));
+
+    // HDR + AcesFitted tonemapping (no LUT asset required; works across Windows/Linux/macOS).
     let cam_ent = commands
         .spawn((
             Camera3d::default(),
+            Hdr,
             Tonemapping::AcesFitted,
             DistanceFog {
                 color: Color::srgba(0.45, 0.68, 0.90, 1.0),
@@ -323,6 +384,7 @@ fn setup_scene(
             MainCamera,
         ))
         .id();
+    registry.cam_ent = Some(cam_ent);
 
     let sun_ent = commands
         .spawn((
@@ -331,6 +393,13 @@ fn setup_scene(
                 shadow_maps_enabled: true,
                 ..default()
             },
+            CascadeShadowConfigBuilder {
+                num_cascades: 4,
+                first_cascade_far_bound: 8.0,
+                maximum_distance: 140.0,
+                ..default()
+            }
+            .build(),
             Transform::from_xyz(12.0, 24.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
             SunLight,
         ))
@@ -367,6 +436,245 @@ fn setup_scene(
     launcher.ui_dirty = true;
 }
 
+/// Build a procedural 64x64x6 HDR-ready sky cubemap matching `sky` for both `Skybox` and GPU-filtered IBL.
+fn build_sky_cubemap(sky: &str) -> Image {
+    const SIZE: u32 = 64;
+    let (zenith, horizon, ground, sun_dir, sun_col, sun_glow, stars) = match sky {
+        "flat" => (
+            [0.055f32, 0.082, 0.150],
+            [0.095, 0.135, 0.225],
+            [0.040, 0.058, 0.105],
+            Vec3::new(0.22, 0.42, 0.88).normalize(),
+            [0.95, 0.96, 1.0],
+            0.0f32,
+            false,
+        ),
+        "sunset" => (
+            [0.10, 0.14, 0.36],
+            [0.98, 0.44, 0.24],
+            [0.14, 0.10, 0.12],
+            Vec3::new(0.60, 0.34, 0.72).normalize(),
+            [1.0, 0.72, 0.40],
+            1.4,
+            false,
+        ),
+        "night" => (
+            [0.010, 0.016, 0.045],
+            [0.085, 0.055, 0.165],
+            [0.015, 0.018, 0.036],
+            Vec3::new(-0.38, 0.78, 0.49).normalize(),
+            [0.45, 0.62, 1.0],
+            0.4,
+            true,
+        ),
+        "studio" => (
+            [0.18, 0.22, 0.28],
+            [0.36, 0.40, 0.46],
+            [0.15, 0.17, 0.20],
+            Vec3::new(0.45, 0.82, 0.35).normalize(),
+            [1.0, 0.98, 0.95],
+            0.35,
+            false,
+        ),
+        _ => (
+            // "day"
+            [0.16, 0.44, 0.90],
+            [0.68, 0.84, 0.98],
+            [0.22, 0.28, 0.30],
+            Vec3::new(0.50, 0.78, 0.38).normalize(),
+            [1.0, 0.95, 0.86],
+            0.95,
+            false,
+        ),
+    };
+
+    let mut data = Vec::with_capacity((SIZE * SIZE * 6 * 4) as usize);
+    let inv = 2.0 / SIZE as f32;
+    for face in 0..6 {
+        for y in 0..SIZE {
+            let v = (y as f32 + 0.5) * inv - 1.0;
+            for x in 0..SIZE {
+                let u = (x as f32 + 0.5) * inv - 1.0;
+                let dir = match face {
+                    0 => Vec3::new(1.0, -v, -u),  // +X
+                    1 => Vec3::new(-1.0, -v, u),  // -X
+                    2 => Vec3::new(u, 1.0, v),    // +Y
+                    3 => Vec3::new(u, -1.0, -v),  // -Y
+                    4 => Vec3::new(u, -v, 1.0),   // +Z
+                    _ => Vec3::new(-u, -v, -1.0), // -Z
+                }
+                .normalize();
+
+                let mut col = if dir.y >= 0.0 {
+                    let t = dir.y.powf(0.52);
+                    [
+                        horizon[0] + (zenith[0] - horizon[0]) * t,
+                        horizon[1] + (zenith[1] - horizon[1]) * t,
+                        horizon[2] + (zenith[2] - horizon[2]) * t,
+                    ]
+                } else {
+                    let t = (-dir.y).powf(0.45);
+                    [
+                        horizon[0] + (ground[0] - horizon[0]) * t,
+                        horizon[1] + (ground[1] - horizon[1]) * t,
+                        horizon[2] + (ground[2] - horizon[2]) * t,
+                    ]
+                };
+
+                let sun_align = dir.dot(sun_dir).max(0.0);
+                if sun_align > 0.65 && sun_glow > 0.0 {
+                    let halo = sun_align.powf(16.0) * 0.28 * sun_glow;
+                    let disc = sun_align.powf(320.0) * 1.4 * sun_glow;
+                    for ch in 0..3 {
+                        col[ch] += sun_col[ch] * (halo + disc);
+                    }
+                }
+
+                if stars && dir.y > 0.06 {
+                    let sx = (dir.x * 160.0).floor() as i32;
+                    let sy = (dir.y * 160.0).floor() as i32;
+                    let sz = (dir.z * 160.0).floor() as i32;
+                    let h = hash2(sx.wrapping_mul(31).wrapping_add(sz), sy.wrapping_mul(17));
+                    if h > 0.992 {
+                        let b = ((h - 0.992) / 0.008) * dir.y.min(0.75) * 1.2;
+                        col[0] += b * 0.85;
+                        col[1] += b * 0.92;
+                        col[2] += b * 1.0;
+                    }
+                }
+
+                // Gamma-encode linear sky values into Rgba8UnormSrgb
+                let to_srgb = |c: f32| -> u8 {
+                    (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8
+                };
+                data.push(to_srgb(col[0]));
+                data.push(to_srgb(col[1]));
+                data.push(to_srgb(col[2]));
+                data.push(255);
+            }
+        }
+    }
+
+    let mut img = Image::new(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
+    img
+}
+
+fn apply_sky_cubemap_to_camera(
+    sky: &str,
+    cam_ent: Option<Entity>,
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+) {
+    let Some(cam) = cam_ent else {
+        return;
+    };
+    let cubemap_h = images.add(build_sky_cubemap(sky));
+    let (skybox_brightness, ibl_intensity) = match sky {
+        "flat" => (0.0, 320.0),
+        "night" => (750.0, 420.0),
+        "sunset" => (1_150.0, 720.0),
+        "studio" => (950.0, 680.0),
+        _ => (1_350.0, 820.0),
+    };
+    let mut ec = commands.entity(cam);
+    // Remove previous prefiltered IBL so Bevy regenerates it for the new sky cubemap
+    ec.remove::<EnvironmentMapLight>();
+    if sky == "flat" {
+        ec.remove::<Skybox>();
+    } else {
+        ec.insert(Skybox {
+            image: Some(cubemap_h.clone()),
+            brightness: skybox_brightness,
+            rotation: Quat::IDENTITY,
+        });
+    }
+    ec.insert(GeneratedEnvironmentMapLight {
+        environment_map: cubemap_h,
+        intensity: ibl_intensity,
+        rotation: Quat::IDENTITY,
+        affects_lightmapped_mesh_diffuse: true,
+    });
+}
+
+fn spawn_ambient_weather(
+    sky: &str,
+    commands: &mut Commands,
+    registry: &mut AssetRegistry,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    if matches!(sky, "flat" | "studio") {
+        return;
+    }
+    let Some(mesh_h) = registry.weather_mesh.clone() else {
+        return;
+    };
+    let (count, color, em, scale, base_vel) = match sky {
+        "night" => (
+            48usize,
+            Color::srgba(0.45, 0.78, 1.0, 0.55),
+            LinearRgba::rgb(0.35, 0.72, 1.2),
+            Vec3::new(0.7, 1.6, 0.7),
+            Vec3::new(-0.8, -14.0, -0.4),
+        ),
+        "sunset" => (
+            36usize,
+            Color::srgba(1.0, 0.62, 0.25, 0.75),
+            LinearRgba::rgb(2.2, 0.85, 0.22),
+            Vec3::new(1.5, 0.22, 1.5),
+            Vec3::new(0.6, 1.4, 0.4),
+        ),
+        _ => (
+            // "day" sunlit drifting dust motes
+            32usize,
+            Color::srgba(1.0, 0.97, 0.82, 0.42),
+            LinearRgba::rgb(0.85, 0.80, 0.55),
+            Vec3::new(1.2, 0.16, 1.2),
+            Vec3::new(0.35, 0.25, 0.20),
+        ),
+    };
+    let mat_h = materials.add(StandardMaterial {
+        base_color: color,
+        emissive: em,
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    });
+    for i in 0..count {
+        let rx = (hash2(i as i32, 11) - 0.5) * 30.0;
+        let ry = (hash2(i as i32, 23) - 0.35) * 16.0;
+        let rz = (hash2(i as i32, 37) - 0.5) * 30.0;
+        let phase = hash2(i as i32, 51) * std::f32::consts::TAU;
+        let ent = commands
+            .spawn((
+                Mesh3d(mesh_h.clone()),
+                MeshMaterial3d(mat_h.clone()),
+                Transform::from_xyz(rx, ry, rz).with_scale(scale),
+                AmbientWeatherParticle {
+                    vel: base_vel * (0.8 + 0.4 * hash2(i as i32, 71)),
+                    offset: Vec3::new(rx, ry, rz),
+                    phase,
+                },
+            ))
+            .id();
+        registry.weather_entities.push(ent);
+    }
+}
+
 fn apply_sky_atmosphere(
     sky: &str,
     clear_color: &mut ClearColor,
@@ -387,7 +695,7 @@ fn apply_sky_atmosphere(
         "sunset" => {
             clear_color.0 = Color::srgb(0.84, 0.50, 0.34);
             ambient.color = Color::srgb(1.0, 0.78, 0.62);
-            ambient.brightness = 320.0;
+            ambient.brightness = 240.0;
             sun.color = Color::srgb(1.0, 0.86, 0.68);
             sun.illuminance = 13_500.0;
             fog.color = Color::srgba(0.84, 0.52, 0.36, 1.0);
@@ -396,7 +704,7 @@ fn apply_sky_atmosphere(
         "night" => {
             clear_color.0 = Color::srgb(0.025, 0.038, 0.088);
             ambient.color = Color::srgb(0.42, 0.56, 0.92);
-            ambient.brightness = 180.0;
+            ambient.brightness = 140.0;
             sun.color = Color::srgb(0.55, 0.72, 1.0);
             sun.illuminance = 3_200.0;
             fog.color = Color::srgba(0.03, 0.045, 0.11, 1.0);
@@ -405,7 +713,7 @@ fn apply_sky_atmosphere(
         "studio" => {
             clear_color.0 = Color::srgb(0.24, 0.27, 0.33);
             ambient.color = Color::srgb(0.92, 0.95, 1.0);
-            ambient.brightness = 420.0;
+            ambient.brightness = 320.0;
             sun.color = Color::srgb(1.0, 0.98, 0.96);
             sun.illuminance = 10_000.0;
             fog.color = Color::srgba(0.24, 0.27, 0.33, 1.0);
@@ -414,7 +722,7 @@ fn apply_sky_atmosphere(
         _ => {
             clear_color.0 = Color::srgb(0.46, 0.73, 0.95);
             ambient.color = Color::srgb(0.84, 0.92, 1.0);
-            ambient.brightness = 360.0;
+            ambient.brightness = 260.0;
             sun.color = Color::srgb(1.0, 0.97, 0.91);
             sun.illuminance = 15_000.0;
             fog.color = Color::srgba(0.55, 0.78, 0.95, 1.0);
@@ -435,7 +743,26 @@ fn clear_active_scene(
     for l_ent in registry.spawned_lights.drain(..) {
         commands.entity(l_ent).despawn();
     }
+    for d_ent in registry.dynamic_lights.drain(..) {
+        commands.entity(d_ent).despawn();
+    }
+    for v_ent in registry.vfx_entities.drain(..) {
+        commands.entity(v_ent).despawn();
+    }
+    for w_ent in registry.weather_entities.drain(..) {
+        commands.entity(w_ent).despawn();
+    }
+    if let Some(cam) = registry.cam_ent {
+        commands
+            .entity(cam)
+            .remove::<Skybox>()
+            .remove::<GeneratedEnvironmentMapLight>()
+            .remove::<EnvironmentMapLight>();
+    }
     registry.part_meshes.clear();
+    registry.emissive_parts.clear();
+    registry.living_materials.clear();
+    registry.active_sky.clear();
     registry.player_mesh = None;
     sim.session = None;
     sim.is_fps = false;
@@ -520,10 +847,42 @@ fn load_game_into_scene(
 
     fixed_time.set_timestep_hz(game.world.tick_hz.max(1) as f64);
     apply_sky_atmosphere(&game.world.sky, clear_color, ambient, fog, sun);
+    apply_sky_cubemap_to_camera(&game.world.sky, registry.cam_ent, commands, images);
+    registry.active_sky = game.world.sky.clone();
 
     for (name, gm) in &game.parts {
-        let subs = build_part_submeshes(gm, meshes, materials, images);
+        let subs = build_part_submeshes(gm, meshes, materials, images, &mut registry.living_materials);
         registry.part_meshes.insert(name.clone(), subs);
+
+        // Track compact bright emissive parts so we can automatically attach real dynamic point lights
+        let bb = gm.aabb();
+        let he = bb.half_extents();
+        let max_dim = he[0].max(he[1]).max(he[2]);
+        if max_dim <= 4.5 {
+            if let Some(em_mat) = gm.material_palette().iter().find(|m| m.emissive >= 0.7) {
+                let c = bb.center();
+                registry.emissive_parts.insert(
+                    name.clone(),
+                    (em_mat.color, em_mat.emissive, Vec3::new(c[0], c[1], c[2])),
+                );
+            }
+        }
+    }
+
+    // Pool of up to 8 dynamic point lights that follow active compact emissive entities
+    for _ in 0..8 {
+        let ent = commands
+            .spawn((
+                PointLight {
+                    intensity: 0.0,
+                    range: 14.0,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_xyz(0.0, -500.0, 0.0),
+            ))
+            .id();
+        registry.dynamic_lights.push(ent);
     }
 
     for l in &game.lights {
@@ -548,10 +907,19 @@ fn load_game_into_scene(
         pm.apply_material(Material {
             color: [0.18, 0.82, 0.78],
             roughness: 0.45,
+            clearcoat: 0.25,
             ..Default::default()
         });
-        registry.player_mesh = Some(build_part_submeshes(&pm, meshes, materials, images));
+        registry.player_mesh = Some(build_part_submeshes(
+            &pm,
+            meshes,
+            materials,
+            images,
+            &mut registry.living_materials,
+        ));
     }
+
+    spawn_ambient_weather(&game.world.sky, commands, registry, materials);
 
     sim.game_title = game.world.title.clone();
     sim.status_error = None;
@@ -2850,6 +3218,7 @@ fn update_fps_look(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_simulation_and_sync(
     launcher: Res<LauncherState>,
     mut commands: Commands,
@@ -2857,7 +3226,10 @@ fn step_simulation_and_sync(
     mouse: Res<ButtonInput<MouseButton>>,
     mut sim: ResMut<SimState>,
     mut registry: ResMut<AssetRegistry>,
-    mut visuals: Query<(&mut Transform, &mut Visibility, &SimVisualEntity)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut shake: ResMut<CameraShakeState>,
+    mut visuals: Query<(&mut Transform, &mut Visibility), (With<SimVisualEntity>, Without<PointLight>)>,
+    mut dyn_lights: Query<(&mut Transform, &mut PointLight), Without<SimVisualEntity>>,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
@@ -2882,7 +3254,7 @@ fn step_simulation_and_sync(
     frame.look_yaw = sim.yaw;
     frame.look_pitch = sim.pitch;
 
-    let snap = {
+    let (snap, vfx_events, shake_events) = {
         let Some(session) = sim.session.as_mut() else {
             return;
         };
@@ -2890,11 +3262,207 @@ fn step_simulation_and_sync(
             sim.status_error = Some(format!("Game paused: {}", err.details));
             return;
         }
-        session.snapshot()
+        let snap = session.snapshot();
+        let (vfxs, shakes) = session.drain_vfx_and_shake();
+        (snap, vfxs, shakes)
     };
+
+    // Apply camera shake requests
+    if let Some(sh) = shake_events {
+        shake.intensity = shake.intensity.max(sh.intensity.clamp(0.0, 2.5));
+        let dur = sh.duration.clamp(0.05, 2.0);
+        if dur > shake.time_left {
+            shake.time_left = dur;
+            shake.total_dur = dur;
+        }
+    }
+
+    // Spawn real-time 3D/2D glowing VFX particles, shockwave rings, and explosion flash lights
+    if !vfx_events.is_empty() {
+        let sphere_h = registry.vfx_sphere.clone();
+        let ring_h = registry.vfx_ring.clone();
+        let seed_tick = snap.tick as i32;
+        for (ei, ev) in vfx_events.iter().enumerate() {
+            let origin = Vec3::from_array(ev.position);
+            let sc = ev.scale.clamp(0.25, 4.0);
+            let col = Color::srgb(ev.color[0], ev.color[1], ev.color[2]);
+            let em_gain = if ev.kind == "smoke" || ev.kind == "dust" {
+                0.25
+            } else {
+                4.2
+            };
+            let mat_h = materials.add(StandardMaterial {
+                base_color: if ev.kind == "smoke" || ev.kind == "dust" {
+                    Color::srgba(ev.color[0], ev.color[1], ev.color[2], 0.65)
+                } else {
+                    col
+                },
+                emissive: LinearRgba::rgb(
+                    ev.color[0] * em_gain,
+                    ev.color[1] * em_gain,
+                    ev.color[2] * em_gain,
+                ),
+                unlit: true,
+                alpha_mode: if ev.kind == "smoke" || ev.kind == "dust" {
+                    AlphaMode::Blend
+                } else {
+                    AlphaMode::Opaque
+                },
+                ..default()
+            });
+
+            match ev.kind.as_str() {
+                "ring" => {
+                    if let Some(ref rh) = ring_h {
+                        let ent = commands
+                            .spawn((
+                                Mesh3d(rh.clone()),
+                                MeshMaterial3d(mat_h),
+                                Transform::from_translation(origin + Vec3::Y * 0.15)
+                                    .with_scale(Vec3::splat(0.35 * sc)),
+                                VfxParticle {
+                                    vel: Vec3::ZERO,
+                                    gravity: 0.0,
+                                    age: 0.0,
+                                    max_age: 0.42,
+                                    start_scale: 0.35 * sc,
+                                    end_scale: 3.1 * sc,
+                                    is_ring: true,
+                                },
+                            ))
+                            .id();
+                        registry.vfx_entities.push(ent);
+                    }
+                }
+                "smoke" | "dust" => {
+                    if let Some(ref sh) = sphere_h {
+                        for pi in 0..6 {
+                            let k = seed_tick.wrapping_mul(31) + ei as i32 * 19 + pi;
+                            let vx = (hash2(k, 1) - 0.5) * 3.0 * sc;
+                            let vy = (0.8 + hash2(k, 2) * 2.4) * sc;
+                            let vz = (hash2(k, 3) - 0.5) * 3.0 * sc;
+                            let ent = commands
+                                .spawn((
+                                    Mesh3d(sh.clone()),
+                                    MeshMaterial3d(mat_h.clone()),
+                                    Transform::from_translation(origin)
+                                        .with_scale(Vec3::splat(0.35 * sc)),
+                                    VfxParticle {
+                                        vel: Vec3::new(vx, vy, vz),
+                                        gravity: -0.6,
+                                        age: 0.0,
+                                        max_age: 0.65 + hash2(k, 4) * 0.25,
+                                        start_scale: 0.35 * sc,
+                                        end_scale: 1.55 * sc,
+                                        is_ring: false,
+                                    },
+                                ))
+                                .id();
+                            registry.vfx_entities.push(ent);
+                        }
+                    }
+                }
+                "explosion" => {
+                    if let Some(ref sh) = sphere_h {
+                        for pi in 0..14 {
+                            let k = seed_tick.wrapping_mul(47) + ei as i32 * 29 + pi;
+                            let vx = (hash2(k, 11) - 0.5) * 11.0 * sc;
+                            let vy = (2.2 + hash2(k, 12) * 8.5) * sc;
+                            let vz = (hash2(k, 13) - 0.5) * 11.0 * sc;
+                            let ent = commands
+                                .spawn((
+                                    Mesh3d(sh.clone()),
+                                    MeshMaterial3d(mat_h.clone()),
+                                    Transform::from_translation(origin)
+                                        .with_scale(Vec3::splat(0.45 * sc)),
+                                    VfxParticle {
+                                        vel: Vec3::new(vx, vy, vz),
+                                        gravity: 13.5,
+                                        age: 0.0,
+                                        max_age: 0.42 + hash2(k, 14) * 0.28,
+                                        start_scale: 0.48 * sc,
+                                        end_scale: 0.02,
+                                        is_ring: false,
+                                    },
+                                ))
+                                .id();
+                            registry.vfx_entities.push(ent);
+                        }
+                    }
+                    let flash_ent = commands
+                        .spawn((
+                            PointLight {
+                                color: col,
+                                intensity: 95_000.0 * sc,
+                                range: (12.0 + sc * 8.0).clamp(10.0, 32.0),
+                                shadow_maps_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_translation(origin + Vec3::Y * 0.4),
+                            VfxFlashLight {
+                                age: 0.0,
+                                max_age: 0.38,
+                                peak_intensity: 95_000.0 * sc,
+                            },
+                        ))
+                        .id();
+                    registry.vfx_entities.push(flash_ent);
+                }
+                _ => {
+                    // "sparks" | "hit"
+                    if let Some(ref sh) = sphere_h {
+                        for pi in 0..8 {
+                            let k = seed_tick.wrapping_mul(53) + ei as i32 * 17 + pi;
+                            let vx = (hash2(k, 21) - 0.5) * 8.5 * sc;
+                            let vy = (1.5 + hash2(k, 22) * 5.5) * sc;
+                            let vz = (hash2(k, 23) - 0.5) * 8.5 * sc;
+                            let ent = commands
+                                .spawn((
+                                    Mesh3d(sh.clone()),
+                                    MeshMaterial3d(mat_h.clone()),
+                                    Transform::from_translation(origin)
+                                        .with_scale(Vec3::splat(0.22 * sc)),
+                                    VfxParticle {
+                                        vel: Vec3::new(vx, vy, vz),
+                                        gravity: 11.0,
+                                        age: 0.0,
+                                        max_age: 0.28 + hash2(k, 24) * 0.16,
+                                        start_scale: 0.22 * sc,
+                                        end_scale: 0.01,
+                                        is_ring: false,
+                                    },
+                                ))
+                                .id();
+                            registry.vfx_entities.push(ent);
+                        }
+                    }
+                    let flash_ent = commands
+                        .spawn((
+                            PointLight {
+                                color: col,
+                                intensity: 36_000.0 * sc,
+                                range: 10.0,
+                                shadow_maps_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_translation(origin),
+                            VfxFlashLight {
+                                age: 0.0,
+                                max_age: 0.22,
+                                peak_intensity: 36_000.0 * sc,
+                            },
+                        ))
+                        .id();
+                    registry.vfx_entities.push(flash_ent);
+                }
+            }
+        }
+    }
 
     let hide_fps_player = sim.is_fps && sim.camera_idx == 0;
     let mut alive = HashSet::with_capacity(snap.entities.len());
+    let mut dynamic_light_targets: Vec<(Vec3, [f32; 3], f32)> = Vec::with_capacity(8);
+
     for ent in &snap.entities {
         alive.insert(ent.entity_id);
         let pos = Vec3::from_array(ent.position);
@@ -2904,6 +3472,15 @@ fn step_simulation_and_sync(
             ent.rotation[2],
             ent.rotation[3],
         );
+
+        if dynamic_light_targets.len() < registry.dynamic_lights.len() {
+            if let Some(ref pname) = ent.part_name {
+                if let Some(&(col, em, local_c)) = registry.emissive_parts.get(pname) {
+                    dynamic_light_targets.push((pos + rot * local_c, col, em));
+                }
+            }
+        }
+
         let target_vis = if ent.is_player && hide_fps_player {
             Visibility::Hidden
         } else {
@@ -2911,7 +3488,7 @@ fn step_simulation_and_sync(
         };
 
         if let Some(&bevy_ent) = registry.spawned.get(&ent.entity_id) {
-            if let Ok((mut tf, mut vis, _)) = visuals.get_mut(bevy_ent) {
+            if let Ok((mut tf, mut vis)) = visuals.get_mut(bevy_ent) {
                 tf.translation = pos;
                 tf.rotation = rot;
                 *vis = target_vis;
@@ -2950,6 +3527,20 @@ fn step_simulation_and_sync(
                         .id();
                     registry.spawned.insert(ent.entity_id, parent);
                 }
+            }
+        }
+    }
+
+    // Position pooled dynamic emissive point lights
+    for (idx, &light_ent) in registry.dynamic_lights.iter().enumerate() {
+        if let Ok((mut tf, mut pl)) = dyn_lights.get_mut(light_ent) {
+            if let Some(&(lpos, col, em)) = dynamic_light_targets.get(idx) {
+                tf.translation = lpos;
+                pl.color = Color::srgb(col[0], col[1], col[2]);
+                pl.intensity = em * 22_000.0;
+                pl.range = 14.0;
+            } else {
+                pl.intensity = 0.0;
             }
         }
     }
@@ -3074,6 +3665,148 @@ fn update_camera(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn update_vfx_and_atmosphere(
+    launcher: Res<LauncherState>,
+    time: Res<Time>,
+    mut commands: Commands,
+    mut shake: ResMut<CameraShakeState>,
+    mut registry: ResMut<AssetRegistry>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut cam_q: Query<
+        &mut Transform,
+        (
+            With<MainCamera>,
+            Without<VfxParticle>,
+            Without<AmbientWeatherParticle>,
+        ),
+    >,
+    mut vfx_q: Query<
+        (Entity, &mut Transform, &mut VfxParticle),
+        (Without<MainCamera>, Without<AmbientWeatherParticle>),
+    >,
+    mut flash_q: Query<(Entity, &mut PointLight, &mut VfxFlashLight)>,
+    mut weather_q: Query<
+        (&mut Transform, &mut AmbientWeatherParticle),
+        (Without<MainCamera>, Without<VfxParticle>),
+    >,
+) {
+    if launcher.screen != AppScreen::Playing || launcher.paused {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let elapsed = time.elapsed_secs();
+
+    // 1. Damped procedural camera shake
+    let mut cam_pos = Vec3::ZERO;
+    if let Ok(mut cam_tf) = cam_q.single_mut() {
+        if shake.time_left > 0.0 {
+            shake.time_left = (shake.time_left - dt).max(0.0);
+            shake.phase += dt * 44.0;
+            let norm_t = if shake.total_dur > 1e-4 {
+                (shake.time_left / shake.total_dur).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let amp = shake.intensity * norm_t * norm_t;
+            let ox = (shake.phase * 1.13).sin() * amp * 0.28;
+            let oy = (shake.phase * 1.71).cos() * amp * 0.24;
+            let roll = (shake.phase * 0.92).sin() * amp * 0.025;
+            let right = cam_tf.right().as_vec3();
+            let up = cam_tf.up().as_vec3();
+            cam_tf.translation += right * ox + up * oy;
+            cam_tf.rotation *= Quat::from_rotation_z(roll);
+            if shake.time_left <= 0.0 {
+                shake.intensity = 0.0;
+            }
+        }
+        cam_pos = cam_tf.translation;
+    }
+
+    // 2. Step and despawn VFX particles & shockwave rings
+    let mut expired = Vec::new();
+    for (ent, mut tf, mut p) in &mut vfx_q {
+        p.age += dt;
+        if p.age >= p.max_age {
+            expired.push(ent);
+            continue;
+        }
+        let t = (p.age / p.max_age).clamp(0.0, 1.0);
+        p.vel.y -= p.gravity * dt;
+        tf.translation += p.vel * dt;
+        let sc = p.start_scale + (p.end_scale - p.start_scale) * t;
+        if p.is_ring {
+            tf.scale = Vec3::new(sc, (0.28 * (1.0 - t)).max(0.02), sc);
+        } else {
+            tf.scale = Vec3::splat(sc.max(0.01));
+        }
+    }
+
+    // 3. Decay and despawn transient explosion flash lights
+    for (ent, mut pl, mut fl) in &mut flash_q {
+        fl.age += dt;
+        if fl.age >= fl.max_age {
+            expired.push(ent);
+            continue;
+        }
+        let t = (1.0 - fl.age / fl.max_age).clamp(0.0, 1.0);
+        pl.intensity = fl.peak_intensity * t * t;
+    }
+
+    if !expired.is_empty() {
+        for ent in &expired {
+            commands.entity(*ent).despawn();
+        }
+        registry.vfx_entities.retain(|e| !expired.contains(e));
+    }
+
+    // 4. Gently animate ambient weather particles around the camera
+    let is_night = registry.active_sky == "night";
+    for (mut tf, mut wp) in &mut weather_q {
+        let sway = if is_night {
+            Vec3::ZERO
+        } else {
+            Vec3::new(
+                (elapsed * 0.9 + wp.phase).sin() * 0.45,
+                (elapsed * 0.6 + wp.phase * 1.3).cos() * 0.22,
+                (elapsed * 0.8 + wp.phase * 0.7).cos() * 0.45,
+            )
+        };
+        let vel = wp.vel;
+        wp.offset += (vel + sway) * dt;
+        // Wrap offsets cleanly inside a 30x16x30 volume centered on the camera
+        wp.offset.x = (wp.offset.x + 15.0).rem_euclid(30.0) - 15.0;
+        wp.offset.y = (wp.offset.y + 6.0).rem_euclid(16.0) - 6.0;
+        wp.offset.z = (wp.offset.z + 15.0).rem_euclid(30.0) - 15.0;
+        tf.translation = cam_pos + wp.offset;
+    }
+
+    // 5. Living materials: subtle animated water shimmer & emissive neon breathing
+    for (mat_h, kind, base_em) in &registry.living_materials {
+        if let Some(mut mat) = materials.get_mut(mat_h) {
+            match kind {
+                LivingMatKind::Water => {
+                    let wave = (elapsed * 2.1).sin() * 0.5 + 0.5;
+                    mat.perceptual_roughness = 0.88 + 0.14 * wave;
+                    mat.emissive = LinearRgba::rgb(
+                        base_em.red + 0.015 * wave,
+                        base_em.green + 0.045 * wave,
+                        base_em.blue + 0.065 * wave,
+                    );
+                }
+                LivingMatKind::EmissivePulse => {
+                    let pulse = 0.88 + 0.22 * (elapsed * 3.4).sin();
+                    mat.emissive = LinearRgba::rgb(
+                        base_em.red * pulse,
+                        base_em.green * pulse,
+                        base_em.blue * pulse,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn update_hud(
     launcher: Res<LauncherState>,
     sim: Res<SimState>,
@@ -3146,7 +3879,7 @@ fn update_hud(
 }
 
 // ============================================================================
-// MULTI-MATERIAL MESH & PROCEDURAL PBR TEXTURE BAKING
+// MULTI-MATERIAL MESH & PROCEDURAL PBR TEXTURE BAKING (NORMAL + MR + CLEARCOAT)
 // ============================================================================
 
 fn build_part_submeshes(
@@ -3154,12 +3887,14 @@ fn build_part_submeshes(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
+    living_materials: &mut Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
 ) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
     let palette = gm.material_palette();
-    let mut buckets: Vec<Vec<[u32; 3]>> = vec![Vec::new(); palette.len()];
+    let vnorms = gm.compute_vertex_normals();
+    let mut buckets: Vec<Vec<(usize, [u32; 3])>> = vec![Vec::new(); palette.len()];
     for (ti, &tri) in gm.triangles.iter().enumerate() {
         let mi = (gm.tri_materials.get(ti).copied().unwrap_or(0) as usize).min(palette.len() - 1);
-        buckets[mi].push(tri);
+        buckets[mi].push((ti, tri));
     }
 
     let mut out = Vec::new();
@@ -3168,9 +3903,17 @@ fn build_part_submeshes(
             continue;
         }
         let m = &palette[mi];
-        let bevy_mesh = tris_to_bevy_mesh(&gm.positions, &tris, m.pattern_scale);
+        let bevy_mesh = tris_to_bevy_mesh(&gm.positions, &vnorms, &tris, m.pattern_scale);
         let mesh_h = meshes.add(bevy_mesh);
-        let mat_h = materials.add(build_standard_material(m, images));
+        let std_mat = build_standard_material(m, images);
+        let base_em = std_mat.emissive;
+        let mat_h = materials.add(std_mat);
+
+        if m.pattern == SurfacePattern::Water {
+            living_materials.push((mat_h.clone(), LivingMatKind::Water, base_em));
+        } else if m.emissive >= 0.85 {
+            living_materials.push((mat_h.clone(), LivingMatKind::EmissivePulse, base_em));
+        }
         out.push((mesh_h, mat_h));
     }
     out
@@ -3182,29 +3925,43 @@ fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> Standard
     } else {
         AlphaMode::Opaque
     };
-    let (base_tex, emissive_tex) = if m.pattern != SurfacePattern::Solid {
-        let (albedo_img, em_img) = bake_pattern_textures(m.pattern);
-        (
-            Some(images.add(albedo_img)),
-            em_img.map(|img| images.add(img)),
-        )
-    } else {
-        (None, None)
-    };
+    let (base_tex, normal_tex, mr_tex, emissive_tex, use_mr_tex) =
+        if m.pattern != SurfacePattern::Solid {
+            let (albedo_img, normal_img, mr_img, em_img) =
+                bake_pattern_textures(m.pattern, m.roughness, m.metallic);
+            (
+                Some(images.add(albedo_img)),
+                Some(images.add(normal_img)),
+                Some(images.add(mr_img)),
+                em_img.map(|img| images.add(img)),
+                true,
+            )
+        } else {
+            (None, None, None, None, false)
+        };
     let emissive_color = if emissive_tex.is_some() {
-        LinearRgba::rgb(1.35, 1.35, 1.35)
+        LinearRgba::rgb(1.45, 1.45, 1.45)
     } else {
         LinearRgba::rgb(
-            m.color[0] * m.emissive * 1.35,
-            m.color[1] * m.emissive * 1.35,
-            m.color[2] * m.emissive * 1.35,
+            m.color[0] * m.emissive * 1.45,
+            m.color[1] * m.emissive * 1.45,
+            m.color[2] * m.emissive * 1.45,
         )
     };
+    let clearcoat = m.clearcoat.clamp(0.0, 1.0);
     StandardMaterial {
         base_color: Color::srgba(m.color[0], m.color[1], m.color[2], m.opacity),
         base_color_texture: base_tex,
-        metallic: m.metallic,
-        perceptual_roughness: m.roughness.clamp(0.08, 1.0),
+        normal_map_texture: normal_tex,
+        metallic_roughness_texture: mr_tex,
+        metallic: if use_mr_tex { 1.0 } else { m.metallic.clamp(0.0, 1.0) },
+        perceptual_roughness: if use_mr_tex {
+            1.0
+        } else {
+            m.roughness.clamp(0.06, 1.0)
+        },
+        clearcoat,
+        clearcoat_perceptual_roughness: if clearcoat > 0.01 { 0.08 } else { 0.1 },
         emissive: emissive_color,
         emissive_texture: emissive_tex,
         alpha_mode,
@@ -3212,24 +3969,35 @@ fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> Standard
     }
 }
 
-fn tris_to_bevy_mesh(positions_src: &[[f32; 3]], tris: &[[u32; 3]], uv_scale: f32) -> Mesh {
+fn tris_to_bevy_mesh(
+    positions_src: &[[f32; 3]],
+    vnorms: &[[f32; 3]],
+    tris: &[(usize, [u32; 3])],
+    uv_scale: f32,
+) -> Mesh {
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(tris.len() * 3);
     let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
     let sc = uv_scale.max(0.05) * 0.25;
 
-    for &[i0, i1, i2] in tris {
+    for &(ti, [i0, i1, i2]) in tris {
         let p0 = Vec3::from_array(positions_src[i0 as usize]);
         let p1 = Vec3::from_array(positions_src[i1 as usize]);
         let p2 = Vec3::from_array(positions_src[i2 as usize]);
-        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-        let n_arr = n.to_array();
+        let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let base_vn = ti * 3;
+        let corner_norms = if base_vn + 2 < vnorms.len() {
+            [vnorms[base_vn], vnorms[base_vn + 1], vnorms[base_vn + 2]]
+        } else {
+            let na = face_n.to_array();
+            [na, na, na]
+        };
         let base = positions.len() as u32;
 
-        let ax = n.x.abs();
-        let ay = n.y.abs();
-        let az = n.z.abs();
+        let ax = face_n.x.abs();
+        let ay = face_n.y.abs();
+        let az = face_n.z.abs();
         let proj = |p: Vec3| -> [f32; 2] {
             if ay >= ax && ay >= az {
                 [p.x * sc, p.z * sc]
@@ -3240,7 +4008,7 @@ fn tris_to_bevy_mesh(positions_src: &[[f32; 3]], tris: &[[u32; 3]], uv_scale: f3
             }
         };
 
-        for p in [p0, p1, p2] {
+        for (p, n_arr) in [p0, p1, p2].into_iter().zip(corner_norms) {
             positions.push(p.to_array());
             normals.push(n_arr);
             uvs.push(proj(p));
@@ -3255,10 +4023,12 @@ fn tris_to_bevy_mesh(positions_src: &[[f32; 3]], tris: &[[u32; 3]], uv_scale: f3
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_indices(Indices::U32(indices));
+    // Generate MikkTSpace vertex tangents so Bevy normal maps render crisp 3D surface relief
+    let _ = mesh.generate_tangents();
     mesh
 }
 
-fn make_repeating_rgba_image(size: u32, data: Vec<u8>) -> Image {
+fn make_repeating_rgba_image(size: u32, data: Vec<u8>, srgb: bool) -> Image {
     let mut img = Image::new(
         Extent3d {
             width: size,
@@ -3267,7 +4037,11 @@ fn make_repeating_rgba_image(size: u32, data: Vec<u8>) -> Image {
         },
         TextureDimension::D2,
         data,
-        TextureFormat::Rgba8UnormSrgb,
+        if srgb {
+            TextureFormat::Rgba8UnormSrgb
+        } else {
+            TextureFormat::Rgba8Unorm
+        },
         RenderAssetUsages::default(),
     );
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -3285,41 +4059,113 @@ fn hash2(x: i32, y: i32) -> f32 {
     (n as f32) / (u32::MAX as f32)
 }
 
-fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
+/// Seamless periodic 2D value noise with integer period `period` so baked textures tile with zero seams.
+fn tile_noise_2d(u: f32, v: f32, period: i32) -> f32 {
+    let x = u * period as f32;
+    let y = v * period as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let x0 = ix.rem_euclid(period);
+    let y0 = iy.rem_euclid(period);
+    let x1 = (x0 + 1).rem_euclid(period);
+    let y1 = (y0 + 1).rem_euclid(period);
+    let a = hash2(x0, y0);
+    let b = hash2(x1, y0);
+    let c = hash2(x0, y1);
+    let d = hash2(x1, y1);
+    let top = a + (b - a) * ux;
+    let bot = c + (d - c) * ux;
+    top + (bot - top) * uy
+}
+
+/// Bake seamless 256x256 PBR texture set: `(albedo_srgb, normal_linear, metallic_roughness_linear, emissive_opt)`.
+fn bake_pattern_textures(
+    pattern: SurfacePattern,
+    base_rough: f32,
+    base_metal: f32,
+) -> (Image, Image, Image, Option<Image>) {
     const S: u32 = 256;
-    let mut albedo = vec![255u8; (S * S * 4) as usize];
+    let count = (S * S) as usize;
+    let mut albedo = vec![255u8; count * 4];
+    let mut mr = vec![255u8; count * 4];
+    let mut heights = vec![0.5f32; count];
     let mut emissive = if matches!(pattern, SurfacePattern::Windows | SurfacePattern::Grid) {
-        Some(vec![0u8; (S * S * 4) as usize])
+        Some(vec![0u8; count * 4])
     } else {
         None
+    };
+
+    let base_r = base_rough.clamp(0.06, 0.98);
+    let base_m = base_metal.clamp(0.0, 1.0);
+    let bump_strength: f32 = match pattern {
+        SurfacePattern::Brick | SurfacePattern::Hex | SurfacePattern::Grid => 2.6,
+        SurfacePattern::Wood | SurfacePattern::Concrete | SurfacePattern::Windows => 1.9,
+        SurfacePattern::Water | SurfacePattern::Sand => 1.5,
+        SurfacePattern::Marble | SurfacePattern::Checker => 0.7,
+        _ => 1.4,
     };
 
     for y in 0..S {
         for x in 0..S {
             let u = x as f32 / S as f32;
             let v = y as f32 / S as f32;
-            let idx = ((y * S + x) * 4) as usize;
+            let p_idx = (y * S + x) as usize;
+            let idx = p_idx * 4;
             let (mut r, mut g, mut b) = (1.0f32, 1.0f32, 1.0f32);
+            let mut rough = base_r;
+            let mut metal = base_m;
+            let mut h_val = 0.5f32;
             let mut em = [0.0f32; 3];
 
             match pattern {
                 SurfacePattern::Asphalt => {
-                    let h = hash2(x as i32, y as i32);
-                    let f = 0.72 + 0.36 * h;
-                    r = f;
-                    g = f;
-                    b = f;
+                    let g1 = tile_noise_2d(u, v, 16);
+                    let g2 = tile_noise_2d(u, v, 48);
+                    let puddle = tile_noise_2d(u, v, 4);
+                    let grain = 0.76 + 0.28 * g1 + 0.14 * g2;
+                    r = grain;
+                    g = grain;
+                    b = grain;
+                    h_val = 0.35 + 0.45 * g1 + 0.20 * g2;
+                    if puddle > 0.58 {
+                        let wet = ((puddle - 0.58) / 0.42).clamp(0.0, 1.0);
+                        let dark = 1.0 - 0.36 * wet;
+                        r *= dark;
+                        g *= dark;
+                        b *= dark;
+                        rough = base_r * (1.0 - wet) + 0.10 * wet;
+                        h_val = h_val * (1.0 - wet) + 0.48 * wet;
+                    } else {
+                        rough = (base_r + 0.16 * (g2 - 0.5)).clamp(0.18, 0.94);
+                    }
                 }
                 SurfacePattern::Grid => {
                     let fx = (u * 4.0).fract();
                     let fy = (v * 4.0).fract();
                     let d = fx.min(1.0 - fx).min(fy.min(1.0 - fy));
-                    if d < 0.04 {
-                        em = [0.2, 0.85, 1.0];
+                    if d < 0.036 {
+                        em = [0.22, 0.88, 1.0];
+                        r = 1.0;
+                        g = 1.0;
+                        b = 1.0;
+                        rough = 0.18;
+                        h_val = 0.25;
+                    } else if d < 0.075 {
+                        r = 0.68;
+                        g = 0.70;
+                        b = 0.76;
+                        h_val = 0.45;
                     } else {
-                        r = 0.72;
-                        g = 0.72;
-                        b = 0.78;
+                        let n = tile_noise_2d(u, v, 16);
+                        let f = 0.84 + 0.10 * n;
+                        r = f;
+                        g = f;
+                        b = (f * 1.03).min(1.0);
+                        h_val = 0.72 + 0.04 * n;
                     }
                 }
                 SurfacePattern::Windows => {
@@ -3329,6 +4175,9 @@ fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
                     let fy = (v * 8.0).fract();
                     if fx > 0.16 && fx < 0.84 && fy > 0.22 && fy < 0.78 {
                         let h = hash2(cx, cy);
+                        h_val = 0.28;
+                        rough = 0.12;
+                        metal = base_m.max(0.25);
                         if h > 0.62 {
                             em = if h > 0.88 {
                                 [1.0, 0.28, 0.68]
@@ -3337,49 +4186,78 @@ fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
                             } else {
                                 [1.0, 0.78, 0.35]
                             };
-                            r = 0.9;
-                            g = 0.9;
-                            b = 0.95;
+                            r = 0.92;
+                            g = 0.92;
+                            b = 0.96;
                         } else {
-                            r = 0.45;
-                            g = 0.48;
-                            b = 0.55;
+                            r = 0.42;
+                            g = 0.46;
+                            b = 0.54;
                         }
                     } else {
-                        r = 0.78;
-                        g = 0.80;
-                        b = 0.85;
+                        let n = tile_noise_2d(u, v, 32);
+                        r = 0.76 + 0.08 * n;
+                        g = 0.78 + 0.08 * n;
+                        b = 0.83 + 0.08 * n;
+                        rough = 0.72;
+                        h_val = 0.82;
                     }
                 }
                 SurfacePattern::BrushedMetal => {
-                    let s = hash2((x / 8) as i32, y as i32);
-                    let seam = (u * 2.0).fract() < 0.02 || (v * 2.0).fract() < 0.02;
-                    let f = if seam { 0.55 } else { 0.84 + 0.22 * s };
+                    let s = tile_noise_2d(u, v * 4.0, 12);
+                    let seam_x = (u * 2.0).fract();
+                    let seam_y = (v * 2.0).fract();
+                    let seam = seam_x < 0.02 || seam_y < 0.02;
+                    let f = if seam { 0.52 } else { 0.84 + 0.20 * s };
                     r = f;
                     g = f;
                     b = f;
+                    rough = if seam {
+                        0.72
+                    } else {
+                        (base_r + (s - 0.5) * 0.14).clamp(0.10, 0.75)
+                    };
+                    h_val = if seam { 0.18 } else { 0.65 + 0.12 * s };
                 }
                 SurfacePattern::Carbon => {
                     let w = (((x / 4) + (y / 4)) & 1) == 0;
-                    let f = if w { 1.0 } else { 0.62 };
+                    let f = if w { 1.0 } else { 0.64 };
                     r = f;
                     g = f;
                     b = f;
+                    rough = if w {
+                        (base_r * 0.72).max(0.12)
+                    } else {
+                        (base_r * 1.25).min(0.76)
+                    };
+                    h_val = if w { 0.75 } else { 0.38 };
                 }
                 SurfacePattern::Checker => {
                     let w = (((x / 32) + (y / 32)) & 1) == 0;
-                    let f = if w { 1.0 } else { 0.38 };
+                    let f = if w { 1.0 } else { 0.36 };
                     r = f;
                     g = f;
                     b = f;
+                    h_val = if w { 0.56 } else { 0.44 };
                 }
                 SurfacePattern::Concrete => {
-                    let h = hash2((x / 2) as i32, (y / 2) as i32);
-                    let seam = (u * 2.0).fract() < 0.015 || (v * 2.0).fract() < 0.015;
-                    let f = if seam { 0.65 } else { 0.80 + 0.24 * h };
+                    let n1 = tile_noise_2d(u, v, 8);
+                    let n2 = tile_noise_2d(u, v, 32);
+                    let seam = (u * 2.0).fract() < 0.018 || (v * 2.0).fract() < 0.018;
+                    let f = if seam {
+                        0.62
+                    } else {
+                        0.78 + 0.22 * n1 + 0.10 * n2
+                    };
                     r = f;
                     g = f;
                     b = f;
+                    rough = (0.72 + 0.18 * n2).clamp(0.55, 0.96);
+                    h_val = if seam {
+                        0.15
+                    } else {
+                        0.55 + 0.22 * n1 + 0.15 * n2
+                    };
                 }
                 SurfacePattern::Hex => {
                     let hx = u * 6.0;
@@ -3388,18 +4266,136 @@ fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
                     let rx = (hx + if (row as i32 & 1) != 0 { 0.5 } else { 0.0 }).fract() - 0.5;
                     let ry = (hy * 1.1547).fract() - 0.5;
                     let d = (rx.abs() * 1.15 + ry.abs() * 0.65).max(rx.abs());
-                    let f = if d > 0.44 { 0.48 } else { 0.96 };
-                    r = f;
-                    g = f;
-                    b = f;
+                    if d > 0.44 {
+                        r = 0.44;
+                        g = 0.45;
+                        b = 0.48;
+                        rough = 0.78;
+                        h_val = 0.18;
+                    } else {
+                        let bevel = (1.0 - (d / 0.44).powi(4)) * 0.16 + 0.88;
+                        r = bevel;
+                        g = bevel;
+                        b = bevel;
+                        h_val = 0.82 - (d / 0.44).powi(4) * 0.32;
+                    }
+                }
+                SurfacePattern::Brick => {
+                    let rows = 8.0;
+                    let cols = 4.0;
+                    let row_f = v * rows;
+                    let row_i = row_f.floor() as i32;
+                    let fy = row_f.fract();
+                    let stagger = if (row_i & 1) != 0 { 0.5 } else { 0.0 };
+                    let col_f = u * cols + stagger;
+                    let col_i = (col_f.floor() as i32).rem_euclid(cols as i32);
+                    let fx = col_f.fract();
+                    let mortar = fx < 0.05 || fx > 0.95 || fy < 0.10 || fy > 0.90;
+                    let grain = tile_noise_2d(u, v, 32);
+                    if mortar {
+                        r = 0.66 + 0.10 * grain;
+                        g = 0.64 + 0.10 * grain;
+                        b = 0.60 + 0.08 * grain;
+                        rough = 0.95;
+                        h_val = 0.15 + 0.08 * grain;
+                    } else {
+                        let bh = hash2(col_i, row_i.rem_euclid(rows as i32));
+                        let shade = 0.76 + 0.30 * bh + 0.12 * (grain - 0.5);
+                        r = (shade * (0.96 + 0.08 * bh)).min(1.0);
+                        g = (shade * (0.92 + 0.06 * grain)).min(1.0);
+                        b = (shade * 0.88).min(1.0);
+                        rough = (base_r * 0.6 + 0.32 + 0.14 * grain).clamp(0.55, 0.92);
+                        h_val = 0.76 + 0.14 * grain;
+                    }
+                }
+                SurfacePattern::Wood => {
+                    let planks = 4.0;
+                    let pf = v * planks;
+                    let pi = (pf.floor() as i32).rem_euclid(planks as i32);
+                    let py = pf.fract();
+                    let ph = hash2(pi, 19);
+                    let warp = tile_noise_2d(u, v, 6) * 2.4;
+                    let rings = ((v * std::f32::consts::TAU * 6.0 + warp).sin() * 0.5 + 0.5).powf(1.3);
+                    let fine = tile_noise_2d(u, v, 32);
+                    let seam = py < 0.032 || py > 0.968;
+                    if seam {
+                        r = 0.36;
+                        g = 0.34;
+                        b = 0.32;
+                        rough = 0.88;
+                        h_val = 0.14;
+                    } else {
+                        let shade = (0.74 + 0.28 * rings + 0.10 * (fine - 0.5)) * (0.88 + 0.22 * ph);
+                        r = shade.min(1.0);
+                        g = (shade * 0.97).min(1.0);
+                        b = (shade * 0.92).min(1.0);
+                        rough = (0.40 + 0.28 * (1.0 - rings)).clamp(0.28, 0.78);
+                        h_val = 0.62 + 0.22 * rings + 0.08 * fine;
+                    }
+                }
+                SurfacePattern::Grass => {
+                    let m_n = tile_noise_2d(u, v, 4);
+                    let mid = tile_noise_2d(u, v, 16);
+                    let blade = tile_noise_2d(u, v, 48);
+                    let lush = 0.72 + 0.30 * m_n + 0.16 * mid + 0.14 * (blade - 0.5);
+                    r = (lush * (0.90 + 0.18 * m_n)).min(1.0);
+                    g = (lush * 1.04).min(1.0);
+                    b = (lush * 0.84).min(1.0);
+                    rough = (0.78 + 0.16 * blade).clamp(0.68, 0.96);
+                    h_val = 0.28 + 0.32 * mid + 0.40 * blade;
+                }
+                SurfacePattern::Water => {
+                    let n1 = tile_noise_2d(u, v, 6);
+                    let n2 = tile_noise_2d(u, v, 12);
+                    let tau = std::f32::consts::TAU;
+                    let w1 = (u * tau * 3.0 + v * tau * 2.0 + n1 * 2.4).sin();
+                    let w2 = (u * -tau * 2.0 + v * tau * 4.0 + n2 * 2.0).cos();
+                    let caustic = (w1 * w2).abs().powf(2.5);
+                    let tint = 0.84 + 0.18 * (w1 * 0.5 + 0.5);
+                    r = (tint * 0.90 + caustic * 0.12).min(1.0);
+                    g = (tint * 0.98 + caustic * 0.16).min(1.0);
+                    b = (tint * 1.06 + caustic * 0.18).min(1.0);
+                    rough = (0.06 + 0.06 * (1.0 - w1 * w1)).clamp(0.05, 0.16);
+                    h_val = 0.5 + 0.24 * w1 + 0.18 * w2;
+                }
+                SurfacePattern::Sand => {
+                    let warp = tile_noise_2d(u, v, 4) * 2.2;
+                    let tau = std::f32::consts::TAU;
+                    let ripple = (u * tau * 4.0 + v * tau * 1.0 + warp).sin();
+                    let grain = tile_noise_2d(u, v, 48);
+                    let shade = 0.86 + 0.14 * ripple + 0.10 * (grain - 0.5);
+                    r = shade.min(1.0);
+                    g = (shade * 0.98).min(1.0);
+                    b = (shade * 0.93).min(1.0);
+                    rough = (0.80 + 0.12 * (grain - 0.5)).clamp(0.62, 0.95);
+                    h_val = 0.5 + 0.32 * ripple + 0.12 * grain;
+                }
+                SurfacePattern::Marble => {
+                    let fbm = tile_noise_2d(u, v, 4) * 0.65 + tile_noise_2d(u, v, 12) * 0.35;
+                    let tau = std::f32::consts::TAU;
+                    let vein = (u * tau * 2.0 + v * tau * 1.0 + fbm * 4.5).sin().abs();
+                    let sharp = (1.0 - vein).powf(5.0);
+                    let shade = (1.02 - 0.32 * sharp + 0.06 * (fbm - 0.5)).clamp(0.55, 1.0);
+                    r = shade;
+                    g = (shade * 0.99).min(1.0);
+                    b = (shade * 0.97).min(1.0);
+                    rough = (0.12 + 0.18 * sharp).clamp(0.08, 0.35);
+                    h_val = 0.65 - 0.16 * sharp + 0.08 * fbm;
                 }
                 SurfacePattern::Solid => {}
             }
 
+            heights[p_idx] = h_val;
             albedo[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
             albedo[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
             albedo[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
             albedo[idx + 3] = 255;
+
+            // glTF / Bevy MetallicRoughness convention: G = roughness, B = metallic (linear)
+            mr[idx] = 255;
+            mr[idx + 1] = (rough.clamp(0.04, 1.0) * 255.0) as u8;
+            mr[idx + 2] = (metal.clamp(0.0, 1.0) * 255.0) as u8;
+            mr[idx + 3] = 255;
 
             if let Some(ref mut ebuf) = emissive {
                 ebuf[idx] = (em[0].clamp(0.0, 1.0) * 255.0) as u8;
@@ -3410,8 +4406,33 @@ fn bake_pattern_textures(pattern: SurfacePattern) -> (Image, Option<Image>) {
         }
     }
 
+    // Bake seamless wrapping Sobel tangent-space Normal Map (linear Rgba8Unorm)
+    let mut normal_buf = vec![255u8; count * 4];
+    let si = S as i32;
+    for y in 0..S {
+        let ym = ((y as i32 - 1).rem_euclid(si)) as u32;
+        let yp = ((y as i32 + 1).rem_euclid(si)) as u32;
+        for x in 0..S {
+            let xm = ((x as i32 - 1).rem_euclid(si)) as u32;
+            let xp = ((x as i32 + 1).rem_euclid(si)) as u32;
+            let h = |xx: u32, yy: u32| heights[(yy * S + xx) as usize];
+            let gx = (h(xp, ym) + 2.0 * h(xp, y) + h(xp, yp))
+                - (h(xm, ym) + 2.0 * h(xm, y) + h(xm, yp));
+            let gy = (h(xm, yp) + 2.0 * h(x, yp) + h(xp, yp))
+                - (h(xm, ym) + 2.0 * h(x, ym) + h(xp, ym));
+            let n = Vec3::new(-gx * bump_strength, -gy * bump_strength, 1.0).normalize();
+            let idx = ((y * S + x) * 4) as usize;
+            normal_buf[idx] = ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            normal_buf[idx + 1] = ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            normal_buf[idx + 2] = ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            normal_buf[idx + 3] = 255;
+        }
+    }
+
     (
-        make_repeating_rgba_image(S, albedo),
-        emissive.map(|buf| make_repeating_rgba_image(S, buf)),
+        make_repeating_rgba_image(S, albedo, true),
+        make_repeating_rgba_image(S, normal_buf, false),
+        make_repeating_rgba_image(S, mr, false),
+        emissive.map(|buf| make_repeating_rgba_image(S, buf, true)),
     )
 }
