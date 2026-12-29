@@ -261,7 +261,8 @@ El bloque opcional `hud { ... }` (widgets `bar`, `text`, `table`, `banner`) se d
 
 - `on_init { ... }` — Ejecutado una vez en el tick `0`.
 - `on_tick(dt) { ... }` — Ejecutado cada tick fijo (`dt = 1.0 / tick_hz`).
-- `on_input(inp) { ... }` — Recibe `inp.move: vec3` (WASD normalizado), `inp.look: (f32, f32)`, `inp.jump: bool`, `inp.fire: bool`, `inp.use: bool`, `inp.alt: bool`.
+- `on_input(inp) { ... }` — Recibe `inp.move: vec3`, `inp.look_yaw: f32`, `inp.look_pitch: f32` (radianes), `inp.jump: bool`, `inp.fire: bool`, `inp.use: bool`, `inp.alt: bool`.
+  - `inp.move` son ejes de entrada, **no** ejes del mundo, cada uno en `[-1, 1]`: `x = +1` derecha (`D`), `z = +1` adelante (`W`). En `fps`/`tps` con `look_yaw = 0`, adelante es `-Z` del mundo: velocidad = `(move.x, _, -move.z) * speed`. En `topdown2d`, `z = +1` es arriba (`+Y`). Los `scenario` usan la misma convención que `vsdbox play`.
 - `on_collide(a, b, impulse) { ... }` — Disparado al colisionar dos entidades con impulso escalar `impulse: f32`.
 - `on_trigger(zone, other) { ... }` — Disparado cuando `other` entra/permanece en la zona sensora `zone`.
 

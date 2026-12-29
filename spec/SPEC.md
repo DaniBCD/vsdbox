@@ -119,7 +119,10 @@ fn clamp_hp(hp: i32, dmg: i32) -> i32
 
 on_init { ... }
 on_tick(dt) { ... }               // fixed dt = 1.0 / tick_hz
-on_input(inp) { ... }             // inp.move (vec3), inp.look, inp.jump, inp.fire, inp.use, inp.alt
+on_input(inp) { ... }             // inp.move (vec3), inp.look_yaw, inp.look_pitch (f32 rad), inp.jump, inp.fire, inp.use, inp.alt
+// inp.move = input axes, NOT world axes, each in [-1,1]: x=+1 right, z=+1 forward (W).
+// fps/tps at look_yaw=0: forward is world -Z, so velocity = (move.x, _, -move.z) * speed.
+// topdown2d: z=+1 is up (+Y).
 on_collide(a, b, impulse) { ... }
 on_trigger(zone, other) { ... }
 ```

@@ -417,7 +417,7 @@ on_input(inp) {
     state.guard = state.guard - 18
     let yaw2 = state.aim_yaw * 0.0174533
     let dx2 = inp.move.x + sin(yaw2) * 0.35
-    let dz2 = inp.move.z + cos(yaw2) * 0.35
+    let dz2 = cos(yaw2) * 0.35 - inp.move.z
     let n2 = max(sqrt(dx2 * dx2 + dz2 * dz2), 0.01)
     apply_impulse(duelista, (dx2 / n2 * 24.0, 2.2, dz2 / n2 * 24.0))
     vfx("dust", pos(duelista), "#94a3b8", 0.8)
@@ -426,7 +426,7 @@ on_input(inp) {
 
   // apuntado: el tajo va hacia donde te mueves; al pararte conservas la ultima mira
   if len(inp.move) > 0.15 {
-    state.aim_yaw = atan2(0.0 - inp.move.x, 0.0 - inp.move.z) * 57.29578
+    state.aim_yaw = atan2(inp.move.x, 0.0 - inp.move.z) * 57.29578
     set_rot(duelista, (0.0, state.aim_yaw, 0.0))
   }
 

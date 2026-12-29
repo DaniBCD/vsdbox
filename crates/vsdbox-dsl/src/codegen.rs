@@ -1818,6 +1818,15 @@ fn val_type_of(ty: &TypeExpr) -> ValType {
     }
 }
 
+/// WASM value types that carry one DSL value (`vec3` is flattened to three `f32`).
+fn val_types_of(ty: &TypeExpr) -> Vec<ValType> {
+    match ty {
+        TypeExpr::Unit => vec![],
+        TypeExpr::Vec3 => vec![ValType::F32; 3],
+        other => vec![val_type_of(other)],
+    }
+}
+
 fn infer_simple_type(
     expr: &Expr,
     bindings: &HashMap<String, LocalBinding>,
@@ -1849,6 +1858,11 @@ fn infer_simple_type(
             }
             TypeExpr::F32
         }
+        Expr::Call { name, .. } => checked
+            .fn_sigs
+            .get(name)
+            .map(|(_, r)| r.clone())
+            .unwrap_or(TypeExpr::I32),
         _ => TypeExpr::I32,
     }
 }
@@ -1938,12 +1952,8 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
     for (i, f) in user_fns.iter().enumerate() {
         let fn_idx = NUM_IMPORTS + i as u32;
         user_fn_indices.insert(f.name.clone(), fn_idx);
-        let p_types: Vec<ValType> = f.params.iter().map(|(_, t, _)| val_type_of(t)).collect();
-        let r_types: Vec<ValType> = if f.ret_ty == TypeExpr::Unit {
-            vec![]
-        } else {
-            vec![val_type_of(&f.ret_ty)]
-        };
+        let p_types: Vec<ValType> = f.params.iter().flat_map(|(_, t, _)| val_types_of(t)).collect();
+        let r_types = val_types_of(&f.ret_ty);
         let tid = add_sig(&p_types, &r_types);
         functions.function(tid);
     }
@@ -1996,9 +2006,17 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
 
     // Emit user functions (with requires & ensures contract enforcement)
     for f in &user_fns {
-        let mut fb = FnBuilder::new(checked, &user_fn_indices, f.params.len() as u32, &mut contracts);
-        for (idx, (pname, pty, _)) in f.params.iter().enumerate() {
-            fb.bindings.insert(pname.clone(), LocalBinding::Scalar(idx as u32, pty.clone()));
+        let param_count: u32 = f.params.iter().map(|(_, t, _)| val_types_of(t).len() as u32).sum();
+        let mut fb = FnBuilder::new(checked, &user_fn_indices, param_count, &mut contracts);
+        let mut next = 0u32;
+        for (pname, pty, _) in &f.params {
+            let binding = if *pty == TypeExpr::Vec3 {
+                LocalBinding::Vec3(next, next + 1, next + 2)
+            } else {
+                LocalBinding::Scalar(next, pty.clone())
+            };
+            fb.bindings.insert(pname.clone(), binding);
+            next += val_types_of(pty).len() as u32;
         }
         if let Some((req, rspan)) = &f.requires {
             fb.emit_contract_assert(req, abi_codes::ERR_REQUIRES_FAILED, "requires", &f.name, rspan.line)?;
@@ -2007,11 +2025,19 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         fb.emit_block(&f.body, want_tail)?;
         if let Some((ens, espan)) = &f.ensures {
             if want_tail {
-                let res_loc = fb.alloc_local(val_type_of(&f.ret_ty));
-                fb.insns.push(Instruction::LocalSet(res_loc));
-                fb.bindings.insert("result".to_string(), LocalBinding::Scalar(res_loc, f.ret_ty.clone()));
+                let locals: Vec<u32> = val_types_of(&f.ret_ty).into_iter().map(|vt| fb.alloc_local(vt)).collect();
+                for &l in locals.iter().rev() {
+                    fb.insns.push(Instruction::LocalSet(l));
+                }
+                let binding = match locals[..] {
+                    [x, y, z] => LocalBinding::Vec3(x, y, z),
+                    _ => LocalBinding::Scalar(locals[0], f.ret_ty.clone()),
+                };
+                fb.bindings.insert("result".to_string(), binding);
                 fb.emit_contract_assert(ens, abi_codes::ERR_ENSURES_FAILED, "ensures", &f.name, espan.line)?;
-                fb.insns.push(Instruction::LocalGet(res_loc));
+                for &l in &locals {
+                    fb.insns.push(Instruction::LocalGet(l));
+                }
             } else {
                 fb.emit_contract_assert(ens, abi_codes::ERR_ENSURES_FAILED, "ensures", &f.name, espan.line)?;
             }
