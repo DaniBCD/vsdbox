@@ -7,9 +7,9 @@ state {
   @hud guard: i32 = 100
   @hud score: i32 = 0
   @hud combo: i32 = 0
-  @hud duelo: str = "I · EL BRUTO"
+  @hud duelo: str = "I - EL BRUTO"
   @hud status: str = "playing"
-  @hud pista: str = "WASD mover · CLIC tajo · E parar · ESPACIO rodar"
+  @hud pista: str = "WASD mover - CLIC tajo - E parar - ESPACIO rodar"
 
   tick: i32 = 0
   parry_until: i32 = -1
