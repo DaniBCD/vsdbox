@@ -1448,4 +1448,240 @@ scenario ai_navigation {
     );
 }
 
+#[test]
+fn png_sprite_and_texture_compile_deps_and_package_roundtrip() {
+    let tmp = std::env::temp_dir().join(format!(
+        "vsdbox_png_sprite_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    // Create a 16x16 RGBA PNG: transparent outer border, bright cyan opaque center
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for y in 4..12 {
+        for x in 4..12 {
+            let i = (y * 16 + x) * 4;
+            rgba[i] = 40;
+            rgba[i + 1] = 220;
+            rgba[i + 2] = 255;
+            rgba[i + 3] = 255;
+        }
+    }
+    let tex = vsdbox_geom::texture::TextureAsset {
+        width: 16,
+        height: 16,
+        rgba,
+    };
+    let png_path = tmp.join("hero.png");
+    std::fs::write(&png_path, tex.to_png_bytes().expect("encode png")).expect("write png");
+
+    let vsd_src = r##"
+world {
+    title: "PNG Sprite Test"
+    space: "2d"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -20..20, -5..5]
+    sky: "flat"
+    seed: 11
+    fuel_per_tick: 50000
+}
+
+part hero_sprite = sprite("hero.png", 1.4, 1.4)
+part sign_board = box(2.0, 2.0, 0.2) | mat("#ffffff", texture="hero.png")
+
+prefab sign_p { mesh: sign_board, body: static, collider: box }
+prefab hero_p { mesh: hero_sprite, body: decorative }
+
+entity sign: sign_p at (0.0, 1.0, 0.0)
+entity badge: hero_p at (2.5, 1.0, 0.0)
+
+camera main { at: (0.0, 1.0, 12.0), look: (0.0, 1.0, 0.0), ortho: 6.0 }
+
+state {
+    @hud ok: bool = true
+}
+
+scenario smoke {
+    seed: 11
+    ticks: 10
+    inputs: []
+    expect: [ within 10 => state.ok ]
+}
+"##;
+    let vsd_path = tmp.join("main.vsd");
+    std::fs::write(&vsd_path, vsd_src).expect("write vsd");
+
+    let (game, deps) = vsdbox_dsl::compile_file_with_deps(&vsd_path).expect("compile sprite game");
+    // Deduplicated to a single embedded PNG asset, and tracked in watch dependencies
+    assert_eq!(game.textures.len(), 1);
+    assert_eq!(game.textures[0].width, 16);
+    assert!(
+        deps.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("hero.png")),
+        "expected hero.png in asset_deps: {:?}",
+        deps
+    );
+
+    let rep = verify_game(&game, 0);
+    assert_eq!(rep.verdict, "PASS", "sprite game failed: {:?}", rep);
+
+    // Pack and unpack .vsdpkg cartridge and verify embedded PNG survives intact
+    let (_m_pack, pkg_bytes) =
+        vsdbox_dsl::pkg::pack_vsdpkg(&game, true, std::collections::BTreeMap::new()).expect("pack");
+    let (_manifest, unpacked, _glb) = vsdbox_dsl::pkg::unpack_vsdpkg(&pkg_bytes).expect("unpack");
+    assert_eq!(unpacked.textures.len(), 1);
+    assert_eq!(unpacked.textures[0].rgba, game.textures[0].rgba);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn moving_kinematic_platform_carries_player_and_box_deterministically() {
+    let src = r##"
+world {
+    title: "Moving Platform Carry"
+    gravity: (0, -18.0, 0)
+    tick_hz: 60
+    bounds: [-40..40, -10..40, -40..40]
+    sky: "day"
+    seed: 33
+    fuel_per_tick: 50000
+}
+
+part plat_m = box(6.0, 0.6, 6.0) | mat("#38bdf8")
+part crate_m = box(1.0, 1.0, 1.0) | mat("#f59e0b")
+
+prefab plat_p { mesh: plat_m, body: kinematic, collider: box, friction: 0.9 }
+prefab crate_p { mesh: crate_m, body: dynamic(mass=10.0), collider: box, friction: 0.9 }
+
+entity elevator: plat_p at (0.0, 0.0, 0.0)
+entity cargo: crate_p at (1.5, 0.85, 0.0)
+
+player rider {
+    mode: tps
+    spawn: (-1.0, 1.25, 0.0)
+    speed: 6.0
+    jump: 7.0
+    height: 1.8
+    radius: 0.35
+}
+
+state {
+    @hud t: f32 = 0.0
+}
+
+on_tick(dt) {
+    state.t = state.t + dt
+    let px = state.t * 3.0
+    let py = state.t * 0.8
+    set_pos(elevator, (px, py, 0.0))
+}
+
+scenario ride_elevator {
+    seed: 33
+    ticks: 120
+    inputs: []
+    expect: [
+        // After 2.0 seconds elevator is at x = 6.0, y = 1.6 -> both rider and cargo must ride along!
+        within 120 => pos(rider).x > 4.2 && pos(cargo).x > 6.5 && pos(rider).y > 2.0 && pos(cargo).y > 1.9
+    ]
+}
+"##;
+
+    let game = vsdbox_dsl::compile_source(src, Some("platform_carry.vsd")).expect("compile");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "moving platform carry failed: {:?}", r1);
+    assert_eq!(r1.scenarios[0].state_hash, r2.scenarios[0].state_hash);
+}
+
+#[test]
+fn dynamic_sky_weather_music_dialogue_toast_are_visual_only() {
+    let base_src = r##"
+world {
+    title: "Atmosphere & Comms Determinism"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "day"
+    weather: "snow"
+    seed: 55
+    fuel_per_tick: 50000
+}
+
+part floor_m = box(20.0, 1.0, 20.0) | mat("#334155")
+part box_m = box(1.0, 1.0, 1.0) | mat("#22d3ee")
+
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab box_p { mesh: box_m, body: dynamic(mass=5.0), collider: box }
+
+entity floor: floor_p at (0.0, -0.5, 0.0)
+entity cube: box_p at (0.0, 3.0, 0.0)
+
+camera cam {
+    at: (0.0, 4.0, 10.0)
+    look: (0.0, 1.0, 0.0)
+    follow: cube
+    offset: (0.0, 3.5, 8.0)
+    smooth: 8.0
+}
+
+state {
+    @hud ticks: i32 = 0
+}
+
+on_tick(dt) {
+    state.ticks = state.ticks + 1
+    __HOOK__
+}
+
+scenario smoke {
+    seed: 55
+    ticks: 25
+    inputs: []
+    expect: [ within 25 => state.ticks == 25 ]
+}
+"##;
+
+    let src_plain = base_src.replace("__HOOK__", "");
+    let src_rich = base_src.replace(
+        "__HOOK__",
+        "if state.ticks == 5 { set_sky(\"night\")\n set_weather(\"rain\")\n music(\"synthwave\", 0.42)\n dialogue(\"GUIDE\", \"Storm incoming!\", 3.0)\n toast(\"WEATHER CHANGED\", 2.0) }",
+    );
+
+    let g_plain = vsdbox_dsl::compile_source(&src_plain, Some("plain_atmo.vsd")).expect("plain");
+    let g_rich = vsdbox_dsl::compile_source(&src_rich, Some("rich_atmo.vsd")).expect("rich");
+    assert_eq!(g_rich.world.weather, "snow");
+    assert_eq!(g_rich.cameras[0].smooth, Some(8.0));
+
+    let r_plain = verify_game(&g_plain, 0);
+    let r_rich = verify_game(&g_rich, 0);
+    assert_eq!(r_plain.verdict, "PASS");
+    assert_eq!(r_rich.verdict, "PASS");
+    assert_eq!(
+        r_plain.scenarios[0].state_hash, r_rich.scenarios[0].state_hash,
+        "set_sky, set_weather, music, dialogue, toast must never alter state_hash"
+    );
+
+    let mut sess = vsdbox_sim::LiveSession::new(&g_rich, 55).expect("live session");
+    let mut got_music = None;
+    for _ in 0..8 {
+        sess.step(&vsdbox_abi::InputFrame::default()).expect("step");
+        if let Some(m) = sess.drain_music_event() {
+            got_music = Some(m);
+        }
+    }
+    let snap = sess.snapshot();
+    assert_eq!(snap.sky, "night");
+    assert_eq!(snap.weather, "rain");
+    assert_eq!(
+        snap.dialogue.as_ref().map(|d| (d.speaker.as_str(), d.text.as_str())),
+        Some(("GUIDE", "Storm incoming!"))
+    );
+    assert_eq!(snap.toast.as_ref().map(|t| t.text.as_str()), Some("WEATHER CHANGED"));
+    assert_eq!(got_music.as_ref().map(|m| m.track.as_str()), Some("synthwave"));
+}
+
+
 

@@ -159,11 +159,138 @@ fn encode_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Non-blocking cross-platform procedural SFX engine with on-disk WAV cache (`~/.vsdbox/sfx_cache/`).
+/// Synthesize a seamless 4-second looping 16-bit mono PCM WAV background music track in pure Rust.
+/// Supported themes: `"sanctuary"`, `"action"`, `"synthwave"`, `"chiptune"`, `"ambient"`.
+pub fn synthesize_music_loop_wav(track: &str, volume: f32) -> Vec<u8> {
+    let vol = volume.clamp(0.0, 1.0) * 0.55;
+    let sr = SAMPLE_RATE as f32;
+    let tau = std::f32::consts::TAU;
+    let dur_secs = 4.0f32;
+    let num_samples = (dur_secs * sr).round() as usize;
+    let mut samples = Vec::with_capacity(num_samples);
+    let mut rng = NoiseRng(0x5EED_CAFE);
+    let mut phase_lead = 0.0f32;
+    let mut phase_bass = 0.0f32;
+    let mut phase_pad1 = 0.0f32;
+    let mut phase_pad2 = 0.0f32;
+
+    // 16 sixteenth-note steps over 4.0s (120 BPM-feel / 4 steps per second)
+    let step_dur = dur_secs / 16.0;
+    let kind = track.to_ascii_lowercase();
+
+    let melody: [f32; 16] = match kind.as_str() {
+        "action" | "combat" | "tactical" => [
+            146.83, 0.0, 146.83, 174.61, 146.83, 0.0, 220.00, 196.00,
+            146.83, 0.0, 146.83, 174.61, 220.00, 196.00, 174.61, 164.81,
+        ],
+        "synthwave" | "cyber" | "neon" => [
+            220.00, 261.63, 329.63, 440.00, 329.63, 261.63, 392.00, 329.63,
+            196.00, 246.94, 293.66, 392.00, 293.66, 246.94, 329.63, 293.66,
+        ],
+        "chiptune" | "arcade" | "retro" => [
+            523.25, 659.25, 783.99, 659.25, 880.00, 783.99, 659.25, 587.33,
+            523.25, 587.33, 659.25, 783.99, 1046.50, 783.99, 659.25, 523.25,
+        ],
+        "ambient" | "space" => [
+            220.0, 0.0, 0.0, 0.0, 261.63, 0.0, 0.0, 0.0,
+            293.66, 0.0, 0.0, 0.0, 246.94, 0.0, 0.0, 0.0,
+        ],
+        _ => [
+            // "sanctuary" / warm pentatonic harp
+            293.66, 329.63, 440.00, 587.33, 440.00, 392.00, 329.63, 293.66,
+            261.63, 329.63, 392.00, 523.25, 440.00, 392.00, 329.63, 293.66,
+        ],
+    };
+
+    let bass_notes: [f32; 4] = match kind.as_str() {
+        "action" | "combat" | "tactical" => [73.42, 73.42, 87.31, 65.41],
+        "synthwave" | "cyber" | "neon" => [110.0, 87.31, 98.0, 82.41],
+        "chiptune" | "arcade" | "retro" => [130.81, 174.61, 196.0, 130.81],
+        "ambient" | "space" => [110.0, 110.0, 98.0, 98.0],
+        _ => [146.83, 130.81, 110.0, 130.81],
+    };
+
+    for i in 0..num_samples {
+        let t = i as f32 / sr;
+        let step_idx = ((t / step_dur) as usize).min(15);
+        let step_t = (t % step_dur) / step_dur;
+        let bar_idx = (step_idx / 4).min(3);
+
+        let lead_f = melody[step_idx];
+        let bass_f = bass_notes[bar_idx];
+
+        let lead = if lead_f > 1.0 {
+            phase_lead += tau * lead_f / sr;
+            let env = (step_t * 26.0).min(1.0) * (1.0 - step_t * 0.85).max(0.0);
+            match kind.as_str() {
+                "chiptune" | "arcade" | "retro" => {
+                    let sq = if phase_lead.sin() >= 0.0 { 0.55 } else { -0.55 };
+                    sq * env
+                }
+                "synthwave" | "cyber" | "neon" => {
+                    let saw = 1.0 - 2.0 * (phase_lead / tau).fract();
+                    (saw * 0.45 + phase_lead.sin() * 0.55) * env
+                }
+                "action" | "combat" | "tactical" => {
+                    let saw = 1.0 - 2.0 * (phase_lead / tau).fract();
+                    (saw * 0.6 + phase_lead.sin() * 0.4) * env
+                }
+                _ => phase_lead.sin() * env * 0.72,
+            }
+        } else {
+            0.0
+        };
+
+        phase_bass += tau * bass_f / sr;
+        phase_pad1 += tau * (bass_f * 2.0) / sr;
+        phase_pad2 += tau * (bass_f * 3.0) / sr;
+
+        let bass_env = if matches!(kind.as_str(), "action" | "combat" | "tactical" | "synthwave" | "cyber" | "neon") {
+            0.35 + 0.65 * (1.0 - step_t).powf(1.5)
+        } else {
+            0.75
+        };
+        let bass = phase_bass.sin() * 0.42 * bass_env;
+        let pad = (phase_pad1.sin() * 0.20 + phase_pad2.sin() * 0.11)
+            * (0.65 + 0.35 * (tau * t / dur_secs).sin());
+
+        // Crisp rhythmic pulse for action/synthwave
+        let perc = if matches!(kind.as_str(), "action" | "combat" | "tactical" | "synthwave" | "cyber" | "neon")
+            && step_t < 0.16
+        {
+            if step_idx % 4 == 0 {
+                let kick_env = (1.0 - step_t / 0.16).powi(2);
+                (tau * 58.0 * step_t).sin() * kick_env * 0.48
+            } else if step_idx % 4 == 2 {
+                let sn_env = (1.0 - step_t / 0.16).powi(2);
+                rng.next_f32() * sn_env * 0.24
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        // Smooth edge fade (15ms) so looping is click-free
+        let fade_in = (t / 0.015).min(1.0);
+        let fade_out = ((dur_secs - t) / 0.015).min(1.0);
+        let loop_env = fade_in.min(fade_out).clamp(0.0, 1.0);
+
+        let mixed = ((lead * 0.55 + bass + pad + perc) * vol * loop_env).tanh();
+        let s16 = (mixed.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        samples.push(s16);
+    }
+
+    encode_pcm16_wav(&samples, SAMPLE_RATE)
+}
+
+/// Non-blocking cross-platform procedural SFX & looping background music engine (`~/.vsdbox/sfx_cache/`).
 pub struct ProceduralAudio {
     cache_dir: PathBuf,
     cached: HashMap<String, PathBuf>,
     pub muted: bool,
+    active_music_track: Option<String>,
+    music_stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "linux")]
     linux_player: Option<&'static str>,
 }
@@ -176,9 +303,72 @@ impl ProceduralAudio {
             cache_dir,
             cached: HashMap::new(),
             muted: false,
+            active_music_track: None,
+            music_stop_flag: None,
             #[cfg(target_os = "linux")]
             linux_player: detect_linux_audio_player(),
         }
+    }
+
+    pub fn stop_music(&mut self) {
+        if let Some(flag) = self.music_stop_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.active_music_track = None;
+    }
+
+    pub fn play_music(&mut self, track: &str, volume: f32) {
+        let clean = track.to_ascii_lowercase();
+        if clean == "stop" || clean == "none" || clean.is_empty() || self.muted || volume <= 0.01 {
+            self.stop_music();
+            return;
+        }
+        if self.active_music_track.as_deref() == Some(clean.as_str()) {
+            return;
+        }
+        self.stop_music();
+
+        let vq = (volume.clamp(0.0, 1.0) * 10.0).round() as i32;
+        let clean_key: String = clean
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let key = format!("music_{}_v{}", clean_key, vq);
+        let wav_path = if let Some(existing) = self.cached.get(&key) {
+            existing.clone()
+        } else {
+            let p = self.cache_dir.join(format!("{}.wav", key));
+            if !p.exists() {
+                let wav = synthesize_music_loop_wav(&clean, vq as f32 / 10.0);
+                if std::fs::write(&p, wav).is_err() {
+                    return;
+                }
+            }
+            self.cached.insert(key, p.clone());
+            p
+        };
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        self.music_stop_flag = Some(stop);
+        self.active_music_track = Some(clean);
+
+        #[cfg(target_os = "linux")]
+        let player = self.linux_player;
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                play_wav_blocking(
+                    &wav_path,
+                    #[cfg(target_os = "linux")]
+                    player,
+                    &stop_bg,
+                );
+                if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
     }
 
     pub fn play(&mut self, kind: &str, pitch: f32, volume: f32) {
@@ -212,6 +402,12 @@ impl ProceduralAudio {
             #[cfg(target_os = "linux")]
             self.linux_player,
         );
+    }
+}
+
+impl Drop for ProceduralAudio {
+    fn drop(&mut self) {
+        self.stop_music();
     }
 }
 
@@ -263,6 +459,17 @@ fn play_wav_nonblocking(path: &std::path::Path) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn play_wav_blocking(path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
+    play_wav_nonblocking(path);
+    for _ in 0..40 {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn play_wav_nonblocking(path: &std::path::Path) {
     let _ = std::process::Command::new("afplay")
@@ -270,6 +477,28 @@ fn play_wav_nonblocking(path: &std::path::Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+#[cfg(target_os = "macos")]
+fn play_wav_blocking(path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) {
+    if let Ok(mut child) = std::process::Command::new("afplay")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -288,8 +517,47 @@ fn play_wav_nonblocking(path: &std::path::Path, player: Option<&'static str>) {
         .spawn();
 }
 
+#[cfg(target_os = "linux")]
+fn play_wav_blocking(
+    path: &std::path::Path,
+    player: Option<&'static str>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let Some(bin) = player else {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        return;
+    };
+    let mut cmd = std::process::Command::new(bin);
+    if bin == "aplay" {
+        cmd.arg("-q");
+    }
+    if let Ok(mut child) = cmd
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+            }
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn play_wav_nonblocking(_path: &std::path::Path) {}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn play_wav_blocking(_path: &std::path::Path, _stop: &std::sync::atomic::AtomicBool) {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
 
 #[cfg(test)]
 mod tests {
@@ -313,6 +581,24 @@ mod tests {
                 peak = peak.max(s.abs());
             }
             assert!(peak > 4000, "preset '{}' peak {} too quiet", preset, peak);
+        }
+    }
+
+    #[test]
+    fn procedural_music_synthesizer_emits_valid_looping_wavs() {
+        for track in ["sanctuary", "action", "synthwave", "chiptune", "ambient"] {
+            let wav1 = synthesize_music_loop_wav(track, 0.5);
+            let wav2 = synthesize_music_loop_wav(track, 0.5);
+            assert_eq!(wav1, wav2, "music '{}' must be deterministic", track);
+            assert_eq!(&wav1[0..4], b"RIFF");
+            assert_eq!(&wav1[8..12], b"WAVE");
+            assert!(wav1.len() > 100_000, "music '{}' should be ~4s loop", track);
+            let mut peak = 0i32;
+            for chunk in wav1[44..].chunks_exact(2) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+                peak = peak.max(s.abs());
+            }
+            assert!(peak > 2000, "music '{}' peak {} too quiet", track, peak);
         }
     }
 }

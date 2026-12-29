@@ -44,6 +44,11 @@ pub trait HostWorld: Send + 'static {
     fn has_los(&self, from: Vec3, to: Vec3) -> bool;
     fn move_towards(&mut self, entity_id: u32, target: Vec3, speed: f32);
     fn steer_avoid(&mut self, entity_id: u32, target: Vec3, speed: f32, avoid_dist: f32);
+    fn set_sky(&mut self, sky_str_id: i32);
+    fn set_weather(&mut self, weather_str_id: i32);
+    fn music(&mut self, track_str_id: i32, volume: f32);
+    fn dialogue(&mut self, speaker_str_id: i32, text_str_id: i32, duration: f32);
+    fn toast(&mut self, text_str_id: i32, duration: f32);
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +510,62 @@ impl<H: HostWorld> SandboxVm<H> {
                         speed,
                         avoid_dist,
                     );
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_sky",
+                |mut caller: Caller<'_, VmState<H>>, sky_id: i32| {
+                    caller.data_mut().host.set_sky(sky_id);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_weather",
+                |mut caller: Caller<'_, VmState<H>>, weather_id: i32| {
+                    caller.data_mut().host.set_weather(weather_id);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_music",
+                |mut caller: Caller<'_, VmState<H>>, track_id: i32, volume: f32| {
+                    caller.data_mut().host.music(track_id, volume);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_dialogue",
+                |mut caller: Caller<'_, VmState<H>>,
+                 speaker_id: i32,
+                 text_id: i32,
+                 duration: f32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .dialogue(speaker_id, text_id, duration);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_toast",
+                |mut caller: Caller<'_, VmState<H>>, text_id: i32, duration: f32| {
+                    caller.data_mut().host.toast(text_id, duration);
                 },
             )
             .map_err(|e| VmError::Compile(e.to_string()))?;

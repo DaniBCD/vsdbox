@@ -14,6 +14,7 @@ world {
   tick_hz: 60
   bounds: [-60..60, -10..50, -70..40]
   sky: "sunset"
+  weather: "ash"
   seed: 1337
   fuel_per_tick: 80000
 }
@@ -95,32 +96,12 @@ part c4_device = box(0.62, 0.24, 0.44)
 part defuse_ring = cyl(3.4, 0.18, segs=24)
   | mat("#ef4444", emissive=0.55, opacity=0.28, roughness=0.3)
 
-// Counter-Terrorist Operator (custom player visual mesh: navy armor, kevlar vest, cyan visor, M4 rifle)
-part ct_operator = box(0.68, 0.88, 0.42) | at(0.0, 0.12, 0.0)
-  | mat("#1e3a5f", metallic=0.25, roughness=0.55, pattern="carbon", scale=3.0)
-  | add(box(0.56, 0.62, 0.48) | at(0.0, 0.16, 0.0) | mat("#0f172a", metallic=0.45, roughness=0.45, pattern="hex", scale=4.0))
-  | add(box(0.24, 0.68, 0.26) | at(-0.18, -0.56, 0.0) | mat("#1e293b", roughness=0.7))
-  | add(box(0.24, 0.68, 0.26) | at( 0.18, -0.56, 0.0) | mat("#1e293b", roughness=0.7))
-  | add(sphere(0.24, segs=14) | at(0.0, 0.78, 0.0) | mat("#1e3a5f", metallic=0.35, roughness=0.35))
-  | add(box(0.32, 0.12, 0.14) | at(0.0, 0.80, -0.18) | mat("#38bdf8", emissive=1.15, roughness=0.1))
-  | add(box(0.12, 0.14, 0.95) | at(0.34, 0.22, -0.45) | mat("#0f172a", metallic=0.85, roughness=0.28))
-
-// Terrorist Defender Bot (desert tactical rig, crimson bandana/visor, AK rifle)
-part terrorist_bot = box(0.68, 0.88, 0.42) | at(0.0, 0.12, 0.0)
-  | mat("#57534e", roughness=0.72, pattern="concrete", scale=2.5)
-  | add(box(0.58, 0.56, 0.46) | at(0.0, 0.16, 0.0) | mat("#7c2d12", roughness=0.65, pattern="carbon", scale=3.5))
-  | add(box(0.24, 0.68, 0.26) | at(-0.18, -0.56, 0.0) | mat("#292524", roughness=0.75))
-  | add(box(0.24, 0.68, 0.26) | at( 0.18, -0.56, 0.0) | mat("#292524", roughness=0.75))
-  | add(sphere(0.24, segs=14) | at(0.0, 0.78, 0.0) | mat("#1c1917", roughness=0.6))
-  | add(box(0.32, 0.11, 0.14) | at(0.0, 0.80, 0.18) | mat("#f97316", emissive=1.15, roughness=0.15))
-  | add(box(0.12, 0.14, 0.98) | at(-0.34, 0.22, 0.45) | mat("#27272a", metallic=0.82, roughness=0.3))
-
 // Glowing ballistic tracer streak spawned on weapon discharge
 part tracer_bolt = box(0.07, 0.07, 2.2)
   | mat("#fde047", emissive=1.75, roughness=0.1)
 
 // ============================================================================
-// 2. PREFABS, LIGHTS & SCENE LAYOUT
+// 2. PREFABS, ARTICULATED OPERATIVES, LIGHTS & SCENE LAYOUT
 // ============================================================================
 
 prefab floor_p    { mesh: dust_floor,     body: static,     collider: box, friction: 0.7 }
@@ -134,8 +115,13 @@ prefab tower_p    { mesh: watchtower,     body: decorative }
 prefab cables_p   { mesh: site_cables,    body: decorative }
 prefab c4_p       { mesh: c4_device,      body: decorative }
 prefab defuse_p   { mesh: defuse_ring,    body: static,     collider: box, trigger: true, tags: ["defuse_zone"] }
-prefab bot_p      { mesh: terrorist_bot,  body: kinematic,  collider: box, tags: ["enemy"] }
-prefab tracer_p   { mesh: tracer_bolt,    body: decorative }
+prefab bot_p      {
+  rig: character("tactical", primary="#57534e", secondary="#7c2d12", accent="#f97316", weapon="rifle", pack="backpack", scale=1.02)
+  body: kinematic
+  collider: box
+  tags: ["enemy"]
+}
+prefab tracer_p   { mesh: tracer_bolt,    body: decorative, trail: "#facc15" }
 
 // Map shell (zero near-touch gaps, flush on floor Y = 0.0)
 entity floor:      floor_p   at (  0.0, -0.30,  -4.0)
@@ -168,10 +154,11 @@ light c4_beacon   { at: ( 0.0, 1.0, -17.0), color: "#ef4444", intensity: 11.0, r
 light arch_warm   { at: ( 0.0, 4.8,  -2.5), color: "#fb923c", intensity: 14.0, radius: 20.0 }
 light ct_spawn_l  { at: ( 0.0, 5.2,  10.0), color: "#38bdf8", intensity: 12.0, radius: 18.0 }
 
-// CT Operator (FPS in desktop play, custom tactical mesh for overview & cinematic renders)
+// Articulated CT Operator (FPS viewmodel + crosshair in desktop play, animated rig in overview/cinematic cams)
 player ct_op {
   mode: fps
-  mesh: ct_operator
+  rig: character("tactical", primary="#1e3a5f", secondary="#0f172a", accent="#38bdf8", weapon="rifle", pack="backpack", scale=1.0)
+  crosshair: true
   spawn: (0.0, 1.0, 10.0)
   speed: 7.8
   jump: 6.2
@@ -183,6 +170,19 @@ player ct_op {
 camera mid_overview_cam { at: ( 0.0,  3.6,  14.8), look: ( 0.0, 1.6, -17.0), fov: 58 }
 camera site_a_cam       { at: ( 9.5,  5.2,  -6.5), look: (-1.0, 1.4, -17.5), fov: 56 }
 camera tactical_cam     { at: (-8.8,  4.8,  -9.5), look: ( 0.5, 1.1, -17.2), fov: 58 }
+
+// Unified HUD (identical in CPU renders, GIF clips, and Bevy desktop client)
+hud {
+  bar    hp         label="HP"       max=100 color="#22c55e"
+  bar    armor      label="ARMOR"    max=100 color="#38bdf8"
+  text   weapon     label="WEAPON"           color="#f8fafc"
+  text   ammo       label="AMMO"             color="#facc15"
+  text   kills      label="KILLS"            color="#fb923c"
+  text   cash       label="CASH $"           color="#4ade80"
+  bar    defuse_pct label="DEFUSE %" max=100 color="#f43f5e"
+  banner status     label="BOMB DEFUSED — CT VICTORY" when="won"  color="#22c55e"
+  banner status     label="MISSION FAILED"            when="lost" color="#ef4444"
+}
 
 // ============================================================================
 // 3. STATE, PURE CONTRACTS & COUNTER-STRIKE TACTICAL COMBAT LOGIC
@@ -198,6 +198,7 @@ state {
   @hud headshots: i32 = 0
   @hud enemies_alive: i32 = 3
   @hud cash: i32 = 800
+  @hud score: i32 = 0
   @hud c4_timer: f32 = 45.0
   @hud defuse_pct: f32 = 0.0
   @hud status: str = "playing"
@@ -242,21 +243,28 @@ fn calc_kill_reward(is_headshot: bool) -> i32
 }
 
 on_init {
-  // Spawn 3 Terrorist defenders holding classic Dust2/Mirage Bombsite A angles
+  music("action", 0.36)
+  dialogue("CT COMMAND", "C4 planted at Bombsite A! Neutralize defenders and hold E to defuse.", 4.5)
+  toast("OBJECTIVE: RETAKE SITE A & DEFUSE C4", 3.0)
+
+  // Spawn 3 Articulated Terrorist defenders holding classic Dust2/Mirage Bombsite A angles
   // Bot 0: Mid Archway peek (center lane)
   if let e0 = spawn(bot_p, (0.0, 0.90, -8.0), (0, 0, 0)) {
     let _a = state.enemies.push(e0)
     let _b = state.enemy_hp.push(100)
+    set_healthbar(e0, 100.0, 100.0, "#ef4444")
   }
   // Bot 1: Bombsite A center behind C4
   if let e1 = spawn(bot_p, (0.0, 0.90, -21.0), (0, 0, 0)) {
     let _a = state.enemies.push(e1)
     let _b = state.enemy_hp.push(100)
+    set_healthbar(e1, 100.0, 100.0, "#ef4444")
   }
   // Bot 2: Right flank near crates / barrels
   if let e2 = spawn(bot_p, (3.2, 0.90, -15.0), (0, 0, 0)) {
     let _a = state.enemies.push(e2)
     let _b = state.enemy_hp.push(100)
+    set_healthbar(e2, 100.0, 100.0, "#ef4444")
   }
 }
 
@@ -277,15 +285,18 @@ on_input(inp) {
   // Weapon switch (`alt`): toggle M4A1-S Rifle <-> USP-S Tactical Pistol
   if inp.alt && state.switch_cd <= 0.0 && state.reload_t <= 0.0 {
     state.switch_cd = 0.35
+    sfx("click", 1.15, 0.55)
     if state.weapon_id == 0 {
       state.weapon_id = 1
       state.weapon = "USP-S"
+      toast("EQUIPPED USP-S SILENCED PISTOL", 1.5)
       if state.ammo > 12 {
         state.ammo = 12
       }
     } else {
       state.weapon_id = 0
       state.weapon = "M4A1-S"
+      toast("EQUIPPED M4A1-S CARBINE", 1.5)
       if state.ammo == 0 && state.reserve > 0 {
         state.reload_t = 0.8
       }
@@ -295,16 +306,26 @@ on_input(inp) {
   // Tactical action (`use`): defuse C4 if on Bombsite A, otherwise tactical reload
   if inp.use {
     if state.in_defuse_zone {
+      if state.defuse_pct == 0.0 {
+        toast("DEFUSING C4 — HOLD E", 2.0)
+        sfx("click", 1.4, 0.65)
+      }
       state.defuse_pct = clamp(state.defuse_pct + 50.0 * (1.0 / 60.0), 0.0, 100.0)
       if state.defuse_pct >= 100.0 {
         state.cash = state.cash + 3250
+        state.score = state.score + 1000 + state.hp * 5
         state.status = "won"
+        sfx("win", 1.0, 0.85)
+        vfx("ring", (0.0, 0.5, -17.0), "#22c55e", 1.8)
+        dialogue("CT COMMAND", "Bomb has been defused! Outstanding work, Operator.", 4.5)
         return
       }
     } else {
       let max_mag = if state.weapon_id == 0 { 30 } else { 12 }
       if state.reload_t <= 0.0 && state.ammo < max_mag && state.reserve > 0 {
         state.reload_t = 0.9
+        toast("RELOADING...", 0.9)
+        sfx("click", 0.85, 0.6)
       }
     }
   } else {
@@ -318,6 +339,9 @@ on_input(inp) {
   if inp.fire && state.fire_cd <= 0.0 && state.reload_t <= 0.0 && state.ammo > 0 {
     state.ammo = state.ammo - 1
     state.fire_cd = if state.weapon_id == 0 { 0.11 } else { 0.22 }
+    play_anim(ct_op, "shoot")
+    sfx("laser", if state.weapon_id == 0 { 1.15 } else { 1.45 }, 0.68)
+    camera_shake(0.14, 0.07)
 
     let pp = pos(ct_op)
     // Eye height slightly elevated so crisp aim aligns cleanly with target head/chest
@@ -354,23 +378,44 @@ on_input(inp) {
             let next_hp = if ehp - dmg < 0 { 0 } else { ehp - dmg }
             state.enemy_hp.set(i, next_hp)
             if next_hp == 0 {
+              vfx("explosion", h.point, if is_hs { "#facc15" } else { "#f97316" }, 0.9)
+              sfx("hit", if is_hs { 1.35 } else { 1.0 }, 0.85)
+              if is_hs {
+                hitstop(35.0)
+                floating_text("HEADSHOT +450$", h.point, "#facc15")
+                toast("HEADSHOT ELIMINATION!", 1.8)
+              } else {
+                floating_text("ELIMINATED +300$", h.point, "#fb923c")
+              }
               despawn(e)
               state.kills = state.kills + 1
               if is_hs {
                 state.headshots = state.headshots + 1
+                state.score = state.score + 450
+              } else {
+                state.score = state.score + 300
               }
               state.cash = state.cash + calc_kill_reward(is_hs)
               state.enemies_alive = state.enemies_alive - 1
+            } else {
+              play_anim(e, "hurt")
+              set_healthbar(e, f32(next_hp), 100.0, "#ef4444")
+              vfx("sparks", h.point, "#fb923c", 0.7)
+              sfx("hit", 0.95, 0.65)
+              floating_text("-38", h.point, "#f87171")
             }
             break
           }
         }
+      } else {
+        vfx("sparks", h.point, "#e2e8f0", 0.45)
       }
     }
 
     // Auto-reload when magazine hits empty
     if state.ammo == 0 && state.reserve > 0 {
       state.reload_t = 1.0
+      toast("MAGAZINE EMPTY — RELOADING", 1.0)
     }
   }
 }
@@ -423,11 +468,14 @@ on_tick(dt) {
   // C4 Bomb countdown (45s round timer)
   state.c4_timer = max(0.0, state.c4_timer - dt)
   if state.c4_timer <= 0.0 {
+    vfx("explosion", (0.0, 0.5, -17.0), "#ef4444", 3.0)
+    sfx("explosion", 0.7, 0.95)
+    camera_shake(1.2, 0.45)
     state.status = "lost"
     return
   }
 
-  // Update live Terrorist bots: tactical strafe, face operator (`atan2`), and LOS fire
+  // Update live Terrorist bots: tactical strafe, face operator (`atan2`), and `has_los` fire
   let pp = pos(ct_op)
   if state.bot_fire_cd > 0.0 {
     state.bot_fire_cd = max(0.0, state.bot_fire_cd - dt)
@@ -452,28 +500,28 @@ on_tick(dt) {
         set_pos(e, (px, ep.y, ep.z))
       }
 
-      // Rotate bot smoothly to face the CT operator
+      // Rotate bot smoothly to face the CT operator (rigs face -Z so invert direction)
       let ep2 = pos(e)
       let dx = pp.x - ep2.x
       let dz = pp.z - ep2.z
-      let face_deg = atan2(dx, dz) * 57.2958
+      let face_deg = atan2(-dx, -dz) * 57.2958
       set_rot(e, (0.0, face_deg, 0.0))
 
       // Line-of-sight check before returning fire (never shoots through cover!)
       if state.bot_fire_cd <= 0.0 {
-        let aim_vec = (pp.x - ep2.x, (pp.y + 0.3) - (ep2.y + 0.55), pp.z - ep2.z)
-        let d = aim_vec.len()
-        if d > 1.0 && d < 32.0 {
-          if let hit = raycast((ep2.x, ep2.y + 0.55, ep2.z + 0.6), aim_vec.norm(), d + 1.0) {
-            if hit.entity == ct_op {
-              state.hp = apply_armor_damage(state.hp, state.armor, 12)
-              state.armor = if state.armor - 5 < 0 { 0 } else { state.armor - 5 }
-              state.bot_fire_cd = 0.85
-              if state.hp == 0 {
-                state.status = "lost"
-                return
-              }
-            }
+        let bot_eye = (ep2.x, ep2.y + 0.55, ep2.z)
+        let ct_chest = (pp.x, pp.y + 0.35, pp.z)
+        if bot_eye.dist(ct_chest) < 32.0 && has_los(bot_eye, ct_chest) {
+          play_anim(e, "shoot")
+          sfx("laser", 0.72, 0.48)
+          camera_shake(0.18, 0.10)
+          state.hp = apply_armor_damage(state.hp, state.armor, 12)
+          state.armor = if state.armor - 5 < 0 { 0 } else { state.armor - 5 }
+          state.bot_fire_cd = 0.85
+          if state.hp == 0 {
+            sfx("hit", 0.55, 0.9)
+            state.status = "lost"
+            return
           }
         }
       }

@@ -1,6 +1,7 @@
 pub mod csg;
 pub mod glb;
 pub mod rig;
+pub mod texture;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -74,6 +75,9 @@ pub struct Material {
     pub pattern: SurfacePattern,
     #[serde(default = "default_pattern_scale")]
     pub pattern_scale: f32,
+    /// Optional index into `CompiledGame.textures` (populated by `mat(..., texture="...")` or `sprite(...)`).
+    #[serde(default)]
+    pub texture_id: Option<u16>,
 }
 
 impl Default for Material {
@@ -87,6 +91,7 @@ impl Default for Material {
             clearcoat: 0.0,
             pattern: SurfacePattern::Solid,
             pattern_scale: 1.0,
+            texture_id: None,
         }
     }
 }

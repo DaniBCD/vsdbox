@@ -12,6 +12,8 @@ pub struct CheckedProgram {
     pub world: WorldConfig,
     pub parts: HashMap<String, GeomMesh>,
     pub rigs: HashMap<String, CharacterRig>,
+    pub textures: Vec<vsdbox_geom::texture::TextureAsset>,
+    pub texture_ids: HashMap<PathBuf, u16>,
     pub asset_deps: Vec<PathBuf>,
     pub current_base_dir: Option<PathBuf>,
     pub part_aabbs: HashMap<String, Aabb>,
@@ -55,6 +57,37 @@ impl CheckedProgram {
             id
         }
     }
+
+    pub fn load_texture_asset(&mut self, raw_path: &str, span: Span) -> Result<u16, Diagnostic> {
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(base) = &self.current_base_dir {
+            base.join(candidate)
+        } else {
+            candidate.to_path_buf()
+        };
+        let canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        if let Some(&existing_id) = self.texture_ids.get(&canonical) {
+            return Ok(existing_id);
+        }
+        let asset = vsdbox_geom::texture::TextureAsset::from_png_file(&resolved).map_err(|msg| {
+            Diagnostic::error(
+                "E_TEXTURE_LOAD",
+                format!("texture \"{}\": {}", raw_path, msg),
+                Some(span.line),
+                Some(span.col),
+                Some("Ensure the PNG path exists relative to this `.vsd` file".to_string()),
+            )
+        })?;
+        let id = self.textures.len() as u16;
+        self.textures.push(asset);
+        self.texture_ids.insert(canonical.clone(), id);
+        if !self.asset_deps.contains(&canonical) {
+            self.asset_deps.push(canonical);
+        }
+        Ok(id)
+    }
 }
 
 pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
@@ -64,6 +97,8 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         world: WorldConfig::default(),
         parts: HashMap::new(),
         rigs: HashMap::new(),
+        textures: Vec::new(),
+        texture_ids: HashMap::new(),
         asset_deps: Vec::new(),
         current_base_dir: None,
         part_aabbs: HashMap::new(),
@@ -566,7 +601,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" | "set_sky" | "set_weather" | "music" | "dialogue" | "toast" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -695,6 +730,22 @@ fn eval_world(w: &WorldDecl, out: &mut WorldConfig, errors: &mut Vec<Diagnostic>
             "sky" => {
                 if let PropValue::Expr(Expr::Str(s, _)) = v {
                     out.sky = s.clone();
+                }
+            }
+            "weather" => {
+                if let PropValue::Expr(Expr::Str(s, _)) | PropValue::Expr(Expr::Ident(s, _)) = v {
+                    let w = s.to_ascii_lowercase();
+                    if matches!(w.as_str(), "auto" | "none" | "rain" | "snow" | "fireflies" | "ash") {
+                        out.weather = w;
+                    } else {
+                        errors.push(Diagnostic::error(
+                            "E_WORLD_WEATHER",
+                            format!("unknown world weather '{}'", s),
+                            Some(span.line),
+                            Some(span.col),
+                            Some("Valid weather values: auto, none, rain, snow, fireflies, ash".to_string()),
+                        ));
+                    }
                 }
             }
             "seed" => {
@@ -1637,6 +1688,35 @@ fn eval_primitive_env(
             }
             Ok(mesh)
         }
+        "sprite" => {
+            let path_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error(
+                    "E_SPRITE_ARG",
+                    "sprite(\"path/to/sprite.png\", w, h[, depth=0.06]) requires a PNG path string",
+                    Some(call.span.line),
+                    Some(call.span.col),
+                    None,
+                )
+            })?;
+            let raw_path = eval_const_str_env(&path_arg.value, env)?;
+            let w = opt_arg_f32_env(&call.args, 1, Some("w"), env).unwrap_or(1.0);
+            let h = opt_arg_f32_env(&call.args, 2, Some("h"), env).unwrap_or(1.0);
+            let depth = opt_arg_f32_env(&call.args, 3, Some("depth"), env).unwrap_or(0.06);
+            let tid = checked.load_texture_asset(&raw_path, path_arg.span)?;
+            let mut m = GeomMesh::make_rect(w.max(0.05), h.max(0.05), depth.max(0.02));
+            m.apply_material(Material {
+                color: [1.0, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.72,
+                emissive: 0.0,
+                opacity: 0.98,
+                clearcoat: 0.0,
+                pattern: SurfacePattern::Solid,
+                pattern_scale: 1.0,
+                texture_id: Some(tid),
+            });
+            Ok(m)
+        }
         other => {
             if let Some(m) = checked.parts.get(other) {
                 Ok(m.clone())
@@ -1831,6 +1911,15 @@ fn apply_pipe_op_env(
             }
             if let Some(v) = opt_arg_f32_env(&op.args, 99, Some("scale"), env) {
                 mat.pattern_scale = v.max(0.05);
+            }
+            if let Some(t_arg) = op.args.iter().find(|a| a.name.as_deref() == Some("texture")) {
+                let raw_path = eval_const_str_env(&t_arg.value, env)?;
+                let tid = checked.load_texture_asset(&raw_path, t_arg.span)?;
+                mat.texture_id = Some(tid);
+                // If no explicit base tint was supplied, default to white so PNG colors stay true
+                if op.args.first().map(|a| a.name.is_some()).unwrap_or(true) && !mesh.has_explicit_mat {
+                    mat.color = [1.0, 1.0, 1.0];
+                }
             }
             mesh.apply_material(mat);
         }
@@ -2233,6 +2322,7 @@ fn eval_player(
     let mut radius = 0.35;
     let mut mesh_part: Option<String> = None;
     let mut rig_name: Option<String> = None;
+    let mut crosshair_override: Option<bool> = None;
 
     for (k, v, span) in &pl.props {
         match k.as_str() {
@@ -2320,6 +2410,11 @@ fn eval_player(
                     radius = eval_const_f32(e)?;
                 }
             }
+            "crosshair" => {
+                if let PropValue::Expr(e) = v {
+                    crosshair_override = eval_const_val(e, &empty_env)?.as_bool();
+                }
+            }
             _ => {}
         }
     }
@@ -2328,6 +2423,7 @@ fn eval_player(
         PlayerMode::Vehicle { target_entity_id } => target_entity_id,
         _ => entity_id,
     };
+    let crosshair = crosshair_override.unwrap_or(matches!(mode, PlayerMode::Fps));
 
     Ok(PlayerConfig {
         entity_id: bound_id,
@@ -2340,6 +2436,7 @@ fn eval_player(
         radius,
         mesh_part,
         rig_name,
+        crosshair,
     })
 }
 
@@ -2437,6 +2534,8 @@ fn eval_camera(
     let mut fov = 55.0;
     let mut ortho: Option<f32> = None;
     let mut follow: Option<u32> = None;
+    let mut offset: Option<Vec3> = None;
+    let mut smooth: Option<f32> = None;
     for (k, v, span) in &c.props {
         match k.as_str() {
             "at" => {
@@ -2483,6 +2582,16 @@ fn eval_camera(
                     follow = Some(eid);
                 }
             }
+            "offset" => {
+                if let PropValue::Expr(e) = v {
+                    offset = Some(eval_const_vec3(e)?);
+                }
+            }
+            "smooth" => {
+                if let PropValue::Expr(e) = v {
+                    smooth = Some(eval_const_f32(e)?.clamp(0.5, 60.0));
+                }
+            }
             _ => {}
         }
     }
@@ -2493,6 +2602,8 @@ fn eval_camera(
         fov,
         ortho,
         follow,
+        offset,
+        smooth,
     })
 }
 
@@ -3161,7 +3272,7 @@ fn check_expr(
                 "explode" => Ok(TypeExpr::I32),
                 "count_in_radius" => Ok(TypeExpr::I32),
                 "find_in_radius" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
-                "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" => Ok(TypeExpr::Unit),
+                "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" | "set_sky" | "set_weather" | "music" | "dialogue" | "toast" => Ok(TypeExpr::Unit),
                 "has_tag" | "has_los" => Ok(TypeExpr::Bool),
                 "f32" => {
                     if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {

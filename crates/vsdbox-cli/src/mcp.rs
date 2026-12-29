@@ -7,7 +7,7 @@ use vsdbox_render::{render_snapshot_to_png, resolve_camera, RenderOptions};
 
 const COMPACT_SPEC: &str = include_str!("../../../spec/SPEC.md");
 
-/// Minimal JSON-RPC 2.0 stdio MCP server exposing `vsdbox_spec`, `vsdbox_check`, `vsdbox_verify`, and `vsdbox_render`.
+/// Minimal JSON-RPC 2.0 stdio MCP server exposing `vsdbox_spec`, `vsdbox_check`, `vsdbox_verify`, `vsdbox_render`, and `vsdbox_clip`.
 pub fn run_mcp_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -56,7 +56,7 @@ pub fn run_mcp_stdio() -> io::Result<()> {
                     "tools": [
                         {
                             "name": "vsdbox_spec",
-                            "description": "Return the compact (~1.3k token) .vsd language specification for AI agents.",
+                            "description": "Return the compact (~1.5k token) .vsd language specification for AI agents.",
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {
@@ -96,6 +96,27 @@ pub fn run_mcp_stdio() -> io::Result<()> {
                                     "width": { "type": "integer", "description": "Width in pixels (default 800)" },
                                     "height": { "type": "integer", "description": "Height in pixels (default 450)" },
                                     "no_hud": { "type": "boolean", "description": "Disable unified HUD overlay in the output PNG (default false)" }
+                                },
+                                "required": ["out"]
+                            }
+                        },
+                        {
+                            "name": "vsdbox_clip",
+                            "description": "Simulate a .vsd scenario or free-run tick range and export an animated GIF clip for visual motion inspection.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string", "description": "Path to a .vsd file" },
+                                    "source": { "type": "string", "description": "Inline .vsd source code" },
+                                    "scenario": { "type": "string", "description": "Scenario name to replay (defaults to first scenario if omitted)" },
+                                    "cam": { "type": "string", "description": "Named camera in .vsd (optional)" },
+                                    "from": { "type": "integer", "description": "Start tick (default 0)" },
+                                    "to": { "type": "integer", "description": "End tick (defaults to scenario length, capped at 360)" },
+                                    "fps": { "type": "integer", "description": "Output GIF frame rate 1..30 (default 15)" },
+                                    "out": { "type": "string", "description": "Output GIF file path" },
+                                    "width": { "type": "integer", "description": "Width in pixels (default 480)" },
+                                    "height": { "type": "integer", "description": "Height in pixels (default 270)" },
+                                    "no_hud": { "type": "boolean", "description": "Disable unified HUD overlay in the output GIF (default false)" }
                                 },
                                 "required": ["out"]
                             }
@@ -271,6 +292,93 @@ fn handle_tool_call(name: &str, args: &Value) -> String {
                     "draw_ms": timings.draw_ms,
                     "encode_ms": timings.encode_ms,
                     "hud": snap.hud
+                })
+                .to_string(),
+                Err(e) => json!({ "status": "FAIL", "error": e }).to_string(),
+            }
+        }
+        "vsdbox_clip" => {
+            let out_str = match args.get("out").and_then(|s| s.as_str()) {
+                Some(s) => s,
+                None => return json!({ "status": "FAIL", "error": "missing required `out` path" }).to_string(),
+            };
+            let scenario = args.get("scenario").and_then(|s| s.as_str());
+            let cam_name = args.get("cam").and_then(|s| s.as_str());
+            let from = args.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let to = args.get("to").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let fps = args.get("fps").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 30) as u32;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(480).clamp(64, 1920) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(270).clamp(64, 1080) as u32;
+            let no_hud = args.get("no_hud").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let t_compile = Instant::now();
+            let compiled = match compile_from_args(args) {
+                Ok(v) => v,
+                Err(msg) => return json!({ "status": "FAIL", "error": msg }).to_string(),
+            };
+            let game = match compiled {
+                Ok(g) => g,
+                Err(diags) => return json!({ "status": "FAIL", "diagnostics": diags }).to_string(),
+            };
+            let compile_ms = t_compile.elapsed().as_millis() as u64;
+
+            let default_to = {
+                let sc = match scenario {
+                    Some(n) => game.scenarios.iter().find(|s| s.name == n),
+                    None => game.scenarios.first(),
+                };
+                sc.map(|s| s.ticks.min(360)).unwrap_or(180)
+            };
+            let to_tick = to.unwrap_or(default_to).max(from);
+            let step_ticks = (game.world.tick_hz.max(1) / fps).max(1);
+            let delay_cs = (100u32 / fps).clamp(2, 100) as u16;
+
+            let t_sim = Instant::now();
+            let snaps = match vsdbox_sim::simulate_clip_snapshots(
+                &game, scenario, from, to_tick, step_ticks,
+            ) {
+                Ok(s) => s,
+                Err(e) => return json!({ "status": "FAIL", "error": e }).to_string(),
+            };
+            let sim_ms = t_sim.elapsed().as_millis() as u64;
+
+            let cam_cfg = resolve_camera(&game, cam_name);
+            let opts = RenderOptions {
+                width,
+                height,
+                show_hud: !no_hud,
+            };
+
+            let t_draw = Instant::now();
+            let mut frames = Vec::with_capacity(snaps.len());
+            for snap in &snaps {
+                frames.push(vsdbox_render::render_snapshot_rgba(&game, snap, &cam_cfg, opts));
+            }
+            let draw_ms = t_draw.elapsed().as_millis() as u64;
+
+            let t_enc = Instant::now();
+            match vsdbox_render::gif::encode_gif_file(
+                width as u16,
+                height as u16,
+                delay_cs,
+                &frames,
+                Path::new(out_str),
+            ) {
+                Ok(bytes_written) => json!({
+                    "status": "OK",
+                    "out": out_str,
+                    "camera": cam_cfg.name,
+                    "from_tick": from,
+                    "to_tick": to_tick,
+                    "fps": fps,
+                    "frames": frames.len(),
+                    "width": width,
+                    "height": height,
+                    "bytes": bytes_written,
+                    "compile_ms": compile_ms,
+                    "sim_ms": sim_ms,
+                    "draw_ms": draw_ms,
+                    "encode_ms": t_enc.elapsed().as_millis() as u64
                 })
                 .to_string(),
                 Err(e) => json!({ "status": "FAIL", "error": e }).to_string(),

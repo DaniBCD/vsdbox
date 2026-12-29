@@ -76,6 +76,28 @@ pub struct SfxEvent {
     pub volume: f32,
 }
 
+/// Purely audio procedural background music track change (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct MusicEvent {
+    pub track: String,
+    pub volume: f32,
+}
+
+/// Purely visual NPC/mission dialogue box overlay (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct DialogueBanner {
+    pub speaker: String,
+    pub text: String,
+    pub time_left: f32,
+}
+
+/// Purely visual top-center mission/notification toast (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct ToastBanner {
+    pub text: String,
+    pub time_left: f32,
+}
+
 /// Purely visual motion trail breadcrumb history for an entity with `trail:` enabled.
 #[derive(Debug, Clone)]
 pub struct EntityTrail {
@@ -88,6 +110,7 @@ pub struct EntityTrail {
 pub struct SceneSnapshot {
     pub tick: u32,
     pub sky: String,
+    pub weather: String,
     pub entities: Vec<EntitySnapshot>,
     pub player_pose: Option<([f32; 3], [f32; 4])>,
     pub hud: BTreeMap<String, TelemetryValue>,
@@ -95,6 +118,8 @@ pub struct SceneSnapshot {
     pub floating_texts: Vec<FloatingTextEvent>,
     pub trails: Vec<EntityTrail>,
     pub healthbars: Vec<HealthbarSnapshot>,
+    pub dialogue: Option<DialogueBanner>,
+    pub toast: Option<ToastBanner>,
 }
 
 /// Deterministic xorshift64* PRNG (identical across all platforms).
@@ -179,7 +204,10 @@ pub struct RapierHostWorld {
     collider_to_entity: HashMap<ColliderHandle, u32>,
     next_entity_id: u32,
     wheel_drives: HashMap<u32, WheelDriveState>,
+    prev_kinematic_pos: BTreeMap<u32, Vector>,
     pending_despawns: Vec<u32>,
+    current_sky: String,
+    current_weather: String,
     active_vfx: Vec<VfxEvent>,
     pending_vfx: Vec<VfxEvent>,
     pending_shake: Option<ShakeEvent>,
@@ -187,6 +215,9 @@ pub struct RapierHostWorld {
     pending_floating_texts: Vec<FloatingTextEvent>,
     pending_hitstop_ms: f32,
     pending_sfx: Vec<SfxEvent>,
+    pending_music: Option<MusicEvent>,
+    active_dialogue: Option<DialogueBanner>,
+    active_toast: Option<ToastBanner>,
     entity_trails: BTreeMap<u32, ([f32; 3], Vec<[f32; 3]>)>,
     active_anims: HashMap<u32, (String, f32)>,
     healthbars: BTreeMap<u32, (f32, f32, [f32; 3])>,
@@ -235,7 +266,10 @@ impl RapierHostWorld {
             collider_to_entity: HashMap::new(),
             next_entity_id: 1,
             wheel_drives: HashMap::new(),
+            prev_kinematic_pos: BTreeMap::new(),
             pending_despawns: Vec::new(),
+            current_sky: game.world.sky.clone(),
+            current_weather: game.world.weather.clone(),
             active_vfx: Vec::new(),
             pending_vfx: Vec::new(),
             pending_shake: None,
@@ -243,6 +277,9 @@ impl RapierHostWorld {
             pending_floating_texts: Vec::new(),
             pending_hitstop_ms: 0.0,
             pending_sfx: Vec::new(),
+            pending_music: None,
+            active_dialogue: None,
+            active_toast: None,
             entity_trails: BTreeMap::new(),
             active_anims: HashMap::new(),
             healthbars: BTreeMap::new(),
@@ -760,6 +797,7 @@ impl RapierHostWorld {
         self.active_anims.remove(&eid);
         self.healthbars.remove(&eid);
         self.visual_facing.remove(&eid);
+        self.prev_kinematic_pos.remove(&eid);
         if let Some(meta) = self.entities.remove(&eid) {
             self.collider_to_entity.remove(&meta.collider_handle);
             self.rigid_body_set.remove(
@@ -794,10 +832,84 @@ impl RapierHostWorld {
         }
         self.active_floating_texts.retain(|ft| ft.age_secs < 1.15);
 
+        if let Some(ref mut d) = self.active_dialogue {
+            d.time_left -= dt;
+            if d.time_left <= 0.0 {
+                self.active_dialogue = None;
+            }
+        }
+        if let Some(ref mut t) = self.active_toast {
+            t.time_left -= dt;
+            if t.time_left <= 0.0 {
+                self.active_toast = None;
+            }
+        }
+
         for (_, age) in self.active_anims.values_mut() {
             *age += dt;
         }
         self.active_anims.retain(|_, (_, age)| *age < 0.90);
+
+        // Deterministic moving kinematic platform carry: carry dynamic riders standing on moved platforms
+        let mut moved_platforms: Vec<(ColliderHandle, Vector)> = Vec::new();
+        for (&eid, meta) in &self.entities {
+            if meta.is_dynamic || meta.is_trigger {
+                continue;
+            }
+            if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                if rb.is_kinematic() {
+                    let cur = rb.translation();
+                    if let Some(&prev) = self.prev_kinematic_pos.get(&eid) {
+                        let delta = cur - prev;
+                        if delta.length_squared() > 1e-8 && delta.length_squared() < 16.0 {
+                            moved_platforms.push((meta.collider_handle, delta));
+                        }
+                    }
+                    self.prev_kinematic_pos.insert(eid, cur);
+                }
+            }
+        }
+        if !moved_platforms.is_empty() {
+            let mut rider_shifts: Vec<(RigidBodyHandle, Vector)> = Vec::new();
+            let down = Vector::new(0.0, -1.0, 0.0);
+            for meta in self.entities.values() {
+                if !meta.is_dynamic || meta.is_trigger {
+                    continue;
+                }
+                let Some(rb) = self.rigid_body_set.get(meta.body_handle) else {
+                    continue;
+                };
+                if rb.linvel().y > 0.6 {
+                    continue;
+                }
+                let pos = rb.translation();
+                let half_y = self
+                    .collider_set
+                    .get(meta.collider_handle)
+                    .map(|c| {
+                        let aabb = c.compute_aabb();
+                        ((aabb.maxs.y - aabb.mins.y) * 0.5).max(0.2)
+                    })
+                    .unwrap_or(0.6);
+                let ray = Ray::new(pos, down);
+                for &(plat_ch, delta) in &moved_platforms {
+                    let Some(pcol) = self.collider_set.get(plat_ch) else {
+                        continue;
+                    };
+                    let max_d = half_y + 0.22 + delta.y.abs();
+                    if pcol.shape().cast_ray(pcol.position(), &ray, max_d, true).is_some() {
+                        rider_shifts.push((meta.body_handle, delta));
+                        break;
+                    }
+                }
+            }
+            for (bh, delta) in rider_shifts {
+                if let Some(rb) = self.rigid_body_set.get_mut(bh) {
+                    let next = rb.translation() + delta;
+                    rb.set_translation(next, true);
+                }
+            }
+        }
 
         // Update purely visual facing yaw for rigged characters moving horizontally
         for (&eid, meta) in &self.entities {
@@ -1529,6 +1641,69 @@ impl HostWorld for RapierHostWorld {
         };
         self.steer_entity_towards(entity_id, target, speed, lookahead);
     }
+
+    fn set_sky(&mut self, sky_str_id: i32) {
+        let s = self.game.string_by_id(sky_str_id).to_ascii_lowercase();
+        if matches!(s.as_str(), "day" | "sunset" | "night" | "studio" | "flat") {
+            self.current_sky = s;
+        }
+    }
+
+    fn set_weather(&mut self, weather_str_id: i32) {
+        let w = self.game.string_by_id(weather_str_id).to_ascii_lowercase();
+        if matches!(w.as_str(), "auto" | "none" | "rain" | "snow" | "fireflies" | "ash") {
+            self.current_weather = w;
+        }
+    }
+
+    fn music(&mut self, track_str_id: i32, volume: f32) {
+        let track = self.game.string_by_id(track_str_id).to_ascii_lowercase();
+        if track.is_empty() {
+            return;
+        }
+        let vol = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
+        self.pending_music = Some(MusicEvent { track, volume: vol });
+    }
+
+    fn dialogue(&mut self, speaker_str_id: i32, text_str_id: i32, duration: f32) {
+        let speaker = self.game.string_by_id(speaker_str_id).to_string();
+        let text = self.game.string_by_id(text_str_id).to_string();
+        if text.is_empty() {
+            self.active_dialogue = None;
+            return;
+        }
+        let dur = if duration.is_finite() {
+            duration.clamp(0.4, 20.0)
+        } else {
+            3.5
+        };
+        self.active_dialogue = Some(DialogueBanner {
+            speaker,
+            text,
+            time_left: dur,
+        });
+    }
+
+    fn toast(&mut self, text_str_id: i32, duration: f32) {
+        let text = self.game.string_by_id(text_str_id).to_string();
+        if text.is_empty() {
+            self.active_toast = None;
+            return;
+        }
+        let dur = if duration.is_finite() {
+            duration.clamp(0.4, 15.0)
+        } else {
+            2.5
+        };
+        self.active_toast = Some(ToastBanner {
+            text,
+            time_left: dur,
+        });
+    }
 }
 
 impl RapierHostWorld {
@@ -1882,7 +2057,8 @@ impl LiveSession {
         let (entities, player_pose) = self.vm.host().snapshot_entities();
         SceneSnapshot {
             tick: self.tick,
-            sky: self.game.world.sky.clone(),
+            sky: self.vm.host().current_sky.clone(),
+            weather: self.vm.host().current_weather.clone(),
             entities,
             player_pose,
             hud: self.vm.read_hud(&self.game),
@@ -1890,7 +2066,14 @@ impl LiveSession {
             floating_texts: self.vm.host().active_floating_texts.clone(),
             trails: self.vm.host().snapshot_trails(),
             healthbars: self.vm.host().snapshot_healthbars(),
+            dialogue: self.vm.host().active_dialogue.clone(),
+            toast: self.vm.host().active_toast.clone(),
         }
+    }
+
+    /// Drain the latest procedural background music change request (if any).
+    pub fn drain_music_event(&mut self) -> Option<MusicEvent> {
+        self.vm.host_mut().pending_music.take()
     }
 
     /// Drain newly emitted VFX bursts and camera shake requests since the last call (for real-time clients).
@@ -2214,7 +2397,8 @@ fn run_simulation_episode(
                 let (entities, player_pose) = vm.host().snapshot_entities();
                 let snap = SceneSnapshot {
                     tick: cur_tick,
-                    sky: game.world.sky.clone(),
+                    sky: vm.host().current_sky.clone(),
+                    weather: vm.host().current_weather.clone(),
                     entities,
                     player_pose,
                     hud: vm.read_hud(game),
@@ -2222,6 +2406,8 @@ fn run_simulation_episode(
                     floating_texts: vm.host().active_floating_texts.clone(),
                     trails: vm.host().snapshot_trails(),
                     healthbars: vm.host().snapshot_healthbars(),
+                    dialogue: vm.host().active_dialogue.clone(),
+                    toast: vm.host().active_toast.clone(),
                 };
                 for cap in captures {
                     if cap.tick == cur_tick {
