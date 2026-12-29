@@ -37,6 +37,7 @@ fn compile_program(
             world: checked.world,
             parts: checked.parts,
             rigs: checked.rigs,
+            textures: checked.textures,
             part_aabbs: checked.part_aabbs,
             part_order: checked.part_order,
             geometry_reports: checked.geometry_reports,

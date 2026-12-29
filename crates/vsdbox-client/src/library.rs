@@ -500,6 +500,73 @@ pub fn inspect_file_entry(path: &Path) -> Result<LibraryEntry, String> {
     }
 }
 
+/// Persistent local high score store saved at `~/.vsdbox/scores.json`.
+#[derive(Debug, Clone)]
+pub struct HighScoreStore {
+    pub path: PathBuf,
+    pub scores: std::collections::BTreeMap<String, i32>,
+}
+
+impl HighScoreStore {
+    pub fn load_or_init() -> Self {
+        Self::load_from_root(GameLibrary::default_root_dir())
+    }
+
+    pub fn load_from_root(root: PathBuf) -> Self {
+        let path = root.join("scores.json");
+        let scores = if let Ok(raw) = std::fs::read_to_string(&path) {
+            serde_json::from_str::<std::collections::BTreeMap<String, i32>>(&raw)
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        Self { path, scores }
+    }
+
+    fn key_for(game_path: &Path) -> String {
+        game_path
+            .canonicalize()
+            .unwrap_or_else(|_| game_path.to_path_buf())
+            .to_string_lossy()
+            .to_string()
+    }
+
+    pub fn best_score(&self, game_path: &Path) -> Option<i32> {
+        let key = Self::key_for(game_path);
+        self.scores.get(&key).copied().or_else(|| {
+            let raw = game_path.to_string_lossy();
+            self.scores.get(raw.as_ref()).copied()
+        })
+    }
+
+    /// Record a score if it beats the current stored best. Returns true if a new high score was saved.
+    pub fn record_score(&mut self, game_path: &Path, score: i32) -> bool {
+        if score <= 0 {
+            return false;
+        }
+        let key = Self::key_for(game_path);
+        let prev = self.scores.get(&key).copied().unwrap_or(0);
+        if score > prev {
+            self.scores.insert(key, score);
+            let _ = self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create scores dir: {}", e))?;
+        }
+        let json = serde_json::to_string_pretty(&self.scores)
+            .map_err(|e| format!("failed to serialize scores: {}", e))?;
+        std::fs::write(&self.path, json)
+            .map_err(|e| format!("failed to write '{}': {}", self.path.display(), e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +601,29 @@ mod tests {
         // Remove entry
         reloaded.remove_entry(1).expect("should remove");
         assert_eq!(reloaded.entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn high_score_store_records_best_and_persists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vsdbox_scores_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_path = tmp.join("arena.vsd");
+
+        let mut store = HighScoreStore::load_from_root(tmp.clone());
+        assert_eq!(store.best_score(&game_path), None);
+        assert!(!store.record_score(&game_path, 0));
+        assert!(store.record_score(&game_path, 150));
+        assert!(!store.record_score(&game_path, 120));
+        assert!(store.record_score(&game_path, 420));
+        assert_eq!(store.best_score(&game_path), Some(420));
+
+        let reloaded = HighScoreStore::load_from_root(tmp.clone());
+        assert_eq!(reloaded.best_score(&game_path), Some(420));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

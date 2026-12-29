@@ -4,14 +4,14 @@
 
 Inspirado en la filosofía de verificación por contratos de **Rattle** (Anthropic) y el bucle ultrarrápido de modelado + checks geométricos de **`Bndrwe/bob`**, `vsdbox` cierra el hueco entre los agentes de código y los motores de videojuegos 3D:
 
-- **Un único DSL unificado 3D y 2D (`.vsd` v0.2)** que cabe en ~1.900 tokens (`vsdbox spec`): geometría procedural 3D (*pipe-DSL* con `capsule`, `rounded_box`, CSG exacto `cut`/`intersect`, terreno orgánico `terrain(...)`, `smooth()`/`flat()`, `torus`, `extrude`, `revolve`, `tube` e importación de modelos externos **`import_glb("modelo.glb")`** en Rust puro), **personajes articulados declarativos** (`rig: character(...)` con 6 miembros animados automáticamente al andar/correr/saltar + acciones `play_anim(...)`), **modo 2D nativo** (`space: "2d"`, `sky: "flat"`, primitivas `rect`/`circle`/`capsule2d`/`poly` + `layer(z)`, cámara ortográfica `ortho` + `follow`, modos `side2d`/`topdown2d`), **IA determinista para NPCs** (`has_los()`, `move_towards()`, `steer_avoid()`) y **barras de vida flotantes 3D** (`set_healthbar()`), `part`/`prefab` parametrizados, bucles declarativos `repeat` y `group`, bloques destruibles (`destructible: true` + `explode()`), multi-material PBR con **15 texturas procedurales con Normal Maps, Roughness/Metallic Maps y `clearcoat`**, VFX, animaciones declarativas (`anim:`, `trail:`), *game feel* y audio procedural (`vfx()`, `camera_shake()`, `floating_text()`, `hitstop()`, `sfx()`), `body: decorative`, luces puntuales (`light`), HUD declarativo unificado (`hud { bar/text/table/banner }`), `raycast()`, listas acotadas (`list<T, N>`) y contratos `requires`/`ensures`/`invariant`.
+- **Un único DSL unificado 3D y 2D (`.vsd` v0.2)** que cabe en ~1.900 tokens (`vsdbox spec`): geometría procedural 3D (*pipe-DSL* con `capsule`, `rounded_box`, CSG exacto `cut`/`intersect`, terreno orgánico `terrain(...)`, `smooth()`/`flat()`, `torus`, `extrude`, `revolve`, `tube` e importación de modelos externos **`import_glb("modelo.glb")`** en Rust puro), **texturas PNG externas y sprites 2D** (`sprite("hero.png", w, h)` y `mat(..., texture="img.png")` embebidos en `.vsdpkg`), **personajes articulados declarativos** (`rig: character(...)` con 6 miembros animados automáticamente al andar/correr/saltar + acciones `play_anim(...)`), **modo 2D nativo** (`space: "2d"`, `sky: "flat"`, primitivas `rect`/`circle`/`capsule2d`/`poly` + `layer(z)`, cámara ortográfica `ortho` + `follow`), **plataformas móviles cinemáticas con arrastre determinista**, **IA determinista para NPCs** (`has_los()`, `move_towards()`, `steer_avoid()`) y **barras de vida flotantes 3D** (`set_healthbar()`), `part`/`prefab` parametrizados, bucles declarativos `repeat` y `group`, bloques destruibles (`destructible: true` + `explode()`), multi-material PBR con **15 texturas procedurales con Normal Maps, Roughness/Metallic Maps y `clearcoat`**, clima y cielo dinámicos (`weather:`, `set_sky()`, `set_weather()`), VFX, animaciones declarativas (`anim:`, `trail:`), *game feel*, diálogos, toasts, SFX y música procedural (`vfx()`, `camera_shake()`, `floating_text()`, `hitstop()`, `sfx()`, `music()`, `dialogue()`, `toast()`), `body: decorative`, luces puntuales (`light`), HUD declarativo unificado (`hud { bar/text/table/banner }`), `raycast()`, listas acotadas (`list<T, N>`) y contratos `requires`/`ensures`/`invariant`.
 - **Verificación en 2 capas + Inspección visual sin GPU:**
   1. *Compilación estática (`vsdbox check`):* `< 1–8 ms` — tipado estricto, pureza en invariantes, ausencia de `null`/recursión/bucles sin cota, límites de *fuel*, checks geométricos (`WT`, `vol`, `bbox`, `gap`) y exportación GLB 2.0 multi-material.
   2. *Simulación headless determinista (`vsdbox verify`):* **167x–500x tiempo real** (hasta **30.000 ticks/s**) en **Rapier3D (`enhanced-determinism`) + Wasmtime**, validando contratos, `scenario` y `fuzz` con hash de estado bit a bit.
-  3. *Renders headless y clips GIF en CPU (`vsdbox render` / `vsdbox clip`):* PNGs y clips GIF89a animados (sin GPU ni ffmpeg) con personajes articulados animados, barras de vida 3D, normales suavizadas, bump mapping procedural, `clearcoat`, **SSAO**, sombras direccionales PCF, luces puntuales, reflejos Fresnel, VFX volumétricos, *bloom* emisivo y el **mismo HUD unificado** (`--no-hud` opcional).
-- **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + modelos importados + certificado de verificación e integridad, jugables directamente sin compilador.
-- **Desktop Launcher & Player nativo en Bevy 0.20 (`vsdbox play`):** pipeline PBR AAA (**HDR + Skybox procedural + IBL filtrada en GPU + sombras en 4 cascadas + Normal/Roughness Maps + Clearcoat + personajes articulados animados + barras de vida flotantes 3D + partículas VFX/ondas expansivas/camera shake + audio procedural sin assets + materiales vivos y clima ambiental**), instalado en un paso junto a la CLI, con **portadas 3D reales** cacheadas en `~/.vsdbox/thumbs/`, biblioteca persistente de juegos y mods (`~/.vsdbox/library.json`), creación de nuevos mundos, verificación/empaquetado in-app, HUD unificado, menú de pausa, apuntado FPS y *hot-reload* (`--watch`).
-- **Dev/Agent-first:** instalador de una línea (instala `vsdbox` + `vsdbox-client` juntos), servidor **MCP** (`vsdbox mcp`) y `skills/vsdbox/SKILL.md`. Ver [`examples/10_emerald_valley_aaa.vsd`](examples/10_emerald_valley_aaa.vsd) para el showcase completo con personajes articulados, IA de guardián y paquete visual AAA.
+  3. *Renders headless y clips GIF en CPU (`vsdbox render` / `vsdbox clip`):* PNGs y clips GIF89a animados (sin GPU ni ffmpeg) con personajes articulados animados, texturas PNG con *alpha cutout*, barras de vida 3D, clima ambiental, diálogos y toasts, normales suavizadas, bump mapping procedural, `clearcoat`, **SSAO**, sombras direccionales PCF, luces puntuales, reflejos Fresnel, VFX volumétricos, *bloom* emisivo y el **mismo HUD unificado** (`--no-hud` opcional).
+- **Cartuchos verificados `.vsdpkg` (`vsdbox pack` / `vsdbox inspect`):** empaqueta WASM + GLB + escena + modelos importados + texturas PNG + certificado de verificación e integridad, jugables directamente sin compilador.
+- **Desktop Launcher & Player nativo en Bevy 0.20 (`vsdbox play`):** pipeline PBR AAA (**HDR + Skybox procedural + IBL filtrada en GPU + sombras en 4 cascadas + Normal/Roughness Maps + Clearcoat + texturas PNG + personajes articulados animados + barras de vida flotantes 3D + viewmodel 3D y mirilla táctica FPS + cámara orbital TPS suave + partículas VFX/ondas expansivas/camera shake + música y SFX procedurales sin assets + diálogos/toasts + clima dinámico**), instalado en un paso junto a la CLI, con **portadas 3D reales** cacheadas en `~/.vsdbox/thumbs/`, **puntuaciones máximas persistentes** (`~/.vsdbox/scores.json` con insignias `BEST`), biblioteca persistente de juegos y mods (`~/.vsdbox/library.json`), creación de nuevos mundos, verificación/empaquetado in-app, HUD unificado, menú de pausa y *hot-reload* (`--watch`).
+- **Dev/Agent-first:** instalador de una línea (instala `vsdbox` + `vsdbox-client` juntos), servidor **MCP** (`vsdbox mcp`, con `vsdbox_spec`, `vsdbox_check`, `vsdbox_verify`, `vsdbox_render` y `vsdbox_clip`) y `skills/vsdbox/SKILL.md`. Ver [`examples/07_cs_dust_tactical.vsd`](examples/07_cs_dust_tactical.vsd) y [`examples/10_emerald_valley_aaa.vsd`](examples/10_emerald_valley_aaa.vsd) como showcases completos.
 
 ---
 
@@ -33,7 +33,7 @@ El instalador descarga e instala **ambos binarios juntos (`vsdbox` + `vsdbox-cli
 
 ## Cliente Desktop Launcher y Biblioteca de Mods
 
-`vsdbox-client` es una aplicación de escritorio nativa (Bevy 0.20) que incluye una **biblioteca persistente de juegos y mods**, portadas 3D reales generadas automáticamente, verificación/empaquetado integrado y reproductor 3D con *hot-reload*.
+`vsdbox-client` es una aplicación de escritorio nativa (Bevy 0.20) que incluye una **biblioteca persistente de juegos y mods**, portadas 3D reales generadas automáticamente, insignias `BEST` de récord local, verificación/empaquetado integrado y reproductor 3D con *hot-reload*.
 
 ### Requisitos (si compilas desde código fuente en Linux)
 En Ubuntu/Debian, instala las librerías de desarrollo de X11 antes de compilar `vsdbox-client`:
@@ -83,7 +83,7 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 > Al abrir un archivo directamente desde CLI, también se añade automáticamente a tu biblioteca.
 
 ### Qué puedes hacer dentro del Launcher
-- **Diseño limpio orientado a jugadores con portadas 3D reales:** barra lateral de navegación (`My Library`, `+ Add Game`, `+ Create World`), banner destacado del juego seleccionado y cuadrícula visual de tarjetas con vistas previas 3D reales cacheadas en `~/.vsdbox/thumbs/` y botón **Play** directo.
+- **Diseño limpio orientado a jugadores con portadas 3D reales y récords (`BEST`):** barra lateral de navegación (`My Library`, `+ Add Game`, `+ Create World`), banner destacado del juego seleccionado y cuadrícula visual de tarjetas con vistas previas 3D reales cacheadas en `~/.vsdbox/thumbs/`, mejores puntuaciones en `~/.vsdbox/scores.json` y botón **Play** directo.
 - **Biblioteca persistente:** se guarda automáticamente en `~/.vsdbox/library.json` (Windows: `%USERPROFILE%\.vsdbox\library.json`). La primera vez auto-descubre los ejemplos de `examples/` y tus mundos en `~/.vsdbox/mods/`.
 - **`+ Add Game`:** añade juegos detectados automáticamente en un clic, escanea `examples/` o indica la ruta a un `.vsd`, `.vsdpkg` o carpeta.
 - **`+ Create World`:** crea un nuevo mundo 3D jugable dándole solo un nombre y lo añade listo para jugar.
@@ -107,12 +107,12 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 | `WASD` / Flechas | Moverse |
 | `Space` | Saltar |
 | `F` o Clic Izquierdo | Disparar |
-| Clic Derecho + Arrastrar (o `←`/`→`) | Apuntar / girar cámara en FPS |
+| Clic Derecho + Arrastrar (o `←`/`→` en FPS) | Apuntar (FPS) u orbitar cámara suave (TPS) |
 | `E` | Usar / Interactuar / Desactivar C4 |
 | `Q` | Acción alternativa / Cambiar de arma |
 | `C` | Cambiar entre cámaras definidas en el `.vsd` |
 | `R` | Reiniciar la partida |
-| `M` | Silenciar / activar audio procedural (`sfx`) |
+| `M` | Silenciar / activar música y audio procedural (`music` / `sfx`) |
 | `F12` | Guardar captura 1280×720 PNG en `~/.vsdbox/screenshots/` |
 | `ESC` | Menú de pausa (`Resume`, `Restart`, `Switch Camera`, `Back to Library`, `Quit`) |
 

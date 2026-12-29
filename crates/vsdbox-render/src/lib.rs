@@ -364,6 +364,8 @@ pub fn resolve_camera(game: &CompiledGame, cam_name: Option<&str>) -> CameraConf
             fov: 55.0,
             ortho: Some(12.0),
             follow: game.player.as_ref().map(|p| p.entity_id),
+            offset: None,
+            smooth: None,
         };
     }
     CameraConfig {
@@ -373,6 +375,8 @@ pub fn resolve_camera(game: &CompiledGame, cam_name: Option<&str>) -> CameraConf
         fov: 55.0,
         ortho: None,
         follow: None,
+        offset: None,
+        smooth: None,
     }
 }
 
@@ -381,16 +385,29 @@ pub fn apply_camera_follow(cam_cfg: &CameraConfig, snapshot: &SceneSnapshot) -> 
     let mut resolved = cam_cfg.clone();
     if let Some(eid) = cam_cfg.follow {
         if let Some(ent) = snapshot.entities.iter().find(|e| e.entity_id == eid) {
-            resolved.at = vsdbox_abi::Vec3::new(
-                ent.position[0] + cam_cfg.at.x,
-                ent.position[1] + cam_cfg.at.y,
-                ent.position[2] + cam_cfg.at.z,
-            );
-            resolved.look = vsdbox_abi::Vec3::new(
-                ent.position[0] + cam_cfg.look.x,
-                ent.position[1] + cam_cfg.look.y,
-                ent.position[2] + cam_cfg.look.z,
-            );
+            if let Some(off) = cam_cfg.offset {
+                resolved.at = vsdbox_abi::Vec3::new(
+                    ent.position[0] + off.x,
+                    ent.position[1] + off.y,
+                    ent.position[2] + off.z,
+                );
+                resolved.look = vsdbox_abi::Vec3::new(
+                    ent.position[0],
+                    ent.position[1] + 0.9,
+                    ent.position[2],
+                );
+            } else {
+                resolved.at = vsdbox_abi::Vec3::new(
+                    ent.position[0] + cam_cfg.at.x,
+                    ent.position[1] + cam_cfg.at.y,
+                    ent.position[2] + cam_cfg.at.z,
+                );
+                resolved.look = vsdbox_abi::Vec3::new(
+                    ent.position[0] + cam_cfg.look.x,
+                    ent.position[1] + cam_cfg.look.y,
+                    ent.position[2] + cam_cfg.look.z,
+                );
+            }
         }
     }
     resolved
@@ -477,6 +494,7 @@ pub fn render_snapshot_rgba(
             clearcoat: 0.25,
             pattern: SurfacePattern::Solid,
             pattern_scale: 1.0,
+            texture_id: None,
         });
         m
     });
@@ -650,6 +668,7 @@ pub fn render_snapshot_rgba(
                         rasterize_mesh(
                             &limb.mesh,
                             vnorms,
+                            &game.textures,
                             lpos,
                             lrot,
                             1.0,
@@ -710,6 +729,7 @@ pub fn render_snapshot_rgba(
             rasterize_mesh(
                 mesh,
                 vnorms,
+                &game.textures,
                 pos,
                 rot,
                 scale,
@@ -732,13 +752,14 @@ pub fn render_snapshot_rgba(
         apply_ssao(&mut color_buf, &depth_buf, w, h);
     }
 
-    // 4c. Glowing motion trails & volumetric VFX bursts (picked up by HDR bloom!)
+    // 4c. Glowing motion trails, volumetric VFX bursts & weather streaks/particles
     if !snapshot.trails.is_empty() {
         draw_entity_trails(&snapshot.trails, &cam, w, h, &mut color_buf, &depth_buf);
     }
     if !snapshot.vfx.is_empty() {
         draw_vfx_billboards(&snapshot.vfx, &cam, w, h, &mut color_buf, &depth_buf);
     }
+    draw_weather_overlay(&snapshot.weather, t_secs, w, h, &mut color_buf);
 
     // 5. Post-process cinematic emissive bloom (half-res separable Gaussian glow)
     apply_bloom(&mut color_buf, w, h);
@@ -768,6 +789,12 @@ pub fn render_snapshot_rgba(
     }
     if opts.show_hud {
         hud::draw_hud_overlay(&mut rgba, w, h, game, snapshot);
+        if let Some(ref toast) = snapshot.toast {
+            hud::draw_toast_banner(&mut rgba, w, h, &toast.text);
+        }
+        if let Some(ref dlg) = snapshot.dialogue {
+            hud::draw_dialogue_box(&mut rgba, w, h, &dlg.speaker, &dlg.text);
+        }
     }
     rgba
 }
@@ -871,12 +898,14 @@ struct ClipVert {
     cam: V3,
     world: V3,
     normal: V3,
+    uv: [f32; 2],
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rasterize_mesh(
     mesh: &GeomMesh,
     vnorms: &[[f32; 3]],
+    textures: &[vsdbox_geom::texture::TextureAsset],
     pos: V3,
     rot: [f32; 4],
     scale: f32,
@@ -894,6 +923,12 @@ fn rasterize_mesh(
     let wf = w as f32;
     let hf = h as f32;
     const Z_NEAR: f32 = 0.15;
+    let bb = mesh.aabb();
+    let bb_size = [
+        (bb.max[0] - bb.min[0]).max(1e-4),
+        (bb.max[1] - bb.min[1]).max(1e-4),
+        (bb.max[2] - bb.min[2]).max(1e-4),
+    ];
 
     for (ti, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
         let mat = mesh.tri_material(ti);
@@ -901,10 +936,17 @@ fn rasterize_mesh(
         if tri_transparent != transparent_pass {
             continue;
         }
+        let tex = mat
+            .texture_id
+            .and_then(|tid| textures.get(tid as usize));
 
-        let p0 = quat_rotate(rot, arr_to_v3(mesh.positions[i0 as usize]).mul(scale)).add(pos);
-        let p1 = quat_rotate(rot, arr_to_v3(mesh.positions[i1 as usize]).mul(scale)).add(pos);
-        let p2 = quat_rotate(rot, arr_to_v3(mesh.positions[i2 as usize]).mul(scale)).add(pos);
+        let lp0 = mesh.positions[i0 as usize];
+        let lp1 = mesh.positions[i1 as usize];
+        let lp2 = mesh.positions[i2 as usize];
+
+        let p0 = quat_rotate(rot, arr_to_v3(lp0).mul(scale)).add(pos);
+        let p1 = quat_rotate(rot, arr_to_v3(lp1).mul(scale)).add(pos);
+        let p2 = quat_rotate(rot, arr_to_v3(lp2).mul(scale)).add(pos);
 
         let e1 = p1.sub(p0);
         let e2 = p2.sub(p0);
@@ -926,6 +968,37 @@ fn rasterize_mesh(
             continue;
         }
 
+        // Compute clean local box-projected UV coordinates for PNG textures / 2D sprites
+        let (uv0, uv1, uv2) = if tex.is_some() {
+            let le1 = arr_to_v3(lp1).sub(arr_to_v3(lp0));
+            let le2 = arr_to_v3(lp2).sub(arr_to_v3(lp0));
+            let ln = le1.cross(le2);
+            let ax = ln.0.abs();
+            let ay = ln.1.abs();
+            let az = ln.2.abs();
+            let proj_uv = |lp: [f32; 3]| -> [f32; 2] {
+                if az >= ax && az >= ay {
+                    [
+                        (lp[0] - bb.min[0]) / bb_size[0],
+                        1.0 - (lp[1] - bb.min[1]) / bb_size[1],
+                    ]
+                } else if ax >= ay {
+                    [
+                        (lp[2] - bb.min[2]) / bb_size[2],
+                        1.0 - (lp[1] - bb.min[1]) / bb_size[1],
+                    ]
+                } else {
+                    [
+                        (lp[0] - bb.min[0]) / bb_size[0],
+                        (lp[2] - bb.min[2]) / bb_size[2],
+                    ]
+                }
+            };
+            (proj_uv(lp0), proj_uv(lp1), proj_uv(lp2))
+        } else {
+            ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+        };
+
         let base_idx = ti * 3;
         let (mut n0, mut n1, mut n2) = if base_idx + 2 < vnorms.len() {
             (
@@ -946,16 +1019,19 @@ fn rasterize_mesh(
             cam: cam.world_to_cam(p0),
             world: p0,
             normal: n0,
+            uv: uv0,
         };
         let v1 = ClipVert {
             cam: cam.world_to_cam(p1),
             world: p1,
             normal: n1,
+            uv: uv1,
         };
         let v2 = ClipVert {
             cam: cam.world_to_cam(p2),
             world: p2,
             normal: n2,
+            uv: uv2,
         };
 
         let clipped = clip_tri_near(v0, v1, v2, Z_NEAR);
@@ -984,6 +1060,10 @@ fn rasterize_mesh(
                 a.normal,
                 b.normal,
                 c.normal,
+                a.uv,
+                b.uv,
+                c.uv,
+                tex,
                 mat,
                 alpha,
                 transparent_pass,
@@ -1390,6 +1470,10 @@ fn rasterize_screen_tri_pbr(
     n0: V3,
     n1: V3,
     n2: V3,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+    texture: Option<&vsdbox_geom::texture::TextureAsset>,
     mat: &Material,
     alpha: f32,
     transparent: bool,
@@ -1420,13 +1504,16 @@ fn rasterize_screen_tri_pbr(
     let inv_z1 = 1.0 / s1.2;
     let inv_z2 = 1.0 / s2.2;
 
-    // Pre-divide world positions and smooth normals by z for perspective-correct interpolation
+    // Pre-divide world positions, smooth normals, and UVs by z for perspective-correct interpolation
     let w0_z = wp0.mul(inv_z0);
     let w1_z = wp1.mul(inv_z1);
     let w2_z = wp2.mul(inv_z2);
     let n0_z = n0.mul(inv_z0);
     let n1_z = n1.mul(inv_z1);
     let n2_z = n2.mul(inv_z2);
+    let uv0_z = [uv0[0] * inv_z0, uv0[1] * inv_z0];
+    let uv1_z = [uv1[0] * inv_z1, uv1[1] * inv_z1];
+    let uv2_z = [uv2[0] * inv_z2, uv2[1] * inv_z2];
 
     let metallic = mat.metallic.clamp(0.0, 1.0);
     let clearcoat = mat.clearcoat.clamp(0.0, 1.0);
@@ -1487,7 +1574,7 @@ fn rasterize_screen_tri_pbr(
                 continue;
             }
 
-            let (z, wp, interp_n) = if ortho_view_dir.is_some() {
+            let (z, wp, interp_n, uv) = if ortho_view_dir.is_some() {
                 let z = b0 * s0.2 + b1 * s1.2 + b2 * s2.2;
                 let wp = V3(
                     b0 * wp0.0 + b1 * wp1.0 + b2 * wp2.0,
@@ -1500,7 +1587,11 @@ fn rasterize_screen_tri_pbr(
                     b0 * n0.2 + b1 * n1.2 + b2 * n2.2,
                 )
                 .norm();
-                (z, wp, vn)
+                let uv = [
+                    b0 * uv0[0] + b1 * uv1[0] + b2 * uv2[0],
+                    b0 * uv0[1] + b1 * uv1[1] + b2 * uv2[1],
+                ];
+                (z, wp, vn, uv)
             } else {
                 let inv_z = b0 * inv_z0 + b1 * inv_z1 + b2 * inv_z2;
                 if inv_z <= 0.0 {
@@ -1518,7 +1609,11 @@ fn rasterize_screen_tri_pbr(
                     (b0 * n0_z.2 + b1 * n1_z.2 + b2 * n2_z.2) * z,
                 )
                 .norm();
-                (z, wp, vn)
+                let uv = [
+                    (b0 * uv0_z[0] + b1 * uv1_z[0] + b2 * uv2_z[0]) * z,
+                    (b0 * uv0_z[1] + b1 * uv1_z[1] + b2 * uv2_z[1]) * z,
+                ];
+                (z, wp, vn, uv)
             };
 
             let idx = row + x;
@@ -1526,7 +1621,18 @@ fn rasterize_screen_tri_pbr(
                 continue;
             }
 
-            let (base, rough, emissive, normal) = eval_procedural_material(wp, interp_n, mat);
+            let (mut base, rough, emissive, normal) = eval_procedural_material(wp, interp_n, mat);
+            let mut eff_alpha = alpha;
+            if let Some(tex) = texture {
+                let s = tex.sample_uv(uv[0], uv[1]);
+                eff_alpha *= s[3];
+                if eff_alpha < 0.08 {
+                    continue;
+                }
+                base[0] *= s[0].powf(2.2);
+                base[1] *= s[1].powf(2.2);
+                base[2] *= s[2].powf(2.2);
+            }
             let (view_dir, dist) = if let Some(ovd) = ortho_view_dir {
                 (ovd, z)
             } else {
@@ -1627,9 +1733,9 @@ fn rasterize_screen_tri_pbr(
             if transparent {
                 let bg = color_buf[idx];
                 color_buf[idx] = [
-                    bg[0] * (1.0 - alpha) + shaded[0] * alpha,
-                    bg[1] * (1.0 - alpha) + shaded[1] * alpha,
-                    bg[2] * (1.0 - alpha) + shaded[2] * alpha,
+                    bg[0] * (1.0 - eff_alpha) + shaded[0] * eff_alpha,
+                    bg[1] * (1.0 - eff_alpha) + shaded[1] * eff_alpha,
+                    bg[2] * (1.0 - eff_alpha) + shaded[2] * eff_alpha,
                 ];
             } else {
                 depth_buf[idx] = z;
@@ -2166,6 +2272,95 @@ fn intersect_near(a: ClipVert, b: ClipVert, z_near: f32) -> ClipVert {
             a.normal.2 + (b.normal.2 - a.normal.2) * t,
         )
         .norm(),
+        uv: [
+            a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+            a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+        ],
+    }
+}
+
+/// Draw subtle deterministic screen-space atmospheric weather particles onto the HDR buffer.
+fn draw_weather_overlay(weather: &str, t_secs: f32, w: usize, h: usize, color_buf: &mut [[f32; 3]]) {
+    let kind = weather.to_ascii_lowercase();
+    if matches!(kind.as_str(), "auto" | "none" | "") {
+        return;
+    }
+    let count = match kind.as_str() {
+        "rain" => 90usize,
+        "snow" => 75,
+        "fireflies" => 36,
+        "ash" => 60,
+        _ => return,
+    };
+    let wf = w as f32;
+    let hf = h as f32;
+    for i in 0..count {
+        let seed = (i as u32).wrapping_mul(2654435761);
+        let rx = ((seed & 0xFFFF) as f32) / 65535.0;
+        let ry = (((seed >> 16) & 0xFFFF) as f32) / 65535.0;
+        match kind.as_str() {
+            "rain" => {
+                let px = ((rx + t_secs * 0.14).fract() * wf) as i32;
+                let py = ((ry + t_secs * 1.35).fract() * hf) as i32;
+                for s in 0..10i32 {
+                    let x = px + s / 3;
+                    let y = py + s;
+                    if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                        let idx = (y as usize) * w + (x as usize);
+                        color_buf[idx][0] += 0.22;
+                        color_buf[idx][1] += 0.30;
+                        color_buf[idx][2] += 0.42;
+                    }
+                }
+            }
+            "snow" => {
+                let sway = (t_secs * 1.4 + rx * 12.0).sin() * 0.025;
+                let px = ((rx + sway).rem_euclid(1.0) * wf) as i32;
+                let py = ((ry + t_secs * 0.16).fract() * hf) as i32;
+                for dy in -1..=1i32 {
+                    for dx in -1..=1i32 {
+                        let x = px + dx;
+                        let y = py + dy;
+                        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                            let idx = (y as usize) * w + (x as usize);
+                            color_buf[idx][0] += 0.55;
+                            color_buf[idx][1] += 0.60;
+                            color_buf[idx][2] += 0.68;
+                        }
+                    }
+                }
+            }
+            "fireflies" => {
+                let px = ((rx + (t_secs * 0.35 + ry * 9.0).sin() * 0.04).rem_euclid(1.0) * wf) as i32;
+                let py = ((ry + (t_secs * 0.28 + rx * 7.0).cos() * 0.04).rem_euclid(1.0) * hf) as i32;
+                let pulse = 0.5 + 0.5 * (t_secs * 4.5 + rx * 15.0).sin();
+                let glow = 0.9 * pulse;
+                for dy in -1..=1i32 {
+                    for dx in -1..=1i32 {
+                        let x = px + dx;
+                        let y = py + dy;
+                        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                            let w_f = if dx == 0 && dy == 0 { 1.0 } else { 0.45 };
+                            let idx = (y as usize) * w + (x as usize);
+                            color_buf[idx][0] += glow * 1.2 * w_f;
+                            color_buf[idx][1] += glow * 1.0 * w_f;
+                            color_buf[idx][2] += glow * 0.25 * w_f;
+                        }
+                    }
+                }
+            }
+            "ash" => {
+                let px = ((rx + t_secs * 0.05 + (t_secs + ry * 8.0).sin() * 0.02).rem_euclid(1.0) * wf) as i32;
+                let py = ((ry - t_secs * 0.09).rem_euclid(1.0) * hf) as i32;
+                if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                    let idx = (py as usize) * w + (px as usize);
+                    color_buf[idx][0] += 0.95;
+                    color_buf[idx][1] += 0.35;
+                    color_buf[idx][2] += 0.10;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

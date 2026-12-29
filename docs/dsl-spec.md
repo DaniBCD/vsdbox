@@ -120,10 +120,13 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 - `rig: character(style, primary=..., secondary=..., accent=..., weapon=..., pack=..., scale=...)` en `player` o `prefab` — genera un personaje articulado de 6 miembros (*Torso*, *Head*, *LeftArm*, *RightArm*, *LeftLeg*, *RightLeg*) con estilos `"adventurer"`, `"tactical"`, `"cyber"`, `"knight"`, `"mech"` o `"stylized_2d"`, armas (`"none"`, `"rifle"`, `"blaster"`, `"sword"`, `"staff"`) y mochila/capa (`"none"`, `"backpack"`, `"cape"`, `"jetpack"`). Se anima automáticamente al respirar, caminar, correr y saltar tanto en CPU (`vsdbox render` / `vsdbox clip`) como en Bevy (`vsdbox play`).
 - `play_anim(entity, kind)` — dispara animaciones de acción sobre personajes articulados (`"shoot"`, `"slash"`, `"hurt"`, `"celebrate"`, `"wave"`).
 - `set_healthbar(entity, cur, max[, color])` — barra de vida 3D flotante sobre la entidad en CPU y Bevy (`max <= 0` la oculta).
+- `sprite("assets/hero.png", w, h[, depth=0.06])` y `mat(..., texture="assets/poster.png")` — decodificador PNG RGBA en Rust puro con recorte alfa (*alpha cutout*), recarga automática con `--watch` y empaquetado embebido en `.vsdpkg` (renderizado tanto en CPU como en Bevy).
+- `world { weather: "auto"|"none"|"rain"|"snow"|"fireflies"|"ash" }`, `set_sky(name)` y `set_weather(name)` — clima ambiental declarativo y cambios dinámicos de cielo/clima en tiempo real (puramente visuales, sin alterar `state_hash`).
 - `vfx(kind, at[, color[, scale]])` — emite ráfagas visuales (`"explosion"`, `"sparks"`, `"smoke"`, `"ring"`, `"hit"`, `"dust"`) renderizadas como partículas 3D/2D + ondas expansivas + flashes en Bevy y *billboards* volumétricos con luz transitoria en CPU.
 - `camera_shake(intensity[, duration])` y `hitstop(ms)` — sacudida de cámara amortiguada y micro-pausa de impacto en Bevy (disparadas también automáticamente por `explode()`).
 - `floating_text(msg, at[, color])` — texto flotante de combate/puntuación proyectado en mundo (`"+500 RELIC!"`, `"BOOM!"`) tanto en Bevy como en renders/GIFs CPU.
-- `sfx(kind[, pitch[, volume]])` — sintetizador de audio procedural cero-assets en WAV PCM (`"explosion"`, `"laser"`, `"jump"`, `"pickup"`, `"hit"`, `"win"`, `"click"`), disparado automáticamente por `explode()` y silenciable con `M` en el cliente.
+- `dialogue(speaker, text[, duration=3.5])` y `toast(msg[, duration=2.5])` — cajas de diálogo cinemáticas y avisos *toast* renderizados de forma unificada en CPU (`vsdbox render` / `vsdbox clip`) y en Bevy (`vsdbox play`).
+- `sfx(kind[, pitch[, volume]])` y `music(track[, volume=0.45])` — sintetizadores de audio y música procedural en bucle sin assets (`"sanctuary"`, `"action"`, `"synthwave"`, `"chiptune"`, `"ambient"`, `"stop"`), silenciables con `M` en el cliente.
 - Propiedades visuales en `prefab`: `anim: spin|bob|spin_bob|pulse` (o parametrizadas como `spin_bob(95.0, 0.22, 1.8)`) y `trail: "#rrggbb"` (estela luminosa automática tras entidades en movimiento).
 
 **Checks geométricos automáticos (Capa 1):**
@@ -163,6 +166,7 @@ group level_2 {
 }
 ```
 
+- **Plataformas móviles cinemáticas (`body: kinematic` + `set_pos`):** transportan automáticamente y de forma determinista a jugadores y cuerpos dinámicos que estén apoyados encima sin deslizarse.
 - **Decoración (`body: decorative`):** entidad puramente visual y opaca sin collider físico (coste cero en Rapier3D; sigue soportando `pos`, `rot`, `set_pos`, `set_rot`, `spawn`, `despawn` y `has_tag`).
 - **Zonas sensoras (`trigger: true`):** no genera respuesta de colisión física, pero dispara `on_trigger(zone, other)`.
 - **Bloques destruibles (`destructible: true`):** añade automáticamente la etiqueta `"destructible"` y permite que `explode(center, radius, force)` elimine tanto la entidad como su collider real en Rapier3D de inmediato.
@@ -188,8 +192,10 @@ Tipos de joint v0.1: `fixed`, `hinge`, `ball`, `slider`, `wheel`.
 
 ```vsd
 player hero {
-  mode: fps                        // fps | tps | side2d | topdown2d | vehicle(target=car_body)
+  mode: fps                        // fps (viewmodel 3D + mirilla) | tps (cámara orbital) | side2d | topdown2d | vehicle(target=car_body)
   mesh: hero_ship                  // opcional: `part` visual personalizado para el jugador
+  rig: character("tactical", weapon="rifle")
+  crosshair: true                  // opcional: muestra retícula táctica (por defecto true en fps)
   spawn: (0, 1.2, 0)
   speed: 7.0
   jump: 6.8
@@ -210,14 +216,22 @@ camera overview {
   fov: 55
 }
 
+camera cam_follow {
+  at: (0, 4, 10)
+  look: (0, 1, 0)
+  follow: hero                     // sigue a la entidad o jugador indicado
+  offset: (0, 3.5, 8.0)            // desplazamiento personalizado respecto al objetivo
+  smooth: 8.0                      // amortiguación suave en cliente Bevy
+}
+
 camera cam_2d {
   at: (0, 1.6, 22)
   look: (0, 1.6, 0)
   ortho: 12.0                      // proyección ortográfica (altura visible en metros)
-  follow: hero                     // opcional: sigue a la entidad o jugador indicado
+  follow: hero
 }
 ```
-Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales, bloom y el HUD unificado (desactivable con `--no-hud`).
+Las cámaras con nombre permiten al agente pedir capturas con `vsdbox render game.vsd --cam overview --at 120`, renderizadas con sombras direccionales, luces puntuales + reflejos emisivos, texturas PBR procedurales, texturas PNG, clima ambiental, bloom, diálogos/toasts y el HUD unificado (desactivable con `--no-hud`).
 
 ---
 

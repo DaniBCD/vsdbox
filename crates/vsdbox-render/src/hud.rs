@@ -555,6 +555,122 @@ pub fn draw_world_healthbar(
     stroke_rect_blend(rgba, w, h, ux, uy, bar_w, bar_h, [203, 213, 225, 165]);
 }
 
+/// Draw a cinematic bottom-center NPC/mission dialogue box onto the RGBA framebuffer.
+pub fn draw_dialogue_box(rgba: &mut [u8], w: usize, h: usize, speaker: &str, text: &str) {
+    let scale = if w >= 960 { 2 } else { 1 };
+    let pad = if scale == 2 { 14 } else { 10 };
+    let box_w = ((w as f32 * 0.74) as usize).clamp(240.min(w), w.saturating_sub(24));
+    let line_h = 8 * scale + 4;
+    let has_speaker = !speaker.is_empty();
+    let max_chars = (box_w.saturating_sub(pad * 2 + 10)) / (6 * scale).max(1);
+
+    // Word-wrap body text into up to 2 clean lines
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let sep = if cur.is_empty() { 0 } else { 1 };
+        if cur.chars().count() + sep + word.chars().count() <= max_chars {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        } else {
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+            cur = word.chars().take(max_chars).collect();
+            if lines.len() >= 1 {
+                // Keep accumulating on line 2 until max_chars
+                if lines.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() && lines.len() < 2 {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+
+    let total_lines = lines.len() + if has_speaker { 1 } else { 0 };
+    let box_h = pad * 2 + line_h * total_lines + 4;
+    if box_h + 16 >= h || box_w < 60 {
+        return;
+    }
+    let bx = (w - box_w) / 2;
+    let by = h - box_h - 14;
+
+    fill_rect_blend(rgba, w, h, bx, by, box_w, box_h, [10, 16, 28, 228]);
+    fill_rect_blend(rgba, w, h, bx, by, 4, box_h, [56, 232, 255, 255]);
+    stroke_rect_blend(rgba, w, h, bx, by, box_w, box_h, [71, 85, 105, 190]);
+
+    let mut cy = by + pad;
+    let tx = bx + pad + 4;
+    if has_speaker {
+        let sp: String = speaker.chars().take(max_chars).collect();
+        draw_text(rgba, w, h, tx, cy, &sp.to_uppercase(), scale, [56, 232, 255, 255]);
+        cy += line_h + 2;
+    }
+    for line in &lines {
+        draw_text(rgba, w, h, tx, cy, line, scale, [241, 245, 249, 255]);
+        cy += line_h;
+    }
+}
+
+/// Draw a crisp top-right mission/event toast banner onto the RGBA framebuffer
+/// (top-right avoids any collision with the top-left HUD card).
+pub fn draw_toast_banner(rgba: &mut [u8], w: usize, h: usize, text: &str) {
+    let scale = if w >= 1000 { 2 } else { 1 };
+    let pad_x = if scale == 2 { 16 } else { 10 };
+    let pad_y = if scale == 2 { 8 } else { 6 };
+    let max_bw = ((w as f32 * 0.44) as usize).max(160).min(w.saturating_sub(24));
+    let max_chars = (max_bw.saturating_sub(pad_x * 2)) / (6 * scale).max(1);
+    let clipped: String = text.chars().take(max_chars).collect();
+    let tw = text_width(&clipped, scale);
+    let bw = (tw + pad_x * 2).min(max_bw);
+    let bh = 7 * scale + pad_y * 2;
+    if bh + 18 >= h || bw < 40 {
+        return;
+    }
+    let bx = w.saturating_sub(bw + 14);
+    let by = 14;
+
+    fill_rect_blend(rgba, w, h, bx, by, bw, bh, [15, 23, 42, 230]);
+    fill_rect_blend(rgba, w, h, bx, by + bh.saturating_sub(2), bw, 2, [251, 191, 36, 245]);
+    stroke_rect_blend(rgba, w, h, bx, by, bw, bh, [251, 191, 36, 170]);
+
+    let tx = bx + (bw.saturating_sub(tw)) / 2;
+    let ty = by + pad_y;
+    draw_text(rgba, w, h, tx, ty, &clipped, scale, [254, 243, 199, 255]);
+}
+
+/// Draw a crisp center-screen crosshair reticle for FPS / tactical modes.
+pub fn draw_crosshair(rgba: &mut [u8], w: usize, h: usize) {
+    let cx = w / 2;
+    let cy = h / 2;
+    if cx < 14 || cy < 14 {
+        return;
+    }
+    let gap = 4usize;
+    let arm = 7usize;
+    let col = [226, 255, 245, 220];
+    let shadow = [10, 15, 24, 180];
+    // Horizontal arms
+    fill_rect_blend(rgba, w, h, cx - gap - arm, cy, arm, 2, shadow);
+    fill_rect_blend(rgba, w, h, cx + gap, cy, arm, 2, shadow);
+    fill_rect_blend(rgba, w, h, cx - gap - arm, cy - 1, arm, 2, col);
+    fill_rect_blend(rgba, w, h, cx + gap, cy - 1, arm, 2, col);
+    // Vertical arms
+    fill_rect_blend(rgba, w, h, cx, cy - gap - arm, 2, arm, shadow);
+    fill_rect_blend(rgba, w, h, cx, cy + gap, 2, arm, shadow);
+    fill_rect_blend(rgba, w, h, cx - 1, cy - gap - arm, 2, arm, col);
+    fill_rect_blend(rgba, w, h, cx - 1, cy + gap, 2, arm, col);
+    // Center dot
+    fill_rect_blend(rgba, w, h, cx - 1, cy - 1, 2, 2, [56, 232, 255, 240]);
+}
+
 fn draw_text(
     rgba: &mut [u8],
     w: usize,

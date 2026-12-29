@@ -11,6 +11,10 @@ pub enum WorldSpace {
     TwoD,
 }
 
+fn default_weather() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldConfig {
     pub title: String,
@@ -18,6 +22,8 @@ pub struct WorldConfig {
     pub tick_hz: u32,
     pub bounds: [(f32, f32); 3],
     pub sky: String,
+    #[serde(default = "default_weather")]
+    pub weather: String,
     pub seed: u64,
     pub fuel_per_tick: u64,
     #[serde(default)]
@@ -32,6 +38,7 @@ impl Default for WorldConfig {
             tick_hz: 60,
             bounds: [(-150.0, 150.0), (-20.0, 150.0), (-150.0, 150.0)],
             sky: "day".to_string(),
+            weather: "auto".to_string(),
             seed: 42,
             fuel_per_tick: 50_000,
             space: WorldSpace::ThreeD,
@@ -137,6 +144,8 @@ pub struct PlayerConfig {
     pub mesh_part: Option<String>,
     #[serde(default)]
     pub rig_name: Option<String>,
+    #[serde(default)]
+    pub crosshair: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +158,10 @@ pub struct CameraConfig {
     pub ortho: Option<f32>,
     #[serde(default)]
     pub follow: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<Vec3>,
+    #[serde(default)]
+    pub smooth: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +327,8 @@ pub struct CompiledGame {
     pub parts: HashMap<String, GeomMesh>,
     #[serde(default)]
     pub rigs: HashMap<String, vsdbox_geom::rig::CharacterRig>,
+    #[serde(default)]
+    pub textures: Vec<vsdbox_geom::texture::TextureAsset>,
     pub part_aabbs: HashMap<String, Aabb>,
     pub part_order: Vec<String>,
     pub geometry_reports: Vec<GeomPartReport>,

@@ -22,7 +22,7 @@ use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };
 use clap::Parser;
-use library::{EntryKind, GameLibrary, LibraryEntry};
+use library::{EntryKind, GameLibrary, HighScoreStore, LibraryEntry};
 use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -68,6 +68,7 @@ struct LauncherState {
     dev_mode: bool,
     input_buffer: String,
     library: GameLibrary,
+    high_scores: HighScoreStore,
     selected_idx: Option<usize>,
     toast: Option<String>,
     ui_dirty: bool,
@@ -86,6 +87,11 @@ struct SimState {
     yaw: f32,
     pitch: f32,
     is_fps: bool,
+    player_mode: Option<PlayerMode>,
+    show_crosshair: bool,
+    viewmodel_recoil: f32,
+    viewmodel_bob: f32,
+    cam_initialized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +103,9 @@ enum LivingMatKind {
 #[derive(Resource, Default)]
 struct AssetRegistry {
     cam_ent: Option<Entity>,
+    viewmodel_ent: Option<Entity>,
     active_sky: String,
+    active_weather: String,
     part_meshes: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     rig_limbs: HashMap<
         String,
@@ -150,6 +158,24 @@ struct HealthbarFrameUi;
 #[derive(Component)]
 struct HealthbarFillUi;
 
+#[derive(Component)]
+struct FpsViewmodel;
+
+#[derive(Component)]
+struct DialogueBoxUi;
+
+#[derive(Component)]
+struct DialogueSpeakerText;
+
+#[derive(Component)]
+struct DialogueBodyText;
+
+#[derive(Component)]
+struct ToastBoxUi;
+
+#[derive(Component)]
+struct ToastBodyText;
+
 #[derive(Resource, Default)]
 struct CameraShakeState {
     intensity: f32,
@@ -181,6 +207,7 @@ struct AmbientWeatherParticle {
     vel: Vec3,
     offset: Vec3,
     phase: f32,
+    is_rain: bool,
 }
 
 #[derive(Resource, Default)]
@@ -327,6 +354,7 @@ fn main() {
             dev_mode: false,
             input_buffer: String::new(),
             library,
+            high_scores: HighScoreStore::load_or_init(),
             selected_idx,
             toast: None,
             ui_dirty: true,
@@ -343,6 +371,11 @@ fn main() {
             yaw: 0.0,
             pitch: -0.08,
             is_fps: false,
+            player_mode: None,
+            show_crosshair: false,
+            viewmodel_recoil: 0.0,
+            viewmodel_bob: 0.0,
+            cam_initialized: false,
         })
         .init_resource::<AssetRegistry>()
         .insert_resource(AudioResource(audio::ProceduralAudio::new(
@@ -411,7 +444,32 @@ fn setup_scene(
     registry.vfx_ring = Some(meshes.add(Torus::new(0.82, 1.0)));
     registry.weather_mesh = Some(meshes.add(Cuboid::new(0.035, 0.42, 0.035)));
 
+    // Sleek procedural FPS 3D weapon viewmodel materials
+    let vm_body_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.14, 0.16, 0.20),
+        metallic: 0.72,
+        perceptual_roughness: 0.32,
+        ..default()
+    });
+    let vm_barrel_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.24, 0.27, 0.32),
+        metallic: 0.88,
+        perceptual_roughness: 0.22,
+        ..default()
+    });
+    let vm_accent_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.18, 0.88, 0.96),
+        emissive: LinearRgba::rgb(0.35, 2.2, 2.5),
+        unlit: true,
+        ..default()
+    });
+    let vm_body_mesh = meshes.add(Cuboid::new(0.085, 0.11, 0.42));
+    let vm_barrel_mesh = meshes.add(Cuboid::new(0.036, 0.036, 0.34));
+    let vm_rail_mesh = meshes.add(Cuboid::new(0.022, 0.016, 0.30));
+    let vm_grip_mesh = meshes.add(Cuboid::new(0.055, 0.14, 0.075));
+
     // HDR + AcesFitted tonemapping (no LUT asset required; works across Windows/Linux/macOS).
+    let mut vm_ent = Entity::PLACEHOLDER;
     let cam_ent = commands
         .spawn((
             Camera3d::default(),
@@ -425,8 +483,41 @@ fn setup_scene(
             Transform::from_xyz(16.0, 12.0, 16.0).looking_at(Vec3::ZERO, Vec3::Y),
             MainCamera,
         ))
+        .with_children(|cb| {
+            vm_ent = cb
+                .spawn((
+                    Transform::from_xyz(0.26, -0.23, -0.46),
+                    Visibility::Hidden,
+                    FpsViewmodel,
+                ))
+                .with_children(|gun| {
+                    gun.spawn((
+                        Mesh3d(vm_body_mesh),
+                        MeshMaterial3d(vm_body_mat.clone()),
+                        Transform::from_xyz(0.0, 0.0, 0.0),
+                    ));
+                    gun.spawn((
+                        Mesh3d(vm_barrel_mesh),
+                        MeshMaterial3d(vm_barrel_mat),
+                        Transform::from_xyz(0.0, 0.026, -0.28),
+                    ));
+                    gun.spawn((
+                        Mesh3d(vm_rail_mesh),
+                        MeshMaterial3d(vm_accent_mat),
+                        Transform::from_xyz(0.0, 0.062, -0.04),
+                    ));
+                    gun.spawn((
+                        Mesh3d(vm_grip_mesh),
+                        MeshMaterial3d(vm_body_mat),
+                        Transform::from_xyz(0.0, -0.095, 0.08)
+                            .with_rotation(Quat::from_rotation_x(0.28)),
+                    ));
+                })
+                .id();
+        })
         .id();
     registry.cam_ent = Some(cam_ent);
+    registry.viewmodel_ent = Some(vm_ent);
 
     let sun_ent = commands
         .spawn((
@@ -655,38 +746,68 @@ fn apply_sky_cubemap_to_camera(
 
 fn spawn_ambient_weather(
     sky: &str,
+    weather: &str,
     commands: &mut Commands,
     registry: &mut AssetRegistry,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    if matches!(sky, "flat" | "studio") {
+    let eff = if weather.is_empty() || weather == "auto" {
+        match sky {
+            "night" => "rain",
+            "sunset" => "ash",
+            "flat" | "studio" => "none",
+            _ => "dust",
+        }
+    } else {
+        weather
+    };
+    if eff == "none" {
         return;
     }
     let Some(mesh_h) = registry.weather_mesh.clone() else {
         return;
     };
-    let (count, color, em, scale, base_vel) = match sky {
-        "night" => (
-            48usize,
-            Color::srgba(0.45, 0.78, 1.0, 0.55),
-            LinearRgba::rgb(0.35, 0.72, 1.2),
-            Vec3::new(0.7, 1.6, 0.7),
-            Vec3::new(-0.8, -14.0, -0.4),
+    let (count, color, em, scale, base_vel, is_rain) = match eff {
+        "rain" => (
+            64usize,
+            Color::srgba(0.55, 0.82, 1.0, 0.58),
+            LinearRgba::rgb(0.35, 0.72, 1.25),
+            Vec3::new(0.65, 1.85, 0.65),
+            Vec3::new(-1.1, -15.5, -0.4),
+            true,
         ),
-        "sunset" => (
-            36usize,
-            Color::srgba(1.0, 0.62, 0.25, 0.75),
+        "snow" => (
+            56usize,
+            Color::srgba(0.95, 0.98, 1.0, 0.85),
+            LinearRgba::rgb(0.85, 0.90, 1.0),
+            Vec3::new(1.8, 0.16, 1.8),
+            Vec3::new(0.45, -2.2, 0.25),
+            false,
+        ),
+        "fireflies" => (
+            44usize,
+            Color::srgba(0.88, 1.0, 0.35, 0.90),
+            LinearRgba::rgb(2.2, 2.8, 0.45),
+            Vec3::new(1.6, 0.15, 1.6),
+            Vec3::new(0.30, 0.45, 0.25),
+            false,
+        ),
+        "ash" => (
+            44usize,
+            Color::srgba(1.0, 0.62, 0.25, 0.78),
             LinearRgba::rgb(2.2, 0.85, 0.22),
             Vec3::new(1.5, 0.22, 1.5),
             Vec3::new(0.6, 1.4, 0.4),
+            false,
         ),
         _ => (
-            // "day" sunlit drifting dust motes
+            // sunlit drifting dust motes
             32usize,
             Color::srgba(1.0, 0.97, 0.82, 0.42),
             LinearRgba::rgb(0.85, 0.80, 0.55),
             Vec3::new(1.2, 0.16, 1.2),
             Vec3::new(0.35, 0.25, 0.20),
+            false,
         ),
     };
     let mat_h = materials.add(StandardMaterial {
@@ -710,6 +831,7 @@ fn spawn_ambient_weather(
                     vel: base_vel * (0.8 + 0.4 * hash2(i as i32, 71)),
                     offset: Vec3::new(rx, ry, rz),
                     phase,
+                    is_rain,
                 },
             ))
             .id();
@@ -818,9 +940,15 @@ fn clear_active_scene(
     registry.emissive_parts.clear();
     registry.living_materials.clear();
     registry.active_sky.clear();
+    registry.active_weather.clear();
     registry.player_mesh = None;
     sim.session = None;
     sim.is_fps = false;
+    sim.player_mode = None;
+    sim.show_crosshair = false;
+    sim.viewmodel_recoil = 0.0;
+    sim.viewmodel_bob = 0.0;
+    sim.cam_initialized = false;
     sim.status_error = None;
     clear_color.0 = BG_CANVAS;
 }
@@ -904,6 +1032,32 @@ fn load_game_into_scene(
     apply_sky_atmosphere(&game.world.sky, clear_color, ambient, fog, sun);
     apply_sky_cubemap_to_camera(&game.world.sky, registry.cam_ent, commands, images);
     registry.active_sky = game.world.sky.clone();
+    registry.active_weather = game.world.weather.clone();
+
+    // Upload embedded PNG textures (sprites & surface decals)
+    let game_textures: Vec<Handle<Image>> = game
+        .textures
+        .iter()
+        .map(|tex| {
+            let mut img = Image::new(
+                Extent3d {
+                    width: tex.width,
+                    height: tex.height,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                tex.rgba.clone(),
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::default(),
+            );
+            img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::ClampToEdge,
+                address_mode_v: ImageAddressMode::ClampToEdge,
+                ..default()
+            });
+            images.add(img)
+        })
+        .collect();
 
     for pf in &game.prefabs {
         if pf.anim != VisualAnim::None {
@@ -915,7 +1069,14 @@ fn load_game_into_scene(
     }
 
     for (name, gm) in &game.parts {
-        let subs = build_part_submeshes(gm, meshes, materials, images, &mut registry.living_materials);
+        let subs = build_part_submeshes(
+            gm,
+            meshes,
+            materials,
+            images,
+            &game_textures,
+            &mut registry.living_materials,
+        );
         registry.part_meshes.insert(name.clone(), subs);
 
         // Track compact bright emissive parts so we can automatically attach real dynamic point lights
@@ -973,6 +1134,7 @@ fn load_game_into_scene(
                 meshes,
                 materials,
                 images,
+                &game_textures,
                 &mut registry.living_materials,
             );
             built.push((limb.kind, Vec3::from_array(limb.pivot), subs));
@@ -985,6 +1147,8 @@ fn load_game_into_scene(
 
     if let Some(pl) = &game.player {
         sim.is_fps = matches!(pl.mode, PlayerMode::Fps);
+        sim.player_mode = Some(pl.mode.clone());
+        sim.show_crosshair = pl.crosshair;
         let mut pm = GeomMesh::make_cylinder(pl.radius, pl.height, 16);
         pm.apply_material(Material {
             color: [0.18, 0.82, 0.78],
@@ -997,11 +1161,12 @@ fn load_game_into_scene(
             meshes,
             materials,
             images,
+            &game_textures,
             &mut registry.living_materials,
         ));
     }
 
-    spawn_ambient_weather(&game.world.sky, commands, registry, materials);
+    spawn_ambient_weather(&game.world.sky, &game.world.weather, commands, registry, materials);
 
     sim.game_title = game.world.title.clone();
     sim.status_error = None;
@@ -1727,6 +1892,31 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState, thumbs: &
                                             TextColor(status_col),
                                             Pickable::IGNORE,
                                         ));
+
+                                        if let Some(best) = launcher.high_scores.best_score(&entry.path) {
+                                            tags.spawn((
+                                                Node {
+                                                    padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
+                                                    border_radius: BorderRadius::all(Val::Px(99.0)),
+                                                    border: UiRect::all(Val::Px(1.0)),
+                                                    ..default()
+                                                },
+                                                BackgroundColor(Color::srgba(0.28, 0.20, 0.04, 0.90)),
+                                                BorderColor::all(Color::srgba(0.98, 0.78, 0.20, 0.75)),
+                                                Pickable::IGNORE,
+                                            ))
+                                            .with_children(|p| {
+                                                p.spawn((
+                                                    Text::new(format!("BEST {}", best)),
+                                                    TextFont {
+                                                        font_size: FontSize::Px(12.0),
+                                                        ..default()
+                                                    },
+                                                    TextColor(Color::srgb(1.0, 0.86, 0.35)),
+                                                    Pickable::IGNORE,
+                                                ));
+                                            });
+                                        }
                                     });
 
                                     // Action buttons row
@@ -2031,6 +2221,40 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState, thumbs: &
                                                     Pickable::IGNORE,
                                                 ));
                                             });
+                                            if let Some(best) =
+                                                launcher.high_scores.best_score(&entry.path)
+                                            {
+                                                cov.spawn((
+                                                    Node {
+                                                        position_type: PositionType::Absolute,
+                                                        left: Val::Px(6.0),
+                                                        top: Val::Px(6.0),
+                                                        padding: UiRect::axes(
+                                                            Val::Px(7.0),
+                                                            Val::Px(2.0),
+                                                        ),
+                                                        border_radius: BorderRadius::all(Val::Px(
+                                                            6.0,
+                                                        )),
+                                                        ..default()
+                                                    },
+                                                    BackgroundColor(Color::srgba(
+                                                        0.28, 0.20, 0.04, 0.88,
+                                                    )),
+                                                    Pickable::IGNORE,
+                                                ))
+                                                .with_children(|badge| {
+                                                    badge.spawn((
+                                                        Text::new(format!("BEST {}", best)),
+                                                        TextFont {
+                                                            font_size: FontSize::Px(10.0),
+                                                            ..default()
+                                                        },
+                                                        TextColor(Color::srgb(1.0, 0.86, 0.35)),
+                                                        Pickable::IGNORE,
+                                                    ));
+                                                });
+                                            }
                                         });
                                     } else {
                                         card.spawn((
@@ -2667,8 +2891,9 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                 );
             });
 
-            // Minimal FPS Crosshair (Pickable::IGNORE so it never blocks clicks)
-            if sim.is_fps && !launcher.paused {
+            // Crisp Dynamic Tactical Crosshair (Pickable::IGNORE so it never blocks clicks)
+            if sim.show_crosshair && !launcher.paused {
+                let arm_col = Color::srgba(0.28, 0.98, 0.72, 0.88);
                 root.spawn((
                     Node {
                         position_type: PositionType::Absolute,
@@ -2682,16 +2907,172 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                 ))
                 .with_children(|ch| {
                     ch.spawn((
-                        Text::new("+"),
-                        TextFont {
-                            font_size: FontSize::Px(22.0),
+                        Node {
+                            width: Val::Px(26.0),
+                            height: Val::Px(26.0),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
                             ..default()
                         },
-                        TextColor(Color::srgba(0.25, 0.95, 0.65, 0.85)),
                         Pickable::IGNORE,
-                    ));
+                    ))
+                    .with_children(|ret| {
+                        // Center dot
+                        ret.spawn((
+                            Node {
+                                width: Val::Px(2.0),
+                                height: Val::Px(2.0),
+                                border_radius: BorderRadius::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.95)),
+                            Pickable::IGNORE,
+                        ));
+                        // Top tick
+                        ret.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                top: Val::Px(0.0),
+                                width: Val::Px(2.0),
+                                height: Val::Px(8.0),
+                                ..default()
+                            },
+                            BackgroundColor(arm_col),
+                            Pickable::IGNORE,
+                        ));
+                        // Bottom tick
+                        ret.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                bottom: Val::Px(0.0),
+                                width: Val::Px(2.0),
+                                height: Val::Px(8.0),
+                                ..default()
+                            },
+                            BackgroundColor(arm_col),
+                            Pickable::IGNORE,
+                        ));
+                        // Left tick
+                        ret.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(0.0),
+                                width: Val::Px(8.0),
+                                height: Val::Px(2.0),
+                                ..default()
+                            },
+                            BackgroundColor(arm_col),
+                            Pickable::IGNORE,
+                        ));
+                        // Right tick
+                        ret.spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                right: Val::Px(0.0),
+                                width: Val::Px(8.0),
+                                height: Val::Px(2.0),
+                                ..default()
+                            },
+                            BackgroundColor(arm_col),
+                            Pickable::IGNORE,
+                        ));
+                    });
                 });
             }
+
+            // Runtime Toast Notification Pill (`toast(msg, duration)`)
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(64.0),
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    display: Display::None,
+                    ..default()
+                },
+                Pickable::IGNORE,
+                ZIndex(30),
+                ToastBoxUi,
+            ))
+            .with_children(|wrap| {
+                wrap.spawn((
+                    Node {
+                        padding: UiRect::axes(Val::Px(20.0), Val::Px(9.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        border_radius: BorderRadius::all(Val::Px(99.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.04, 0.08, 0.16, 0.90)),
+                    BorderColor::all(Color::srgba(0.24, 0.84, 0.98, 0.85)),
+                    Pickable::IGNORE,
+                ))
+                .with_children(|pill| {
+                    pill.spawn((
+                        Text::new(""),
+                        TextFont {
+                            font_size: FontSize::Px(15.0),
+                            ..default()
+                        },
+                        TextColor(TEXT_PRIMARY),
+                        Pickable::IGNORE,
+                        ToastBodyText,
+                    ));
+                });
+            });
+
+            // Runtime Cinematic Dialogue Box (`dialogue(speaker, text, duration)`)
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    bottom: Val::Px(54.0),
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    display: Display::None,
+                    ..default()
+                },
+                Pickable::IGNORE,
+                ZIndex(30),
+                DialogueBoxUi,
+            ))
+            .with_children(|wrap| {
+                wrap.spawn((
+                    Node {
+                        min_width: Val::Px(460.0),
+                        max_width: Val::Px(740.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(6.0),
+                        padding: UiRect::axes(Val::Px(22.0), Val::Px(14.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        border_radius: BorderRadius::all(Val::Px(12.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.92)),
+                    BorderColor::all(Color::srgba(0.26, 0.82, 0.98, 0.85)),
+                    Pickable::IGNORE,
+                ))
+                .with_children(|box_node| {
+                    box_node.spawn((
+                        Text::new(""),
+                        TextFont {
+                            font_size: FontSize::Px(13.0),
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.32, 0.92, 1.0)),
+                        Pickable::IGNORE,
+                        DialogueSpeakerText,
+                    ));
+                    box_node.spawn((
+                        Text::new(""),
+                        TextFont {
+                            font_size: FontSize::Px(16.0),
+                            ..default()
+                        },
+                        TextColor(TEXT_PRIMARY),
+                        Pickable::IGNORE,
+                        DialogueBodyText,
+                    ));
+                });
+            });
 
             // Subtle Bottom Controls Hint
             if !launcher.paused {
@@ -2717,7 +3098,7 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                     ))
                     .with_children(|pill| {
                         pill.spawn((
-                            Text::new("WASD Move  •  Space Jump  •  Click Fire  •  Right-Drag Aim  •  C Camera  •  ESC Menu"),
+                            Text::new("WASD Move  •  Space Jump  •  Click Fire  •  Right-Drag Aim/Orbit  •  C Camera  •  M Mute  •  ESC Menu"),
                             TextFont {
                                 font_size: FontSize::Px(12.0),
                                 ..default()
@@ -2878,6 +3259,7 @@ fn handle_ui_buttons(
     mut launcher: ResMut<LauncherState>,
     mut sim: ResMut<SimState>,
     mut registry: ResMut<AssetRegistry>,
+    mut audio: ResMut<AudioResource>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -2898,6 +3280,7 @@ fn handle_ui_buttons(
             &mut launcher,
             &mut sim,
             &mut registry,
+            &mut audio,
             &mut meshes,
             &mut materials,
             &mut images,
@@ -2963,6 +3346,9 @@ fn handle_shortcuts(
                 }
                 if keys.just_pressed(KeyCode::KeyM) {
                     audio.0.muted = !audio.0.muted;
+                    if audio.0.muted {
+                        audio.0.stop_music();
+                    }
                     launcher.toast = Some(if audio.0.muted {
                         "Audio muted (press M to unmute)".to_string()
                     } else {
@@ -3028,6 +3414,7 @@ fn execute_action(
     launcher: &mut LauncherState,
     sim: &mut SimState,
     registry: &mut AssetRegistry,
+    audio: &mut AudioResource,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -3053,6 +3440,7 @@ fn execute_action(
         UiAction::PlayEntry(idx) => {
             launcher.selected_idx = Some(idx);
             if let Some(entry) = launcher.library.entries.get(idx).cloned() {
+                audio.0.stop_music();
                 launcher.active_file = Some(entry.path.clone());
                 launcher.screen = AppScreen::Playing;
                 launcher.paused = false;
@@ -3078,6 +3466,7 @@ fn execute_action(
         UiAction::PlaySelected => {
             if let Some(idx) = launcher.selected_idx {
                 if let Some(entry) = launcher.library.entries.get(idx).cloned() {
+                    audio.0.stop_music();
                     launcher.active_file = Some(entry.path.clone());
                     launcher.screen = AppScreen::Playing;
                     launcher.paused = false;
@@ -3223,6 +3612,7 @@ fn execute_action(
         }
         UiAction::RestartGame => {
             if let Some(file) = launcher.active_file.clone() {
+                audio.0.stop_music();
                 launcher.paused = false;
                 if let Some(deps) = load_game_into_scene(
                     &file,
@@ -3250,16 +3640,19 @@ fn execute_action(
                 .map(|s| s.game().cameras.len() + 1)
                 .unwrap_or(1);
             sim.camera_idx = (sim.camera_idx + 1) % cam_count.max(1);
+            sim.cam_initialized = false;
             launcher.paused = false;
             launcher.ui_dirty = true;
         }
         UiAction::BackToLibrary => {
+            audio.0.stop_music();
             clear_active_scene(commands, sim, registry, clear_color);
             launcher.screen = AppScreen::Library;
             launcher.paused = false;
             launcher.ui_dirty = true;
         }
         UiAction::QuitApp => {
+            audio.0.stop_music();
             exit.write(AppExit::Success);
         }
     }
@@ -3344,28 +3737,45 @@ fn update_fps_look(
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
     }
-    if keys.pressed(KeyCode::ArrowLeft) {
-        sim.yaw += 0.04;
+    if sim.is_fps {
+        if keys.pressed(KeyCode::ArrowLeft) {
+            sim.yaw += 0.04;
+        }
+        if keys.pressed(KeyCode::ArrowRight) {
+            sim.yaw -= 0.04;
+        }
     }
-    if keys.pressed(KeyCode::ArrowRight) {
-        sim.yaw -= 0.04;
-    }
-    // Hold right mouse button for smooth 360-degree FPS mouse aiming
-    if mouse.pressed(MouseButton::Right) && motion.delta != Vec2::ZERO {
+    // Hold right mouse button for smooth 360-degree FPS aiming or TPS orbital camera look
+    let allow_mouse_orbit = matches!(
+        sim.player_mode,
+        Some(PlayerMode::Fps | PlayerMode::Tps) | None
+    );
+    if allow_mouse_orbit && mouse.pressed(MouseButton::Right) && motion.delta != Vec2::ZERO {
         sim.yaw -= motion.delta.x * 0.0045;
-        sim.pitch = (sim.pitch - motion.delta.y * 0.0035).clamp(-0.85, 0.85);
+        let (pmin, pmax) = if sim.is_fps { (-0.85, 0.85) } else { (-0.55, 0.45) };
+        sim.pitch = (sim.pitch - motion.delta.y * 0.0035).clamp(pmin, pmax);
     }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct SkySyncParams<'w, 's> {
+    images: ResMut<'w, Assets<Image>>,
+    clear_color: ResMut<'w, ClearColor>,
+    ambient: ResMut<'w, GlobalAmbientLight>,
+    fog_q: Query<'w, 's, &'static mut DistanceFog, With<MainCamera>>,
+    sun_q: Query<'w, 's, &'static mut DirectionalLight, With<SunLight>>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn step_simulation_and_sync(
-    launcher: Res<LauncherState>,
+    mut launcher: ResMut<LauncherState>,
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut sim: ResMut<SimState>,
     mut registry: ResMut<AssetRegistry>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sky_sync: SkySyncParams,
     mut shake: ResMut<CameraShakeState>,
     mut hitstop: ResMut<HitstopState>,
     mut audio: ResMut<AudioResource>,
@@ -3398,7 +3808,18 @@ fn step_simulation_and_sync(
     frame.look_yaw = sim.yaw;
     frame.look_pitch = sim.pitch;
 
-    let (snap, tick_hz, vfx_events, shake_events, floating_texts, hitstop_ms, sfx_events) = {
+    // Drive FPS weapon viewmodel kick & stride bob
+    if frame.fire {
+        sim.viewmodel_recoil = (sim.viewmodel_recoil + 0.55).min(1.0);
+    } else {
+        sim.viewmodel_recoil = (sim.viewmodel_recoil * 0.78).max(0.0);
+    }
+    let move_mag = (frame.move_x * frame.move_x + frame.move_z * frame.move_z).sqrt();
+    if move_mag > 0.1 {
+        sim.viewmodel_bob += 0.16;
+    }
+
+    let (snap, tick_hz, vfx_events, shake_events, floating_texts, hitstop_ms, sfx_events, music_ev) = {
         let Some(session) = sim.session.as_mut() else {
             return;
         };
@@ -3409,12 +3830,61 @@ fn step_simulation_and_sync(
         let tick_hz = session.game().world.tick_hz.max(1) as f32;
         let snap = session.snapshot();
         let (vfxs, shakes, texts, hs_ms, sfxs) = session.drain_fx_events();
-        (snap, tick_hz, vfxs, shakes, texts, hs_ms, sfxs)
+        let music_ev = session.drain_music_event();
+        (snap, tick_hz, vfxs, shakes, texts, hs_ms, sfxs, music_ev)
     };
 
-    // Trigger procedural SFX playback
+    // Trigger procedural SFX & looping music playback
     for sfx in sfx_events {
         audio.0.play(&sfx.kind, sfx.pitch, sfx.volume);
+    }
+    if let Some(m) = music_ev {
+        audio.0.play_music(&m.track, m.volume);
+    }
+
+    // Record persistent local high score whenever HUD "score" beats previous best
+    if let Some(ref active_path) = launcher.active_file.clone() {
+        if let Some(val) = snap.hud.get("score") {
+            let sc = shared_hud::telemetry_as_f32(val).round() as i32;
+            if sc > 0 {
+                launcher.high_scores.record_score(active_path, sc);
+            }
+        }
+    }
+
+    // Apply live runtime `set_sky(...)` or `set_weather(...)` changes smoothly
+    if snap.sky != registry.active_sky || snap.weather != registry.active_weather {
+        if snap.sky != registry.active_sky {
+            let mut fallback_fog = DistanceFog::default();
+            let mut fallback_sun = DirectionalLight::default();
+            let mut fog = sky_sync.fog_q.single_mut().ok();
+            let mut sun = sky_sync.sun_q.single_mut().ok();
+            apply_sky_atmosphere(
+                &snap.sky,
+                &mut sky_sync.clear_color,
+                &mut sky_sync.ambient,
+                fog.as_deref_mut().unwrap_or(&mut fallback_fog),
+                sun.as_deref_mut().unwrap_or(&mut fallback_sun),
+            );
+            apply_sky_cubemap_to_camera(
+                &snap.sky,
+                registry.cam_ent,
+                &mut commands,
+                &mut sky_sync.images,
+            );
+            registry.active_sky = snap.sky.clone();
+        }
+        for w_ent in registry.weather_entities.drain(..) {
+            commands.entity(w_ent).despawn();
+        }
+        registry.active_weather = snap.weather.clone();
+        spawn_ambient_weather(
+            &registry.active_sky.clone(),
+            &registry.active_weather.clone(),
+            &mut commands,
+            &mut registry,
+            &mut materials,
+        );
     }
 
     // Apply brief impact hitstop freeze frame
@@ -4012,12 +4482,20 @@ fn set_camera_projection(proj: &mut Projection, ortho: Option<f32>, fov_deg: f32
 
 fn update_camera(
     launcher: Res<LauncherState>,
-    sim: Res<SimState>,
+    time: Res<Time>,
+    mut sim: ResMut<SimState>,
     mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     if launcher.screen != AppScreen::Playing {
         return;
     }
+    let dt = time.delta_secs().min(0.05);
+    let (yaw, pitch, camera_idx, initialized) = (
+        sim.yaw,
+        sim.pitch,
+        sim.camera_idx,
+        sim.cam_initialized,
+    );
     let Some(session) = sim.session.as_ref() else {
         return;
     };
@@ -4027,7 +4505,7 @@ fn update_camera(
     let game: &CompiledGame = session.game();
     let snap = session.snapshot();
 
-    if sim.camera_idx == 0 {
+    if camera_idx == 0 {
         if let (Some(pl), Some((p_pos, p_rot))) = (&game.player, snap.player_pose) {
             let pos = Vec3::from_array(p_pos);
             let rot = Quat::from_xyzw(p_rot[0], p_rot[1], p_rot[2], p_rot[3]);
@@ -4035,56 +4513,104 @@ fn update_camera(
                 PlayerMode::Fps => {
                     set_camera_projection(&mut cam_proj, None, 65.0);
                     let eye = pos + Vec3::new(0.0, pl.height * 0.38, 0.0);
-                    let look_rot = Quat::from_euler(EulerRot::YXZ, sim.yaw, sim.pitch, 0.0);
+                    let look_rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
                     *cam_tf = Transform::from_translation(eye).with_rotation(look_rot);
+                    sim.cam_initialized = true;
                     return;
                 }
                 PlayerMode::Tps => {
                     set_camera_projection(&mut cam_proj, None, 55.0);
-                    let offset = Vec3::new(0.0, 3.0, 6.5);
-                    *cam_tf = Transform::from_translation(pos + offset)
-                        .looking_at(pos + Vec3::Y, Vec3::Y);
+                    let dist = 6.5f32;
+                    let horiz = dist * pitch.cos();
+                    let orbit_offset = Vec3::new(
+                        yaw.sin() * horiz,
+                        (2.8 - pitch.sin() * dist * 0.72).clamp(1.1, 6.2),
+                        yaw.cos() * horiz,
+                    );
+                    let target_tf = Transform::from_translation(pos + orbit_offset)
+                        .looking_at(pos + Vec3::Y * 1.15, Vec3::Y);
+                    if initialized {
+                        let alpha = 1.0 - (-11.0 * dt).exp();
+                        cam_tf.translation = cam_tf.translation.lerp(target_tf.translation, alpha);
+                        cam_tf.rotation = cam_tf.rotation.slerp(target_tf.rotation, alpha);
+                    } else {
+                        *cam_tf = target_tf;
+                    }
+                    sim.cam_initialized = true;
                     return;
                 }
                 PlayerMode::Vehicle { .. } => {
                     set_camera_projection(&mut cam_proj, None, 55.0);
                     let back = rot * Vec3::new(0.0, 3.2, 8.5);
-                    *cam_tf = Transform::from_translation(pos + back)
+                    let target_tf = Transform::from_translation(pos + back)
                         .looking_at(pos + Vec3::Y * 0.8, Vec3::Y);
+                    if initialized {
+                        let alpha = 1.0 - (-9.0 * dt).exp();
+                        cam_tf.translation = cam_tf.translation.lerp(target_tf.translation, alpha);
+                        cam_tf.rotation = cam_tf.rotation.slerp(target_tf.rotation, alpha);
+                    } else {
+                        *cam_tf = target_tf;
+                    }
+                    sim.cam_initialized = true;
                     return;
                 }
                 PlayerMode::Side2D => {
                     let vh = game.cameras.first().and_then(|c| c.ortho).unwrap_or(12.0);
                     set_camera_projection(&mut cam_proj, Some(vh), 55.0);
                     let focus = Vec3::new(pos.x, pos.y + 1.2, 0.0);
-                    *cam_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
+                    let target_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
                         .looking_at(focus, Vec3::Y);
+                    if initialized {
+                        let alpha = 1.0 - (-12.0 * dt).exp();
+                        cam_tf.translation = cam_tf.translation.lerp(target_tf.translation, alpha);
+                        cam_tf.rotation = target_tf.rotation;
+                    } else {
+                        *cam_tf = target_tf;
+                    }
+                    sim.cam_initialized = true;
                     return;
                 }
                 PlayerMode::TopDown2D => {
                     let vh = game.cameras.first().and_then(|c| c.ortho).unwrap_or(14.0);
                     set_camera_projection(&mut cam_proj, Some(vh), 55.0);
                     let focus = Vec3::new(pos.x, pos.y, 0.0);
-                    *cam_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
+                    let target_tf = Transform::from_xyz(focus.x, focus.y, 24.0)
                         .looking_at(focus, Vec3::Y);
+                    if initialized {
+                        let alpha = 1.0 - (-12.0 * dt).exp();
+                        cam_tf.translation = cam_tf.translation.lerp(target_tf.translation, alpha);
+                        cam_tf.rotation = target_tf.rotation;
+                    } else {
+                        *cam_tf = target_tf;
+                    }
+                    sim.cam_initialized = true;
                     return;
                 }
             }
         }
     }
 
-    let named_idx = sim.camera_idx.saturating_sub(1);
+    let named_idx = camera_idx.saturating_sub(1);
     if let Some(cam_cfg) = game.cameras.get(named_idx).or_else(|| game.cameras.first()) {
         let active = vsdbox_render::apply_camera_follow(cam_cfg, &snap);
         set_camera_projection(&mut cam_proj, active.ortho, active.fov);
-        *cam_tf = Transform::from_xyz(active.at.x, active.at.y, active.at.z)
+        let target_tf = Transform::from_xyz(active.at.x, active.at.y, active.at.z)
             .looking_at(Vec3::new(active.look.x, active.look.y, active.look.z), Vec3::Y);
+        if let Some(smooth) = cam_cfg.smooth.filter(|&s| s > 0.0 && initialized) {
+            let alpha = 1.0 - (-smooth * dt).exp();
+            cam_tf.translation = cam_tf.translation.lerp(target_tf.translation, alpha);
+            cam_tf.rotation = cam_tf.rotation.slerp(target_tf.rotation, alpha);
+        } else {
+            *cam_tf = target_tf;
+        }
+        sim.cam_initialized = true;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn update_vfx_and_atmosphere(
     launcher: Res<LauncherState>,
+    sim: Res<SimState>,
     time: Res<Time>,
     mut commands: Commands,
     mut shake: ResMut<CameraShakeState>,
@@ -4097,16 +4623,34 @@ fn update_vfx_and_atmosphere(
             With<MainCamera>,
             Without<VfxParticle>,
             Without<AmbientWeatherParticle>,
+            Without<FpsViewmodel>,
+        ),
+    >,
+    mut vm_q: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<FpsViewmodel>,
+            Without<MainCamera>,
+            Without<VfxParticle>,
+            Without<AmbientWeatherParticle>,
         ),
     >,
     mut vfx_q: Query<
         (Entity, &mut Transform, &mut VfxParticle),
-        (Without<MainCamera>, Without<AmbientWeatherParticle>),
+        (
+            Without<MainCamera>,
+            Without<AmbientWeatherParticle>,
+            Without<FpsViewmodel>,
+        ),
     >,
     mut flash_q: Query<(Entity, &mut PointLight, &mut VfxFlashLight)>,
     mut weather_q: Query<
         (&mut Transform, &mut AmbientWeatherParticle),
-        (Without<MainCamera>, Without<VfxParticle>),
+        (
+            Without<MainCamera>,
+            Without<VfxParticle>,
+            Without<FpsViewmodel>,
+        ),
     >,
     mut text_q: Query<
         (Entity, &mut Node, &mut FloatingTextPopup),
@@ -4129,6 +4673,30 @@ fn update_vfx_and_atmosphere(
         ),
     >,
 ) {
+    // Sync FPS 3D weapon viewmodel visibility, bobbing, and recoil kickback
+    let show_vm = launcher.screen == AppScreen::Playing
+        && !launcher.paused
+        && sim.is_fps
+        && sim.camera_idx == 0;
+    if let Ok((mut vm_tf, mut vm_vis)) = vm_q.single_mut() {
+        *vm_vis = if show_vm {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if show_vm {
+            let bob_x = sim.viewmodel_bob.sin() * 0.012;
+            let bob_y = (sim.viewmodel_bob * 2.0).cos().abs() * -0.014;
+            let rec = sim.viewmodel_recoil;
+            vm_tf.translation = Vec3::new(
+                0.26 + bob_x,
+                -0.23 + bob_y + rec * 0.02,
+                -0.46 + rec * 0.085,
+            );
+            vm_tf.rotation = Quat::from_rotation_x(rec * 0.14);
+        }
+    }
+
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
     }
@@ -4258,9 +4826,8 @@ fn update_vfx_and_atmosphere(
     }
 
     // 4. Gently animate ambient weather particles around the camera
-    let is_night = registry.active_sky == "night";
     for (mut tf, mut wp) in &mut weather_q {
-        let sway = if is_night {
+        let sway = if wp.is_rain {
             Vec3::ZERO
         } else {
             Vec3::new(
@@ -4304,13 +4871,93 @@ fn update_vfx_and_atmosphere(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_hud(
     launcher: Res<LauncherState>,
     sim: Res<SimState>,
-    mut tick_q: Query<&mut Text, (With<HudTickText>, Without<HudWidgetValueText>)>,
-    mut val_q: Query<(&HudWidgetValueText, &mut Text)>,
-    mut bar_q: Query<(&HudBarFill, &mut Node), Without<HudBannerContainer>>,
-    mut banner_q: Query<(&HudBannerContainer, &mut Node)>,
+    mut tick_q: Query<
+        &mut Text,
+        (
+            With<HudTickText>,
+            Without<HudWidgetValueText>,
+            Without<DialogueSpeakerText>,
+            Without<DialogueBodyText>,
+            Without<ToastBodyText>,
+        ),
+    >,
+    mut val_q: Query<
+        (&HudWidgetValueText, &mut Text),
+        (
+            Without<HudTickText>,
+            Without<DialogueSpeakerText>,
+            Without<DialogueBodyText>,
+            Without<ToastBodyText>,
+        ),
+    >,
+    mut dlg_spk_q: Query<
+        &mut Text,
+        (
+            With<DialogueSpeakerText>,
+            Without<HudTickText>,
+            Without<HudWidgetValueText>,
+            Without<DialogueBodyText>,
+            Without<ToastBodyText>,
+        ),
+    >,
+    mut dlg_body_q: Query<
+        &mut Text,
+        (
+            With<DialogueBodyText>,
+            Without<HudTickText>,
+            Without<HudWidgetValueText>,
+            Without<DialogueSpeakerText>,
+            Without<ToastBodyText>,
+        ),
+    >,
+    mut toast_body_q: Query<
+        &mut Text,
+        (
+            With<ToastBodyText>,
+            Without<HudTickText>,
+            Without<HudWidgetValueText>,
+            Without<DialogueSpeakerText>,
+            Without<DialogueBodyText>,
+        ),
+    >,
+    mut bar_q: Query<
+        (&HudBarFill, &mut Node),
+        (
+            Without<HudBannerContainer>,
+            Without<DialogueBoxUi>,
+            Without<ToastBoxUi>,
+        ),
+    >,
+    mut banner_q: Query<
+        (&HudBannerContainer, &mut Node),
+        (
+            Without<HudBarFill>,
+            Without<DialogueBoxUi>,
+            Without<ToastBoxUi>,
+        ),
+    >,
+    mut dlg_box_q: Query<
+        &mut Node,
+        (
+            With<DialogueBoxUi>,
+            Without<HudBarFill>,
+            Without<HudBannerContainer>,
+            Without<ToastBoxUi>,
+        ),
+    >,
+    mut toast_box_q: Query<
+        &mut Node,
+        (
+            With<ToastBoxUi>,
+            Without<HudBarFill>,
+            Without<HudBannerContainer>,
+            Without<DialogueBoxUi>,
+        ),
+    >,
 ) {
     if launcher.screen != AppScreen::Playing {
         return;
@@ -4373,6 +5020,31 @@ fn update_hud(
         let visible = shared_hud::eval_banner_text(&banner.widget, val).is_some();
         node.display = if visible { Display::Flex } else { Display::None };
     }
+
+    // Sync runtime dialogue box (`dialogue(speaker, text, duration)`)
+    let show_dlg = !launcher.paused && snap.dialogue.is_some();
+    for mut node in &mut dlg_box_q {
+        node.display = if show_dlg { Display::Flex } else { Display::None };
+    }
+    if let Some(ref dlg) = snap.dialogue {
+        for mut txt in &mut dlg_spk_q {
+            txt.0 = dlg.speaker.to_uppercase();
+        }
+        for mut txt in &mut dlg_body_q {
+            txt.0 = dlg.text.clone();
+        }
+    }
+
+    // Sync runtime toast pill (`toast(msg, duration)`)
+    let show_toast = !launcher.paused && snap.toast.is_some();
+    for mut node in &mut toast_box_q {
+        node.display = if show_toast { Display::Flex } else { Display::None };
+    }
+    if let Some(ref t) = snap.toast {
+        for mut txt in &mut toast_body_q {
+            txt.0 = t.text.clone();
+        }
+    }
 }
 
 // ============================================================================
@@ -4384,10 +5056,12 @@ fn build_part_submeshes(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
+    game_textures: &[Handle<Image>],
     living_materials: &mut Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
 ) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
     let palette = gm.material_palette();
     let vnorms = gm.compute_vertex_normals();
+    let bb = gm.aabb();
     let mut buckets: Vec<Vec<(usize, [u32; 3])>> = vec![Vec::new(); palette.len()];
     for (ti, &tri) in gm.triangles.iter().enumerate() {
         let mi = (gm.tri_materials.get(ti).copied().unwrap_or(0) as usize).min(palette.len() - 1);
@@ -4400,9 +5074,16 @@ fn build_part_submeshes(
             continue;
         }
         let m = &palette[mi];
-        let bevy_mesh = tris_to_bevy_mesh(&gm.positions, &vnorms, &tris, m.pattern_scale);
+        let norm_uv_bounds = m.texture_id.map(|_| (bb.min, bb.max));
+        let bevy_mesh = tris_to_bevy_mesh(
+            &gm.positions,
+            &vnorms,
+            &tris,
+            m.pattern_scale,
+            norm_uv_bounds,
+        );
         let mesh_h = meshes.add(bevy_mesh);
-        let std_mat = build_standard_material(m, images);
+        let std_mat = build_standard_material(m, images, game_textures);
         let base_em = std_mat.emissive;
         let mat_h = materials.add(std_mat);
 
@@ -4416,26 +5097,38 @@ fn build_part_submeshes(
     out
 }
 
-fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> StandardMaterial {
+fn build_standard_material(
+    m: &Material,
+    images: &mut Assets<Image>,
+    game_textures: &[Handle<Image>],
+) -> StandardMaterial {
+    let ext_tex = m
+        .texture_id
+        .and_then(|tid| game_textures.get(tid as usize))
+        .cloned();
+    let has_ext = ext_tex.is_some();
     let alpha_mode = if m.opacity < 0.99 {
         AlphaMode::Blend
+    } else if has_ext {
+        AlphaMode::Mask(0.15)
     } else {
         AlphaMode::Opaque
     };
-    let (base_tex, normal_tex, mr_tex, emissive_tex, use_mr_tex) =
-        if m.pattern != SurfacePattern::Solid {
-            let (albedo_img, normal_img, mr_img, em_img) =
-                bake_pattern_textures(m.pattern, m.roughness, m.metallic);
-            (
-                Some(images.add(albedo_img)),
-                Some(images.add(normal_img)),
-                Some(images.add(mr_img)),
-                em_img.map(|img| images.add(img)),
-                true,
-            )
-        } else {
-            (None, None, None, None, false)
-        };
+    let (base_tex, normal_tex, mr_tex, emissive_tex, use_mr_tex) = if let Some(tex_h) = ext_tex {
+        (Some(tex_h), None, None, None, false)
+    } else if m.pattern != SurfacePattern::Solid {
+        let (albedo_img, normal_img, mr_img, em_img) =
+            bake_pattern_textures(m.pattern, m.roughness, m.metallic);
+        (
+            Some(images.add(albedo_img)),
+            Some(images.add(normal_img)),
+            Some(images.add(mr_img)),
+            em_img.map(|img| images.add(img)),
+            true,
+        )
+    } else {
+        (None, None, None, None, false)
+    };
     let emissive_color = if emissive_tex.is_some() {
         LinearRgba::rgb(1.45, 1.45, 1.45)
     } else {
@@ -4462,6 +5155,12 @@ fn build_standard_material(m: &Material, images: &mut Assets<Image>) -> Standard
         emissive: emissive_color,
         emissive_texture: emissive_tex,
         alpha_mode,
+        double_sided: has_ext,
+        cull_mode: if has_ext {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        },
         ..default()
     }
 }
@@ -4471,6 +5170,7 @@ fn tris_to_bevy_mesh(
     vnorms: &[[f32; 3]],
     tris: &[(usize, [u32; 3])],
     uv_scale: f32,
+    norm_uv_bounds: Option<([f32; 3], [f32; 3])>,
 ) -> Mesh {
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
@@ -4496,7 +5196,18 @@ fn tris_to_bevy_mesh(
         let ay = face_n.y.abs();
         let az = face_n.z.abs();
         let proj = |p: Vec3| -> [f32; 2] {
-            if ay >= ax && ay >= az {
+            if let Some((bmin, bmax)) = norm_uv_bounds {
+                let sx = (bmax[0] - bmin[0]).max(1e-4);
+                let sy = (bmax[1] - bmin[1]).max(1e-4);
+                let sz = (bmax[2] - bmin[2]).max(1e-4);
+                if az >= ax && az >= ay {
+                    [(p.x - bmin[0]) / sx, 1.0 - (p.y - bmin[1]) / sy]
+                } else if ay >= ax && ay >= az {
+                    [(p.x - bmin[0]) / sx, (p.z - bmin[2]) / sz]
+                } else {
+                    [(p.z - bmin[2]) / sz, 1.0 - (p.y - bmin[1]) / sy]
+                }
+            } else if ay >= ax && ay >= az {
                 [p.x * sc, p.z * sc]
             } else if ax >= az {
                 [p.z * sc, p.y * sc]

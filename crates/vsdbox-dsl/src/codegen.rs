@@ -43,7 +43,12 @@ const IMP_SET_HEALTHBAR: u32 = 30;
 const IMP_HAS_LOS: u32 = 31;
 const IMP_MOVE_TOWARDS: u32 = 32;
 const IMP_STEER_AVOID: u32 = 33;
-const NUM_IMPORTS: u32 = 34;
+const IMP_SET_SKY: u32 = 34;
+const IMP_SET_WEATHER: u32 = 35;
+const IMP_MUSIC: u32 = 36;
+const IMP_DIALOGUE: u32 = 37;
+const IMP_TOAST: u32 = 38;
+const NUM_IMPORTS: u32 = 39;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -1071,6 +1076,47 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_STEER_AVOID));
                         Ok(TypeExpr::Unit)
                     }
+                    "set_sky" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_SET_SKY));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "set_weather" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_SET_WEATHER));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "music" => {
+                        self.emit_expr(&args[0].value)?;
+                        if args.len() >= 2 {
+                            self.emit_as_f32(&args[1].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(0.45.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_MUSIC));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "dialogue" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        if args.len() >= 3 {
+                            self.emit_as_f32(&args[2].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(3.5.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_DIALOGUE));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "toast" => {
+                        self.emit_expr(&args[0].value)?;
+                        if args.len() >= 2 {
+                            self.emit_as_f32(&args[1].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(2.5.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_TOAST));
+                        Ok(TypeExpr::Unit)
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1866,6 +1912,11 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_has_los", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[ValType::I32]),
         ("host_move_towards", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[]),
         ("host_steer_avoid", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[]),
+        ("host_set_sky", &[ValType::I32], &[]),
+        ("host_set_weather", &[ValType::I32], &[]),
+        ("host_music", &[ValType::I32, ValType::F32], &[]),
+        ("host_dialogue", &[ValType::I32, ValType::I32, ValType::F32], &[]),
+        ("host_toast", &[ValType::I32, ValType::F32], &[]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);
