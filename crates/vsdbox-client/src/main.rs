@@ -9,7 +9,7 @@ use bevy::core_pipeline::prepass::{DepthPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::ButtonState;
 use bevy::light::{
     CascadeShadowConfigBuilder, EnvironmentMapLight, GeneratedEnvironmentMapLight,
@@ -79,6 +79,8 @@ struct LauncherState {
     watch: bool,
     watched_files: Vec<(PathBuf, Option<SystemTime>)>,
     watch_timer: Timer,
+    /// Persisted scroll offset of the library body (logical px).
+    scroll_y: f32,
 }
 
 #[derive(Resource)]
@@ -225,6 +227,9 @@ struct ThumbnailCache {
 struct UiRoot;
 
 #[derive(Component)]
+struct LibraryScroll;
+
+#[derive(Component)]
 struct HudTickText;
 
 #[derive(Clone)]
@@ -291,32 +296,31 @@ enum UiAction {
     QuitApp,
 }
 
-// Modern dark slate theme palette
-const BG_CANVAS: Color = Color::srgb(0.043, 0.059, 0.098); // #0B0F19
-const BG_SIDEBAR: Color = Color::srgb(0.063, 0.086, 0.141); // #101624
-const BG_SURFACE: Color = Color::srgb(0.086, 0.118, 0.188); // #161E30
-const BG_CARD: Color = Color::srgb(0.106, 0.145, 0.227); // #1B253A
-const BG_CARD_HOVER: Color = Color::srgb(0.137, 0.188, 0.290); // #23304A
-const BG_CARD_SEL: Color = Color::srgb(0.133, 0.204, 0.325); // #223453
-const BORDER_SUBTLE: Color = Color::srgba(0.55, 0.65, 0.85, 0.12);
-const BORDER_ACCENT: Color = Color::srgb(0.22, 0.74, 0.97); // #38BDF8
+// Epic-style launcher palette: near-black neutrals, white type, electric-blue CTA
+const BG_CANVAS: Color = Color::srgb(0.071, 0.071, 0.078); // #121214
+const BG_SIDEBAR: Color = Color::srgb(0.047, 0.047, 0.051); // #0C0C0D
+const BG_SURFACE: Color = Color::srgb(0.125, 0.125, 0.137); // #202023
+const BG_CARD: Color = Color::srgb(0.145, 0.145, 0.160); // #252529
+const BG_CARD_HOVER: Color = Color::srgb(0.165, 0.165, 0.184); // #2A2A2F
+const BG_CARD_SEL: Color = Color::srgb(0.125, 0.125, 0.141); // #202024
+const BORDER_SUBTLE: Color = Color::srgba(1.0, 1.0, 1.0, 0.08);
+const BORDER_ACCENT: Color = Color::srgb(0.149, 0.733, 1.0); // #26BBFF
 
-const BTN_PLAY: Color = Color::srgb(0.063, 0.725, 0.506); // #10B981
-const BTN_PLAY_HOVER: Color = Color::srgb(0.133, 0.827, 0.588);
-const BTN_PRIMARY: Color = Color::srgb(0.145, 0.545, 0.922);
-const BTN_PRIMARY_HOVER: Color = Color::srgb(0.245, 0.645, 0.980);
-const BTN_GHOST: Color = Color::srgb(0.133, 0.176, 0.267);
-const BTN_GHOST_HOVER: Color = Color::srgb(0.188, 0.243, 0.357);
-const BTN_NAV_ACTIVE: Color = Color::srgb(0.125, 0.215, 0.345);
+const BTN_PLAY: Color = Color::srgb(0.0, 0.471, 0.949); // #0078F2
+const BTN_PLAY_HOVER: Color = Color::srgb(0.20, 0.580, 1.0); // #3394FF
+const BTN_PRIMARY: Color = Color::srgb(0.0, 0.471, 0.949);
+const BTN_PRIMARY_HOVER: Color = Color::srgb(0.20, 0.580, 1.0);
+const BTN_GHOST: Color = Color::srgb(0.165, 0.165, 0.184); // #2A2A2F
+const BTN_GHOST_HOVER: Color = Color::srgb(0.235, 0.235, 0.259); // #3C3C42
+const BTN_NAV_ACTIVE: Color = Color::srgb(0.157, 0.157, 0.173); // #28282C
 const BTN_DANGER: Color = Color::srgb(0.66, 0.20, 0.25);
 const BTN_DANGER_HOVER: Color = Color::srgb(0.80, 0.26, 0.31);
-const BTN_AMBER: Color = Color::srgb(0.76, 0.50, 0.12);
 const BTN_AMBER_HOVER: Color = Color::srgb(0.86, 0.60, 0.18);
 
-const TEXT_PRIMARY: Color = Color::srgb(0.95, 0.97, 1.0);
-const TEXT_SECONDARY: Color = Color::srgb(0.64, 0.72, 0.84);
-const TEXT_DIM: Color = Color::srgb(0.46, 0.54, 0.67);
-const ACCENT_CYAN: Color = Color::srgb(0.22, 0.78, 0.98);
+const TEXT_PRIMARY: Color = Color::srgb(0.96, 0.96, 0.96);
+const TEXT_SECONDARY: Color = Color::srgb(0.66, 0.66, 0.69);
+const TEXT_DIM: Color = Color::srgb(0.45, 0.45, 0.49);
+const ACCENT_CYAN: Color = Color::srgb(0.149, 0.733, 1.0); // #26BBFF
 const ACCENT_GREEN: Color = Color::srgb(0.20, 0.85, 0.58);
 
 fn main() {
@@ -365,6 +369,7 @@ fn main() {
             watch: args.watch,
             watched_files,
             watch_timer: Timer::new(Duration::from_millis(250), TimerMode::Repeating),
+            scroll_y: 0.0,
         })
         .insert_resource(SimState {
             session: None,
@@ -399,6 +404,7 @@ fn main() {
                 handle_shortcuts,
                 generate_next_thumbnail,
                 rebuild_ui_when_dirty,
+                scroll_library,
                 poll_hot_reload,
                 update_fps_look,
                 (update_camera, update_vfx_and_atmosphere).chain(),
@@ -1299,8 +1305,8 @@ fn entry_friendly_status(entry: &LibraryEntry) -> (&'static str, Color) {
 // REAL 3D COVER THUMBNAIL GENERATION & DISK CACHE (~/.vsdbox/thumbs/)
 // ============================================================================
 
-const THUMB_W: u32 = 320;
-const THUMB_H: u32 = 180;
+const THUMB_W: u32 = 640;
+const THUMB_H: u32 = 360;
 
 fn generate_next_thumbnail(
     mut launcher: ResMut<LauncherState>,
@@ -1360,7 +1366,13 @@ fn thumbnail_cache_path(game_path: &Path) -> PathBuf {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key = format!("{}@{}", game_path.to_string_lossy(), mtime_secs);
+    let key = format!(
+        "{}@{}@{}x{}",
+        game_path.to_string_lossy(),
+        mtime_secs,
+        THUMB_W,
+        THUMB_H
+    );
     let mut h: u64 = 0xcbf29ce484222325;
     for b in key.as_bytes() {
         h ^= *b as u64;
@@ -1502,38 +1514,147 @@ fn spawn_pill_button(
         });
 }
 
+fn ui_text(parent: &mut ChildSpawnerCommands, text: impl Into<String>, size: f32, color: Color) {
+    parent.spawn((
+        Text::new(text.into()),
+        TextFont {
+            font_size: FontSize::Px(size),
+            ..default()
+        },
+        TextColor(color),
+        Pickable::IGNORE,
+    ));
+}
+
+fn ellipsize(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", cut.trim_end())
+    }
+}
+
+fn entry_thumb(thumbs: &ThumbnailCache, entry: &LibraryEntry) -> Option<Handle<Image>> {
+    thumbs.handles.get(&entry.path).and_then(|h| h.as_ref()).cloned()
+}
+
+/// Small rounded "pill" label used for tags/badges.
+fn spawn_chip(parent: &mut ChildSpawnerCommands, label: impl Into<String>, bg: Color, fg: Color, size: f32) {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::axes(Val::Px(9.0), Val::Px(3.0)),
+                border_radius: BorderRadius::all(Val::Px(5.0)),
+                ..default()
+            },
+            BackgroundColor(bg),
+            Pickable::IGNORE,
+        ))
+        .with_children(|c| ui_text(c, label, size, fg));
+}
+
+/// 16:9 cover art (real 3D thumbnail or a monogram fallback while it renders).
+fn spawn_cover(
+    parent: &mut ChildSpawnerCommands,
+    thumbs: &ThumbnailCache,
+    entry: &LibraryEntry,
+    width: Val,
+    radius: f32,
+    monogram_size: f32,
+    with_badges: Option<&HighScoreStore>,
+) {
+    let (cover_bg, accent_col, _) = sky_palette(&entry.sky, &entry.title);
+    parent
+        .spawn((
+            Node {
+                width,
+                aspect_ratio: Some(16.0 / 9.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(Val::Px(radius)),
+                overflow: Overflow::clip(),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(cover_bg),
+            Pickable::IGNORE,
+        ))
+        .with_children(|cov| {
+            if let Some(img) = entry_thumb(thumbs, entry) {
+                cov.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        border_radius: BorderRadius::all(Val::Px(radius)),
+                        ..default()
+                    },
+                    ImageNode::new(img),
+                    Pickable::IGNORE,
+                ));
+            } else {
+                ui_text(cov, title_monogram(&entry.title), monogram_size, accent_col);
+            }
+
+            if let Some(scores) = with_badges {
+                if let Some(best) = scores.best_score(&entry.path) {
+                    cov.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(8.0),
+                            top: Val::Px(8.0),
+                            padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
+                        Pickable::IGNORE,
+                    ))
+                    .with_children(|b| ui_text(b, format!("BEST {}", best), 10.0, Color::srgb(1.0, 0.84, 0.30)));
+                }
+                if entry.kind == EntryKind::Vsdpkg {
+                    cov.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            right: Val::Px(8.0),
+                            top: Val::Px(8.0),
+                            padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
+                        Pickable::IGNORE,
+                    ))
+                    .with_children(|b| ui_text(b, "CARTRIDGE", 10.0, ACCENT_CYAN));
+                }
+            }
+        });
+}
+
 fn spawn_nav_item(
     parent: &mut ChildSpawnerCommands,
     label: &str,
     active: bool,
+    icon_color: Color,
     action: UiAction,
 ) {
     let normal = if active { BTN_NAV_ACTIVE } else { Color::NONE };
-    let hover = if active {
-        BTN_NAV_ACTIVE
-    } else {
-        BG_CARD
-    };
+    let hover = if active { BTN_NAV_ACTIVE } else { BG_CARD };
     let txt_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-    let border = if active {
-        BorderColor::all(Color::srgba(0.22, 0.74, 0.97, 0.35))
-    } else {
-        BorderColor::all(Color::NONE)
-    };
 
     parent
         .spawn((
             Node {
                 width: Val::Percent(100.0),
                 padding: UiRect::axes(Val::Px(14.0), Val::Px(11.0)),
+                column_gap: Val::Px(12.0),
                 justify_content: JustifyContent::FlexStart,
                 align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(10.0)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
                 ..default()
             },
             BackgroundColor(normal),
-            border,
             HoverStyle { normal, hover },
         ))
         .observe(
@@ -1543,14 +1664,16 @@ fn spawn_nav_item(
         )
         .with_children(|row| {
             row.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: FontSize::Px(15.0),
+                Node {
+                    width: Val::Px(10.0),
+                    height: Val::Px(10.0),
+                    border_radius: BorderRadius::all(Val::Px(3.0)),
                     ..default()
                 },
-                TextColor(txt_col),
+                BackgroundColor(if active { icon_color } else { TEXT_DIM }),
                 Pickable::IGNORE,
             ));
+            ui_text(row, label, 14.0, txt_col);
         });
 }
 
@@ -1572,117 +1695,160 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState, thumbs: &
         ))
         .with_children(|root| {
             // ================================================================
-            // 1. LEFT SIDEBAR
+            // 1. LEFT SIDEBAR (brand, navigation, quick launch)
             // ================================================================
             root.spawn((
                 Node {
-                    width: Val::Px(225.0),
+                    width: Val::Px(236.0),
                     height: Val::Percent(100.0),
                     flex_direction: FlexDirection::Column,
                     justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::all(Val::Px(18.0)),
-                    border: UiRect::right(Val::Px(1.0)),
+                    padding: UiRect::axes(Val::Px(14.0), Val::Px(20.0)),
+                    flex_shrink: 0.0,
                     ..default()
                 },
                 BackgroundColor(BG_SIDEBAR),
-                BorderColor::all(BORDER_SUBTLE),
             ))
             .with_children(|side| {
-                // Top brand + primary navigation
                 side.spawn(Node {
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(22.0),
+                    row_gap: Val::Px(26.0),
                     ..default()
                 })
                 .with_children(|top| {
-                    // Brand
+                    // Brand mark
                     top.spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(3.0),
-                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(12.0),
+                        padding: UiRect::horizontal(Val::Px(8.0)),
                         ..default()
                     })
                     .with_children(|brand| {
-                        brand.spawn((
-                            Text::new("vsdbox"),
-                            TextFont {
-                                font_size: FontSize::Px(26.0),
+                        brand
+                            .spawn((
+                                Node {
+                                    width: Val::Px(38.0),
+                                    height: Val::Px(38.0),
+                                    justify_content: JustifyContent::Center,
+                                    align_items: AlignItems::Center,
+                                    border_radius: BorderRadius::all(Val::Px(8.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(TEXT_PRIMARY),
+                                Pickable::IGNORE,
+                            ))
+                            .with_children(|logo| ui_text(logo, "VS", 17.0, BG_CANVAS));
+                        brand
+                            .spawn(Node {
+                                flex_direction: FlexDirection::Column,
                                 ..default()
-                            },
-                            TextColor(TEXT_PRIMARY),
-                            Pickable::IGNORE,
-                        ));
-                        brand.spawn((
-                            Text::new("3D Games & Worlds"),
-                            TextFont {
-                                font_size: FontSize::Px(12.0),
-                                ..default()
-                            },
-                            TextColor(ACCENT_CYAN),
-                            Pickable::IGNORE,
-                        ));
+                            })
+                            .with_children(|t| {
+                                ui_text(t, "vsdbox", 19.0, TEXT_PRIMARY);
+                                ui_text(t, "LAUNCHER", 10.0, TEXT_DIM);
+                            });
                     });
 
-                    // Navigation links
+                    // Navigation
                     top.spawn(Node {
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(6.0),
+                        row_gap: Val::Px(4.0),
                         ..default()
                     })
                     .with_children(|nav| {
                         spawn_nav_item(
                             nav,
-                            "My Library",
+                            "Library",
                             launcher.modal == ModalKind::None,
+                            ACCENT_CYAN,
                             UiAction::CancelModal,
                         );
                         spawn_nav_item(
                             nav,
-                            "+ Add Game",
+                            "Add Game",
                             launcher.modal == ModalKind::AddGame,
+                            ACCENT_CYAN,
                             UiAction::OpenAddModal,
                         );
                         spawn_nav_item(
                             nav,
-                            "+ Create World",
+                            "Create World",
                             launcher.modal == ModalKind::CreateWorld,
+                            ACCENT_CYAN,
                             UiAction::OpenCreateModal,
                         );
+                        spawn_nav_item(nav, "Rescan Examples", false, ACCENT_CYAN, UiAction::ScanExamples);
                     });
+
+                    // Quick launch list
+                    if !launcher.library.entries.is_empty() {
+                        top.spawn(Node {
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|ql| {
+                            ql.spawn(Node {
+                                padding: UiRect::new(Val::Px(14.0), Val::Px(0.0), Val::Px(0.0), Val::Px(6.0)),
+                                ..default()
+                            })
+                            .with_children(|h| ui_text(h, "QUICK LAUNCH", 11.0, TEXT_DIM));
+
+                            for (idx, entry) in launcher.library.entries.iter().enumerate().take(7) {
+                                let is_sel = launcher.selected_idx == Some(idx);
+                                let normal = if is_sel { BTN_NAV_ACTIVE } else { Color::NONE };
+                                ql.spawn((
+                                    Node {
+                                        width: Val::Percent(100.0),
+                                        padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                                        column_gap: Val::Px(10.0),
+                                        align_items: AlignItems::Center,
+                                        border_radius: BorderRadius::all(Val::Px(8.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(normal),
+                                    HoverStyle {
+                                        normal,
+                                        hover: BG_CARD,
+                                    },
+                                ))
+                                .observe(
+                                    move |_: On<PointerClick>, mut pending: ResMut<PendingUiActions>| {
+                                        pending.0.push(UiAction::SelectEntry(idx));
+                                    },
+                                )
+                                .with_children(|row| {
+                                    spawn_cover(row, thumbs, entry, Val::Px(44.0), 4.0, 11.0, None);
+                                    ui_text(
+                                        row,
+                                        ellipsize(&entry.title, 20),
+                                        12.0,
+                                        if is_sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                                    );
+                                });
+                            }
+                        });
+                    }
                 });
 
-                // Bottom utility items
+                // Bottom utilities
                 side.spawn(Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(8.0),
                     ..default()
                 })
                 .with_children(|bot| {
-                    let dev_label = if launcher.dev_mode {
-                        "Developer Mode: ON"
-                    } else {
-                        "Developer Mode: OFF"
-                    };
-                    let dev_bg = if launcher.dev_mode {
-                        BTN_NAV_ACTIVE
-                    } else {
-                        BG_SURFACE
-                    };
                     spawn_pill_button(
                         bot,
-                        dev_label,
-                        dev_bg,
+                        if launcher.dev_mode { "Developer Mode: ON" } else { "Developer Mode: OFF" },
+                        if launcher.dev_mode { BTN_NAV_ACTIVE } else { BG_SURFACE },
                         BG_CARD_HOVER,
-                        if launcher.dev_mode {
-                            ACCENT_CYAN
-                        } else {
-                            TEXT_DIM
-                        },
+                        if launcher.dev_mode { ACCENT_CYAN } else { TEXT_DIM },
                         UiAction::ToggleDevMode,
                         12.0,
                         12.0,
                         9.0,
-                        8.0,
+                        6.0,
                     );
                     spawn_pill_button(
                         bot,
@@ -1691,866 +1857,730 @@ fn spawn_library_ui(commands: &mut Commands, launcher: &LauncherState, thumbs: &
                         BTN_DANGER,
                         TEXT_SECONDARY,
                         UiAction::QuitApp,
-                        13.0,
+                        12.0,
                         12.0,
                         9.0,
-                        8.0,
+                        6.0,
                     );
                 });
             });
 
             // ================================================================
-            // 2. MAIN CONTENT AREA
+            // 2. MAIN CONTENT (top bar + scrollable library)
             // ================================================================
             root.spawn(Node {
                 flex_grow: 1.0,
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(26.0)),
-                row_gap: Val::Px(20.0),
-                overflow: Overflow::clip_y(),
                 ..default()
             })
             .with_children(|main_col| {
-                // Optional unobtrusive notification toast
-                if let Some(msg) = &launcher.toast {
-                    main_col
-                        .spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(10.0)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgb(0.08, 0.16, 0.26)),
-                            BorderColor::all(Color::srgba(0.22, 0.74, 0.97, 0.35)),
-                        ))
-                        .with_children(|bar| {
-                            bar.spawn((
-                                Text::new(msg.clone()),
-                                TextFont {
-                                    font_size: FontSize::Px(13.0),
+                // Top bar
+                main_col
+                    .spawn((
+                        Node {
+                            width: Val::Percent(100.0),
+                            height: Val::Px(68.0),
+                            padding: UiRect::horizontal(Val::Px(36.0)),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(BG_CANVAS),
+                    ))
+                    .with_children(|bar| {
+                        bar.spawn(Node {
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(28.0),
+                            ..default()
+                        })
+                        .with_children(|tabs| {
+                            // Active tab with underline
+                            tabs.spawn((
+                                Node {
+                                    padding: UiRect::vertical(Val::Px(6.0)),
+                                    border: UiRect::bottom(Val::Px(2.0)),
                                     ..default()
                                 },
-                                TextColor(TEXT_PRIMARY),
+                                BorderColor::all(TEXT_PRIMARY),
                                 Pickable::IGNORE,
-                            ));
+                            ))
+                            .with_children(|t| ui_text(t, "Library", 16.0, TEXT_PRIMARY));
+                            ui_text(
+                                tabs,
+                                format!("{} games", launcher.library.entries.len()),
+                                13.0,
+                                TEXT_DIM,
+                            );
+                        });
+
+                        bar.spawn(Node {
+                            column_gap: Val::Px(10.0),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        })
+                        .with_children(|acts| {
                             spawn_pill_button(
-                                bar,
-                                "Dismiss",
-                                Color::srgba(1.0, 1.0, 1.0, 0.08),
-                                Color::srgba(1.0, 1.0, 1.0, 0.16),
-                                TEXT_SECONDARY,
-                                UiAction::DismissToast,
-                                12.0,
-                                10.0,
-                                5.0,
+                                acts,
+                                "+ Add Game",
+                                BTN_GHOST,
+                                BTN_GHOST_HOVER,
+                                TEXT_PRIMARY,
+                                UiAction::OpenAddModal,
+                                13.0,
+                                16.0,
+                                9.0,
+                                6.0,
+                            );
+                            spawn_pill_button(
+                                acts,
+                                "Create World",
+                                BTN_GHOST,
+                                BTN_GHOST_HOVER,
+                                TEXT_PRIMARY,
+                                UiAction::OpenCreateModal,
+                                13.0,
+                                16.0,
+                                9.0,
                                 6.0,
                             );
                         });
-                }
-
-                // ------------------------------------------------------------
-                // FEATURED HERO BANNER (Selected Game)
-                // ------------------------------------------------------------
-                if let Some(entry) = selected_entry {
-                    let (cover_bg, accent_col, world_tag) = sky_palette(&entry.sky, &entry.title);
-                    let (status_txt, status_col) = entry_friendly_status(entry);
-
-                    main_col
-                        .spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                flex_direction: FlexDirection::Row,
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                padding: UiRect::all(Val::Px(22.0)),
-                                column_gap: Val::Px(22.0),
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(16.0)),
-                                ..default()
-                            },
-                            BackgroundColor(BG_SURFACE),
-                            BorderColor::all(BORDER_SUBTLE),
-                        ))
-                        .with_children(|hero| {
-                            // Left: Stylized Cover Emblem + Title + Actions
-                            hero.spawn(Node {
-                                flex_direction: FlexDirection::Row,
-                                align_items: AlignItems::Center,
-                                column_gap: Val::Px(20.0),
-                                flex_grow: 1.0,
-                                ..default()
-                            })
-                            .with_children(|left| {
-                                // Real 3D Cover Thumbnail (or monogram fallback while generating)
-                                let hero_thumb = thumbs
-                                    .handles
-                                    .get(&entry.path)
-                                    .and_then(|h| h.as_ref())
-                                    .cloned();
-                                if let Some(img_handle) = hero_thumb {
-                                    left.spawn((
-                                        Node {
-                                            width: Val::Px(214.0),
-                                            height: Val::Px(120.0),
-                                            border: UiRect::all(Val::Px(2.0)),
-                                            border_radius: BorderRadius::all(Val::Px(14.0)),
-                                            overflow: Overflow::clip(),
-                                            ..default()
-                                        },
-                                        BackgroundColor(cover_bg),
-                                        BorderColor::all(accent_col),
-                                        Pickable::IGNORE,
-                                    ))
-                                    .with_children(|cov| {
-                                        cov.spawn((
-                                            Node {
-                                                width: Val::Percent(100.0),
-                                                height: Val::Percent(100.0),
-                                                border_radius: BorderRadius::all(Val::Px(12.0)),
-                                                ..default()
-                                            },
-                                            ImageNode::new(img_handle),
-                                            Pickable::IGNORE,
-                                        ));
-                                    });
-                                } else {
-                                    left.spawn((
-                                        Node {
-                                            width: Val::Px(120.0),
-                                            height: Val::Px(120.0),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            border: UiRect::all(Val::Px(2.0)),
-                                            border_radius: BorderRadius::all(Val::Px(14.0)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(cover_bg),
-                                        BorderColor::all(accent_col),
-                                        Pickable::IGNORE,
-                                    ))
-                                    .with_children(|em| {
-                                        em.spawn((
-                                            Text::new(title_monogram(&entry.title)),
-                                            TextFont {
-                                                font_size: FontSize::Px(34.0),
-                                                ..default()
-                                            },
-                                            TextColor(accent_col),
-                                            Pickable::IGNORE,
-                                        ));
-                                    });
-                                }
-
-                                // Title, friendly tags, and buttons
-                                left.spawn(Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(10.0),
-                                    flex_grow: 1.0,
-                                    ..default()
-                                })
-                                .with_children(|info| {
-                                    info.spawn((
-                                        Text::new(entry.title.clone()),
-                                        TextFont {
-                                            font_size: FontSize::Px(26.0),
-                                            ..default()
-                                        },
-                                        TextColor(TEXT_PRIMARY),
-                                        Pickable::IGNORE,
-                                    ));
-
-                                    // Friendly tags row
-                                    info.spawn(Node {
-                                        column_gap: Val::Px(10.0),
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    })
-                                    .with_children(|tags| {
-                                        tags.spawn((
-                                            Node {
-                                                padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
-                                                border_radius: BorderRadius::all(Val::Px(99.0)),
-                                                ..default()
-                                            },
-                                            BackgroundColor(cover_bg),
-                                            Pickable::IGNORE,
-                                        ))
-                                        .with_children(|p| {
-                                            p.spawn((
-                                                Text::new(world_tag),
-                                                TextFont {
-                                                    font_size: FontSize::Px(12.0),
-                                                    ..default()
-                                                },
-                                                TextColor(accent_col),
-                                                Pickable::IGNORE,
-                                            ));
-                                        });
-
-                                        tags.spawn((
-                                            Text::new(status_txt),
-                                            TextFont {
-                                                font_size: FontSize::Px(13.0),
-                                                ..default()
-                                            },
-                                            TextColor(status_col),
-                                            Pickable::IGNORE,
-                                        ));
-
-                                        if let Some(best) = launcher.high_scores.best_score(&entry.path) {
-                                            tags.spawn((
-                                                Node {
-                                                    padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
-                                                    border_radius: BorderRadius::all(Val::Px(99.0)),
-                                                    border: UiRect::all(Val::Px(1.0)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(Color::srgba(0.28, 0.20, 0.04, 0.90)),
-                                                BorderColor::all(Color::srgba(0.98, 0.78, 0.20, 0.75)),
-                                                Pickable::IGNORE,
-                                            ))
-                                            .with_children(|p| {
-                                                p.spawn((
-                                                    Text::new(format!("BEST {}", best)),
-                                                    TextFont {
-                                                        font_size: FontSize::Px(12.0),
-                                                        ..default()
-                                                    },
-                                                    TextColor(Color::srgb(1.0, 0.86, 0.35)),
-                                                    Pickable::IGNORE,
-                                                ));
-                                            });
-                                        }
-                                    });
-
-                                    // Action buttons row
-                                    info.spawn(Node {
-                                        column_gap: Val::Px(10.0),
-                                        row_gap: Val::Px(8.0),
-                                        flex_wrap: FlexWrap::Wrap,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    })
-                                    .with_children(|acts| {
-                                        spawn_pill_button(
-                                            acts,
-                                            "Play Now",
-                                            BTN_PLAY,
-                                            BTN_PLAY_HOVER,
-                                            Color::srgb(0.03, 0.08, 0.07),
-                                            UiAction::PlaySelected,
-                                            16.0,
-                                            26.0,
-                                            11.0,
-                                            10.0,
-                                        );
-
-                                        if launcher.dev_mode {
-                                            spawn_pill_button(
-                                                acts,
-                                                "Verify",
-                                                BTN_AMBER,
-                                                BTN_AMBER_HOVER,
-                                                TEXT_PRIMARY,
-                                                UiAction::VerifySelected,
-                                                13.0,
-                                                14.0,
-                                                10.0,
-                                                8.0,
-                                            );
-                                            if entry.kind == EntryKind::Vsd {
-                                                spawn_pill_button(
-                                                    acts,
-                                                    "Export .vsdpkg",
-                                                    BTN_PRIMARY,
-                                                    BTN_PRIMARY_HOVER,
-                                                    TEXT_PRIMARY,
-                                                    UiAction::PackSelected,
-                                                    13.0,
-                                                    14.0,
-                                                    10.0,
-                                                    8.0,
-                                                );
-                                            }
-                                        }
-
-                                        spawn_pill_button(
-                                            acts,
-                                            "Remove",
-                                            BTN_GHOST,
-                                            BTN_DANGER_HOVER,
-                                            TEXT_SECONDARY,
-                                            UiAction::RemoveSelected,
-                                            13.0,
-                                            14.0,
-                                            10.0,
-                                            8.0,
-                                        );
-                                    });
-
-                                    // Optional Developer Metadata strip (hidden for normal users)
-                                    if launcher.dev_mode {
-                                        info.spawn((
-                                            Text::new(format!(
-                                                "{}  •  {}  •  {} parts  •  {} entities  •  {} bytes WASM",
-                                                entry.path.display(),
-                                                entry.kind.label(),
-                                                entry.parts_count,
-                                                entry.entities_count,
-                                                entry.wasm_bytes,
-                                            )),
-                                            TextFont {
-                                                font_size: FontSize::Px(11.0),
-                                                ..default()
-                                            },
-                                            TextColor(TEXT_DIM),
-                                            Pickable::IGNORE,
-                                        ));
-                                        if let Some(sum) = &entry.last_verify_summary {
-                                            info.spawn((
-                                                Text::new(format!("Verification: {}", sum)),
-                                                TextFont {
-                                                    font_size: FontSize::Px(11.0),
-                                                    ..default()
-                                                },
-                                                TextColor(TEXT_SECONDARY),
-                                                Pickable::IGNORE,
-                                            ));
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                }
-
-                // ------------------------------------------------------------
-                // LIBRARY SECTION HEADER
-                // ------------------------------------------------------------
-                main_col
-                    .spawn(Node {
-                        width: Val::Percent(100.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        ..default()
-                    })
-                    .with_children(|hdr| {
-                        hdr.spawn((
-                            Text::new(format!(
-                                "Your Games ({})",
-                                launcher.library.entries.len()
-                            )),
-                            TextFont {
-                                font_size: FontSize::Px(18.0),
-                                ..default()
-                            },
-                            TextColor(TEXT_PRIMARY),
-                            Pickable::IGNORE,
-                        ));
-                        hdr.spawn((
-                            Text::new("Click a game to select, or press Enter to play"),
-                            TextFont {
-                                font_size: FontSize::Px(12.0),
-                                ..default()
-                            },
-                            TextColor(TEXT_DIM),
-                            Pickable::IGNORE,
-                        ));
                     });
 
-                // ------------------------------------------------------------
-                // GAME CARDS GRID
-                // ------------------------------------------------------------
-                if launcher.library.entries.is_empty() {
-                    main_col
-                        .spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                flex_direction: FlexDirection::Column,
-                                align_items: AlignItems::Center,
-                                justify_content: JustifyContent::Center,
-                                padding: UiRect::all(Val::Px(42.0)),
-                                row_gap: Val::Px(14.0),
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(16.0)),
-                                ..default()
-                            },
-                            BackgroundColor(BG_SURFACE),
-                            BorderColor::all(BORDER_SUBTLE),
-                        ))
-                        .with_children(|empty| {
-                            empty.spawn((
-                                Text::new("Your library is empty"),
-                                TextFont {
-                                    font_size: FontSize::Px(20.0),
-                                    ..default()
-                                },
-                                TextColor(TEXT_PRIMARY),
-                                Pickable::IGNORE,
-                            ));
-                            empty.spawn((
-                                Text::new("Add games from disk or create your own 3D world to start playing."),
-                                TextFont {
-                                    font_size: FontSize::Px(14.0),
-                                    ..default()
-                                },
-                                TextColor(TEXT_SECONDARY),
-                                Pickable::IGNORE,
-                            ));
-                            empty
-                                .spawn(Node {
-                                    column_gap: Val::Px(10.0),
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    spawn_pill_button(
-                                        row,
-                                        "+ Add Game",
-                                        BTN_PRIMARY,
-                                        BTN_PRIMARY_HOVER,
-                                        TEXT_PRIMARY,
-                                        UiAction::OpenAddModal,
-                                        14.0,
-                                        18.0,
-                                        10.0,
-                                        10.0,
-                                    );
-                                    spawn_pill_button(
-                                        row,
-                                        "Load Example Games",
-                                        BTN_GHOST,
-                                        BTN_GHOST_HOVER,
-                                        TEXT_PRIMARY,
-                                        UiAction::ScanExamples,
-                                        14.0,
-                                        18.0,
-                                        10.0,
-                                        10.0,
-                                    );
-                                });
-                        });
-                } else {
-                    main_col
-                        .spawn(Node {
+                // Scrollable body
+                main_col
+                    .spawn((
+                        Node {
                             width: Val::Percent(100.0),
-                            flex_wrap: FlexWrap::Wrap,
-                            column_gap: Val::Px(14.0),
-                            row_gap: Val::Px(14.0),
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(0.0),
+                            min_height: Val::Px(0.0),
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::new(Val::Px(36.0), Val::Px(36.0), Val::Px(8.0), Val::Px(40.0)),
+                            row_gap: Val::Px(30.0),
+                            overflow: Overflow::scroll_y(),
+                            ..default()
+                        },
+                        ScrollPosition(Vec2::new(0.0, launcher.scroll_y)),
+                        LibraryScroll,
+                    ))
+                    .with_children(|body| {
+                        if let Some(entry) = selected_entry {
+                            spawn_hero(body, launcher, thumbs, entry);
+                        }
+
+                        // Section header
+                        body.spawn(Node {
+                            width: Val::Percent(100.0),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            flex_shrink: 0.0,
                             ..default()
                         })
-                        .with_children(|grid| {
-                            for (idx, entry) in launcher.library.entries.iter().enumerate() {
-                                let is_sel = launcher.selected_idx == Some(idx);
-                                let card_bg = if is_sel { BG_CARD_SEL } else { BG_CARD };
-                                let border_col = if is_sel {
-                                    BORDER_ACCENT
-                                } else {
-                                    BORDER_SUBTLE
-                                };
-                                let (cover_bg, accent_col, world_tag) =
-                                    sky_palette(&entry.sky, &entry.title);
-
-                                grid.spawn((
-                                    Node {
-                                        width: Val::Px(220.0),
-                                        flex_direction: FlexDirection::Column,
-                                        padding: UiRect::all(Val::Px(12.0)),
-                                        row_gap: Val::Px(10.0),
-                                        border: UiRect::all(Val::Px(if is_sel { 2.0 } else { 1.0 })),
-                                        border_radius: BorderRadius::all(Val::Px(14.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(card_bg),
-                                    BorderColor::all(border_col),
-                                    HoverStyle {
-                                        normal: card_bg,
-                                        hover: BG_CARD_HOVER,
-                                    },
-                                ))
-                                .observe(
-                                    move |_: On<PointerClick>,
-                                          mut pending: ResMut<PendingUiActions>| {
-                                        pending.0.push(UiAction::SelectEntry(idx));
-                                    },
-                                )
-                                .with_children(|card| {
-                                    // Cover Banner (Real 3D Thumbnail or Monogram Fallback)
-                                    let card_thumb = thumbs
-                                        .handles
-                                        .get(&entry.path)
-                                        .and_then(|h| h.as_ref())
-                                        .cloned();
-                                    if let Some(img_handle) = card_thumb {
-                                        card.spawn((
-                                            Node {
-                                                width: Val::Percent(100.0),
-                                                height: Val::Px(110.0),
-                                                border_radius: BorderRadius::all(Val::Px(10.0)),
-                                                overflow: Overflow::clip(),
-                                                ..default()
-                                            },
-                                            BackgroundColor(cover_bg),
-                                            Pickable::IGNORE,
-                                        ))
-                                        .with_children(|cov| {
-                                            cov.spawn((
-                                                Node {
-                                                    width: Val::Percent(100.0),
-                                                    height: Val::Percent(100.0),
-                                                    border_radius: BorderRadius::all(Val::Px(10.0)),
-                                                    ..default()
-                                                },
-                                                ImageNode::new(img_handle),
-                                                Pickable::IGNORE,
-                                            ));
-                                            cov.spawn((
-                                                Node {
-                                                    position_type: PositionType::Absolute,
-                                                    right: Val::Px(6.0),
-                                                    bottom: Val::Px(6.0),
-                                                    padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
-                                                    border_radius: BorderRadius::all(Val::Px(6.0)),
-                                                    ..default()
-                                                },
-                                                BackgroundColor(Color::srgba(0.04, 0.06, 0.11, 0.80)),
-                                                Pickable::IGNORE,
-                                            ))
-                                            .with_children(|badge| {
-                                                badge.spawn((
-                                                    Text::new(world_tag),
-                                                    TextFont {
-                                                        font_size: FontSize::Px(10.0),
-                                                        ..default()
-                                                    },
-                                                    TextColor(TEXT_PRIMARY),
-                                                    Pickable::IGNORE,
-                                                ));
-                                            });
-                                            if let Some(best) =
-                                                launcher.high_scores.best_score(&entry.path)
-                                            {
-                                                cov.spawn((
-                                                    Node {
-                                                        position_type: PositionType::Absolute,
-                                                        left: Val::Px(6.0),
-                                                        top: Val::Px(6.0),
-                                                        padding: UiRect::axes(
-                                                            Val::Px(7.0),
-                                                            Val::Px(2.0),
-                                                        ),
-                                                        border_radius: BorderRadius::all(Val::Px(
-                                                            6.0,
-                                                        )),
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(Color::srgba(
-                                                        0.28, 0.20, 0.04, 0.88,
-                                                    )),
-                                                    Pickable::IGNORE,
-                                                ))
-                                                .with_children(|badge| {
-                                                    badge.spawn((
-                                                        Text::new(format!("BEST {}", best)),
-                                                        TextFont {
-                                                            font_size: FontSize::Px(10.0),
-                                                            ..default()
-                                                        },
-                                                        TextColor(Color::srgb(1.0, 0.86, 0.35)),
-                                                        Pickable::IGNORE,
-                                                    ));
-                                                });
-                                            }
-                                        });
-                                    } else {
-                                        card.spawn((
-                                            Node {
-                                                width: Val::Percent(100.0),
-                                                height: Val::Px(110.0),
-                                                justify_content: JustifyContent::SpaceBetween,
-                                                align_items: AlignItems::FlexEnd,
-                                                padding: UiRect::all(Val::Px(10.0)),
-                                                border_radius: BorderRadius::all(Val::Px(10.0)),
-                                                ..default()
-                                            },
-                                            BackgroundColor(cover_bg),
-                                            Pickable::IGNORE,
-                                        ))
-                                        .with_children(|cov| {
-                                            cov.spawn((
-                                                Text::new(title_monogram(&entry.title)),
-                                                TextFont {
-                                                    font_size: FontSize::Px(26.0),
-                                                    ..default()
-                                                },
-                                                TextColor(accent_col),
-                                                Pickable::IGNORE,
-                                            ));
-                                            cov.spawn((
-                                                Text::new(world_tag),
-                                                TextFont {
-                                                    font_size: FontSize::Px(11.0),
-                                                    ..default()
-                                                },
-                                                TextColor(TEXT_SECONDARY),
-                                                Pickable::IGNORE,
-                                            ));
-                                        });
-                                    }
-
-                                    // Title
-                                    card.spawn((
-                                        Text::new(entry.title.clone()),
-                                        TextFont {
-                                            font_size: FontSize::Px(15.0),
-                                            ..default()
-                                        },
-                                        TextColor(TEXT_PRIMARY),
-                                        Pickable::IGNORE,
-                                    ));
-
-                                    // Footer row with quick Play button
-                                    card.spawn(Node {
-                                        width: Val::Percent(100.0),
-                                        justify_content: JustifyContent::SpaceBetween,
-                                        align_items: AlignItems::Center,
-                                        ..default()
-                                    })
-                                    .with_children(|ftr| {
-                                        let (st_txt, st_col) = entry_friendly_status(entry);
-                                        ftr.spawn((
-                                            Text::new(st_txt),
-                                            TextFont {
-                                                font_size: FontSize::Px(11.0),
-                                                ..default()
-                                            },
-                                            TextColor(st_col),
-                                            Pickable::IGNORE,
-                                        ));
-                                        spawn_pill_button(
-                                            ftr,
-                                            "Play",
-                                            if is_sel { BTN_PLAY } else { BTN_GHOST },
-                                            BTN_PLAY_HOVER,
-                                            if is_sel {
-                                                Color::srgb(0.03, 0.08, 0.07)
-                                            } else {
-                                                TEXT_PRIMARY
-                                            },
-                                            UiAction::PlayEntry(idx),
-                                            12.0,
-                                            12.0,
-                                            5.0,
-                                            7.0,
-                                        );
-                                    });
-                                });
-                            }
+                        .with_children(|hdr| {
+                            ui_text(hdr, "All Games", 20.0, TEXT_PRIMARY);
+                            ui_text(
+                                hdr,
+                                "Arrows to browse  /  Enter to launch  /  Wheel to scroll",
+                                12.0,
+                                TEXT_DIM,
+                            );
                         });
-                }
+
+                        if launcher.library.entries.is_empty() {
+                            spawn_empty_library(body);
+                        } else {
+                            spawn_game_grid(body, launcher, thumbs);
+                        }
+                    });
             });
 
             // ================================================================
-            // 3. MODAL OVERLAY (Add Game / Create World)
+            // 3. TOAST NOTIFICATION (bottom-right)
             // ================================================================
-            if launcher.modal != ModalKind::None {
-                let (title, subtitle, placeholder_hint, confirm_lbl) = match launcher.modal {
-                    ModalKind::AddGame => (
-                        "Add a Game",
-                        "Pick a discovered game below or type a file/folder path.",
-                        "Path (e.g. examples/07_cs_dust_tactical.vsd)",
-                        "Add Game",
-                    ),
-                    ModalKind::CreateWorld => (
-                        "Create a New World",
-                        "Give your new playable 3D world a name.",
-                        "World name (e.g. Sunset Island)",
-                        "Create & Add",
-                    ),
-                    ModalKind::None => unreachable!(),
-                };
-                let candidates = if launcher.modal == ModalKind::AddGame {
-                    launcher.library.discover_unadded_candidates()
-                } else {
-                    Vec::new()
-                };
-
+            if let Some(msg) = &launcher.toast {
                 root.spawn((
                     Node {
                         position_type: PositionType::Absolute,
-                        width: Val::Percent(100.0),
-                        height: Val::Percent(100.0),
-                        justify_content: JustifyContent::Center,
+                        right: Val::Px(28.0),
+                        bottom: Val::Px(28.0),
+                        max_width: Val::Px(460.0),
+                        padding: UiRect::new(Val::Px(18.0), Val::Px(12.0), Val::Px(14.0), Val::Px(14.0)),
+                        column_gap: Val::Px(16.0),
                         align_items: AlignItems::Center,
+                        border: UiRect::left(Val::Px(3.0)),
+                        border_radius: BorderRadius::all(Val::Px(8.0)),
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.78)),
+                    BackgroundColor(BG_SURFACE),
+                    BorderColor::all(ACCENT_CYAN),
                 ))
-                .with_children(|overlay| {
-                    overlay
-                        .spawn((
-                            Node {
-                                width: Val::Px(560.0),
-                                flex_direction: FlexDirection::Column,
-                                padding: UiRect::all(Val::Px(26.0)),
-                                row_gap: Val::Px(14.0),
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(16.0)),
-                                ..default()
-                            },
-                            BackgroundColor(BG_SURFACE),
-                            BorderColor::all(BORDER_SUBTLE),
-                        ))
-                        .with_children(|card| {
-                            card.spawn((
-                                Text::new(title),
-                                TextFont {
-                                    font_size: FontSize::Px(22.0),
-                                    ..default()
-                                },
-                                TextColor(TEXT_PRIMARY),
-                                Pickable::IGNORE,
-                            ));
-                            card.spawn((
-                                Text::new(subtitle),
-                                TextFont {
-                                    font_size: FontSize::Px(13.0),
-                                    ..default()
-                                },
-                                TextColor(TEXT_SECONDARY),
-                                Pickable::IGNORE,
-                            ));
-
-                            // Input box
-                            card.spawn((
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    padding: UiRect::axes(Val::Px(14.0), Val::Px(12.0)),
-                                    border: UiRect::all(Val::Px(1.0)),
-                                    border_radius: BorderRadius::all(Val::Px(10.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(BG_CANVAS),
-                                BorderColor::all(BORDER_ACCENT),
-                                Pickable::IGNORE,
-                            ))
-                            .with_children(|inp| {
-                                let (display_text, display_col) = if launcher.input_buffer.is_empty()
-                                {
-                                    (placeholder_hint.to_string(), TEXT_DIM)
-                                } else {
-                                    (format!("{}|", launcher.input_buffer), TEXT_PRIMARY)
-                                };
-                                inp.spawn((
-                                    Text::new(display_text),
-                                    TextFont {
-                                        font_size: FontSize::Px(14.0),
-                                        ..default()
-                                    },
-                                    TextColor(display_col),
-                                    Pickable::IGNORE,
-                                ));
-                            });
-
-                            // Quick-add discovered games
-                            if !candidates.is_empty() {
-                                card.spawn((
-                                    Text::new("Found on your computer (click to add):"),
-                                    TextFont {
-                                        font_size: FontSize::Px(12.0),
-                                        ..default()
-                                    },
-                                    TextColor(TEXT_SECONDARY),
-                                    Pickable::IGNORE,
-                                ));
-                                card.spawn(Node {
-                                    flex_wrap: FlexWrap::Wrap,
-                                    column_gap: Val::Px(8.0),
-                                    row_gap: Val::Px(8.0),
-                                    ..default()
-                                })
-                                .with_children(|chips| {
-                                    for cand in candidates.into_iter().take(6) {
-                                        let lbl = format!("+ {}", friendly_candidate_name(&cand));
-                                        spawn_pill_button(
-                                            chips,
-                                            &lbl,
-                                            BG_CARD,
-                                            BG_CARD_HOVER,
-                                            TEXT_PRIMARY,
-                                            UiAction::AddCandidate(cand),
-                                            13.0,
-                                            12.0,
-                                            8.0,
-                                            8.0,
-                                        );
-                                    }
-                                });
-                            }
-
-                            // Modal footer actions
-                            card.spawn(Node {
-                                width: Val::Percent(100.0),
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                ..default()
-                            })
-                            .with_children(|row| {
-                                if launcher.modal == ModalKind::AddGame {
-                                    spawn_pill_button(
-                                        row,
-                                        "Scan Examples",
-                                        BTN_GHOST,
-                                        BTN_GHOST_HOVER,
-                                        TEXT_SECONDARY,
-                                        UiAction::ScanExamples,
-                                        13.0,
-                                        14.0,
-                                        9.0,
-                                        8.0,
-                                    );
-                                } else {
-                                    row.spawn(Node::default());
-                                }
-
-                                row.spawn(Node {
-                                    column_gap: Val::Px(10.0),
-                                    ..default()
-                                })
-                                .with_children(|right_btns| {
-                                    spawn_pill_button(
-                                        right_btns,
-                                        "Cancel",
-                                        BTN_GHOST,
-                                        BTN_GHOST_HOVER,
-                                        TEXT_PRIMARY,
-                                        UiAction::CancelModal,
-                                        14.0,
-                                        16.0,
-                                        9.0,
-                                        8.0,
-                                    );
-                                    spawn_pill_button(
-                                        right_btns,
-                                        confirm_lbl,
-                                        BTN_PLAY,
-                                        BTN_PLAY_HOVER,
-                                        Color::srgb(0.03, 0.08, 0.07),
-                                        UiAction::ConfirmModal,
-                                        14.0,
-                                        18.0,
-                                        9.0,
-                                        8.0,
-                                    );
-                                });
-                            });
-                        });
+                .with_children(|bar| {
+                    bar.spawn(Node {
+                        flex_shrink: 1.0,
+                        ..default()
+                    })
+                    .with_children(|t| ui_text(t, msg.clone(), 13.0, TEXT_PRIMARY));
+                    spawn_pill_button(
+                        bar,
+                        "Dismiss",
+                        BTN_GHOST,
+                        BTN_GHOST_HOVER,
+                        TEXT_SECONDARY,
+                        UiAction::DismissToast,
+                        12.0,
+                        10.0,
+                        6.0,
+                        6.0,
+                    );
                 });
             }
+
+            // ================================================================
+            // 4. MODAL OVERLAY (Add Game / Create World)
+            // ================================================================
+            if launcher.modal != ModalKind::None {
+                spawn_library_modal(root, launcher);
+            }
         });
+}
+
+fn spawn_hero(
+    body: &mut ChildSpawnerCommands,
+    launcher: &LauncherState,
+    thumbs: &ThumbnailCache,
+    entry: &LibraryEntry,
+) {
+    const HERO_ASPECT: f32 = 2.8;
+    let (cover_bg, accent_col, world_tag) = sky_palette(&entry.sky, &entry.title);
+    let (status_txt, status_col) = entry_friendly_status(entry);
+
+    body.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            aspect_ratio: Some(HERO_ASPECT),
+            min_height: Val::Px(300.0),
+            flex_shrink: 0.0,
+            border_radius: BorderRadius::all(Val::Px(14.0)),
+            ..default()
+        },
+        BackgroundColor(cover_bg),
+        Pickable::IGNORE,
+    ))
+    .with_children(|hero| {
+        // Key art: centre band of the 16:9 thumbnail, cropped to the hero aspect ratio.
+        if let Some(img) = entry_thumb(thumbs, entry) {
+            let band_h = THUMB_W as f32 / HERO_ASPECT;
+            let y0 = (THUMB_H as f32 - band_h) * 0.5;
+            hero.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    border_radius: BorderRadius::all(Val::Px(14.0)),
+                    ..default()
+                },
+                ImageNode {
+                    image: img,
+                    rect: Some(Rect::new(0.0, y0, THUMB_W as f32, y0 + band_h)),
+                    ..default()
+                },
+                Pickable::IGNORE,
+            ));
+        } else {
+            hero.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: Val::Percent(12.0),
+                    top: Val::Percent(30.0),
+                    ..default()
+                },
+                Pickable::IGNORE,
+            ))
+            .with_children(|m| ui_text(m, title_monogram(&entry.title), 96.0, accent_col));
+        }
+
+        // Cinematic gradients: dark on the left for legibility + fade at the bottom.
+        hero.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                border_radius: BorderRadius::all(Val::Px(14.0)),
+                ..default()
+            },
+            BackgroundGradient(vec![
+                LinearGradient::to_right(vec![
+                    ColorStop::percent(Color::srgba(0.03, 0.03, 0.04, 0.94), 0.0),
+                    ColorStop::percent(Color::srgba(0.03, 0.03, 0.04, 0.70), 35.0),
+                    ColorStop::percent(Color::srgba(0.03, 0.03, 0.04, 0.0), 70.0),
+                ])
+                .into(),
+                LinearGradient::to_bottom(vec![
+                    ColorStop::percent(Color::srgba(0.03, 0.03, 0.04, 0.0), 55.0),
+                    ColorStop::percent(Color::srgba(0.03, 0.03, 0.04, 0.65), 100.0),
+                ])
+                .into(),
+            ]),
+            Pickable::IGNORE,
+        ));
+
+        // Foreground info
+        hero.spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(40.0),
+            bottom: Val::Px(36.0),
+            max_width: Val::Percent(58.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(12.0),
+            ..default()
+        })
+        .with_children(|info| {
+            ui_text(info, "FEATURED IN YOUR LIBRARY", 11.0, ACCENT_CYAN);
+            ui_text(info, entry.title.clone(), 38.0, TEXT_PRIMARY);
+
+            info.spawn(Node {
+                column_gap: Val::Px(8.0),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|tags| {
+                spawn_chip(tags, world_tag, Color::srgba(1.0, 1.0, 1.0, 0.14), TEXT_PRIMARY, 11.0);
+                spawn_chip(tags, status_txt, Color::srgba(0.0, 0.0, 0.0, 0.45), status_col, 11.0);
+                spawn_chip(
+                    tags,
+                    format!("{} Hz", entry.tick_hz),
+                    Color::srgba(0.0, 0.0, 0.0, 0.45),
+                    TEXT_SECONDARY,
+                    11.0,
+                );
+                if let Some(best) = launcher.high_scores.best_score(&entry.path) {
+                    spawn_chip(
+                        tags,
+                        format!("BEST {}", best),
+                        Color::srgba(0.30, 0.22, 0.04, 0.90),
+                        Color::srgb(1.0, 0.86, 0.35),
+                        11.0,
+                    );
+                }
+            });
+
+            // Actions
+            info.spawn(Node {
+                column_gap: Val::Px(10.0),
+                row_gap: Val::Px(8.0),
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Center,
+                margin: UiRect::top(Val::Px(6.0)),
+                ..default()
+            })
+            .with_children(|acts| {
+                spawn_pill_button(
+                    acts,
+                    "LAUNCH",
+                    BTN_PLAY,
+                    BTN_PLAY_HOVER,
+                    TEXT_PRIMARY,
+                    UiAction::PlaySelected,
+                    15.0,
+                    44.0,
+                    14.0,
+                    6.0,
+                );
+                if launcher.dev_mode {
+                    spawn_pill_button(
+                        acts,
+                        "Verify",
+                        BTN_GHOST,
+                        BTN_AMBER_HOVER,
+                        TEXT_PRIMARY,
+                        UiAction::VerifySelected,
+                        13.0,
+                        16.0,
+                        13.0,
+                        6.0,
+                    );
+                    if entry.kind == EntryKind::Vsd {
+                        spawn_pill_button(
+                            acts,
+                            "Export .vsdpkg",
+                            BTN_GHOST,
+                            BTN_GHOST_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::PackSelected,
+                            13.0,
+                            16.0,
+                            13.0,
+                            6.0,
+                        );
+                    }
+                }
+                spawn_pill_button(
+                    acts,
+                    "Remove",
+                    BTN_GHOST,
+                    BTN_DANGER_HOVER,
+                    TEXT_SECONDARY,
+                    UiAction::RemoveSelected,
+                    13.0,
+                    16.0,
+                    13.0,
+                    6.0,
+                );
+            });
+
+            if launcher.dev_mode {
+                ui_text(
+                    info,
+                    format!(
+                        "{}  |  {}  |  {} parts  |  {} entities  |  {} bytes WASM",
+                        entry.path.display(),
+                        entry.kind.label(),
+                        entry.parts_count,
+                        entry.entities_count,
+                        entry.wasm_bytes,
+                    ),
+                    11.0,
+                    TEXT_SECONDARY,
+                );
+                if let Some(sum) = &entry.last_verify_summary {
+                    ui_text(info, format!("Verification: {}", sum), 11.0, TEXT_SECONDARY);
+                }
+            }
+        });
+    });
+}
+
+fn spawn_game_grid(body: &mut ChildSpawnerCommands, launcher: &LauncherState, thumbs: &ThumbnailCache) {
+    body.spawn(Node {
+        width: Val::Percent(100.0),
+        flex_wrap: FlexWrap::Wrap,
+        column_gap: Val::Percent(2.0),
+        row_gap: Val::Px(22.0),
+        flex_shrink: 0.0,
+        ..default()
+    })
+    .with_children(|grid| {
+        for (idx, entry) in launcher.library.entries.iter().enumerate() {
+            let is_sel = launcher.selected_idx == Some(idx);
+            let normal = if is_sel { BG_CARD_SEL } else { Color::NONE };
+            let (_, _, world_tag) = sky_palette(&entry.sky, &entry.title);
+            let (st_txt, st_col) = entry_friendly_status(entry);
+
+            grid.spawn((
+                Node {
+                    width: Val::Percent(23.5),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(8.0)),
+                    row_gap: Val::Px(10.0),
+                    border: UiRect::all(Val::Px(2.0)),
+                    border_radius: BorderRadius::all(Val::Px(12.0)),
+                    ..default()
+                },
+                BackgroundColor(normal),
+                BorderColor::all(if is_sel { ACCENT_CYAN } else { Color::NONE }),
+                HoverStyle {
+                    normal,
+                    hover: BG_CARD_HOVER,
+                },
+            ))
+            .observe(
+                move |_: On<PointerClick>, mut pending: ResMut<PendingUiActions>| {
+                    pending.0.push(UiAction::SelectEntry(idx));
+                },
+            )
+            .with_children(|card| {
+                spawn_cover(
+                    card,
+                    thumbs,
+                    entry,
+                    Val::Percent(100.0),
+                    8.0,
+                    30.0,
+                    Some(&launcher.high_scores),
+                );
+
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    padding: UiRect::horizontal(Val::Px(2.0)),
+                    ..default()
+                })
+                .with_children(|meta| {
+                    ui_text(meta, ellipsize(&entry.title, 30), 14.0, TEXT_PRIMARY);
+                    ui_text(meta, world_tag, 11.0, TEXT_DIM);
+                });
+
+                card.spawn(Node {
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::horizontal(Val::Px(2.0)),
+                    ..default()
+                })
+                .with_children(|ftr| {
+                    ui_text(ftr, st_txt, 11.0, st_col);
+                    spawn_pill_button(
+                        ftr,
+                        "Launch",
+                        if is_sel { BTN_PLAY } else { BTN_GHOST },
+                        BTN_PLAY_HOVER,
+                        TEXT_PRIMARY,
+                        UiAction::PlayEntry(idx),
+                        12.0,
+                        14.0,
+                        6.0,
+                        5.0,
+                    );
+                });
+            });
+        }
+    });
+}
+
+fn spawn_empty_library(body: &mut ChildSpawnerCommands) {
+    body.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            padding: UiRect::all(Val::Px(48.0)),
+            row_gap: Val::Px(14.0),
+            border_radius: BorderRadius::all(Val::Px(14.0)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(BG_SURFACE),
+    ))
+    .with_children(|empty| {
+        ui_text(empty, "Your library is empty", 22.0, TEXT_PRIMARY);
+        ui_text(
+            empty,
+            "Add games from disk or create your own 3D world to start playing.",
+            14.0,
+            TEXT_SECONDARY,
+        );
+        empty
+            .spawn(Node {
+                column_gap: Val::Px(10.0),
+                ..default()
+            })
+            .with_children(|row| {
+                spawn_pill_button(
+                    row,
+                    "+ Add Game",
+                    BTN_PLAY,
+                    BTN_PLAY_HOVER,
+                    TEXT_PRIMARY,
+                    UiAction::OpenAddModal,
+                    14.0,
+                    18.0,
+                    10.0,
+                    6.0,
+                );
+                spawn_pill_button(
+                    row,
+                    "Load Example Games",
+                    BTN_GHOST,
+                    BTN_GHOST_HOVER,
+                    TEXT_PRIMARY,
+                    UiAction::ScanExamples,
+                    14.0,
+                    18.0,
+                    10.0,
+                    6.0,
+                );
+            });
+    });
+}
+
+fn spawn_library_modal(root: &mut ChildSpawnerCommands, launcher: &LauncherState) {
+    let (title, subtitle, placeholder_hint, confirm_lbl) = match launcher.modal {
+        ModalKind::AddGame => (
+            "Add a Game",
+            "Pick a discovered game below or type a file/folder path.",
+            "Path (e.g. examples/07_cs_dust_tactical.vsd)",
+            "Add Game",
+        ),
+        ModalKind::CreateWorld => (
+            "Create a New World",
+            "Give your new playable 3D world a name.",
+            "World name (e.g. Sunset Island)",
+            "Create & Add",
+        ),
+        ModalKind::None => return,
+    };
+    let candidates = if launcher.modal == ModalKind::AddGame {
+        launcher.library.discover_unadded_candidates()
+    } else {
+        Vec::new()
+    };
+
+    root.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
+    ))
+    .with_children(|overlay| {
+        overlay
+            .spawn((
+                Node {
+                    width: Val::Px(560.0),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(28.0)),
+                    row_gap: Val::Px(14.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(12.0)),
+                    ..default()
+                },
+                BackgroundColor(BG_SURFACE),
+                BorderColor::all(BORDER_SUBTLE),
+            ))
+            .with_children(|card| {
+                ui_text(card, title, 22.0, TEXT_PRIMARY);
+                ui_text(card, subtitle, 13.0, TEXT_SECONDARY);
+
+                card.spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(14.0), Val::Px(12.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(6.0)),
+                        ..default()
+                    },
+                    BackgroundColor(BG_CANVAS),
+                    BorderColor::all(BORDER_ACCENT),
+                    Pickable::IGNORE,
+                ))
+                .with_children(|inp| {
+                    if launcher.input_buffer.is_empty() {
+                        ui_text(inp, placeholder_hint, 14.0, TEXT_DIM);
+                    } else {
+                        ui_text(inp, format!("{}|", launcher.input_buffer), 14.0, TEXT_PRIMARY);
+                    }
+                });
+
+                if !candidates.is_empty() {
+                    ui_text(card, "Found on your computer (click to add):", 12.0, TEXT_SECONDARY);
+                    card.spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(8.0),
+                        row_gap: Val::Px(8.0),
+                        ..default()
+                    })
+                    .with_children(|chips| {
+                        for cand in candidates.into_iter().take(8) {
+                            let lbl = format!("+ {}", friendly_candidate_name(&cand));
+                            spawn_pill_button(
+                                chips,
+                                &lbl,
+                                BG_CARD,
+                                BG_CARD_HOVER,
+                                TEXT_PRIMARY,
+                                UiAction::AddCandidate(cand),
+                                13.0,
+                                12.0,
+                                8.0,
+                                6.0,
+                            );
+                        }
+                    });
+                }
+
+                card.spawn(Node {
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::top(Val::Px(6.0)),
+                    ..default()
+                })
+                .with_children(|row| {
+                    if launcher.modal == ModalKind::AddGame {
+                        spawn_pill_button(
+                            row,
+                            "Scan Examples",
+                            BTN_GHOST,
+                            BTN_GHOST_HOVER,
+                            TEXT_SECONDARY,
+                            UiAction::ScanExamples,
+                            13.0,
+                            14.0,
+                            9.0,
+                            6.0,
+                        );
+                    } else {
+                        row.spawn(Node::default());
+                    }
+
+                    row.spawn(Node {
+                        column_gap: Val::Px(10.0),
+                        ..default()
+                    })
+                    .with_children(|right_btns| {
+                        spawn_pill_button(
+                            right_btns,
+                            "Cancel",
+                            BTN_GHOST,
+                            BTN_GHOST_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::CancelModal,
+                            14.0,
+                            16.0,
+                            9.0,
+                            6.0,
+                        );
+                        spawn_pill_button(
+                            right_btns,
+                            confirm_lbl,
+                            BTN_PLAY,
+                            BTN_PLAY_HOVER,
+                            TEXT_PRIMARY,
+                            UiAction::ConfirmModal,
+                            14.0,
+                            18.0,
+                            9.0,
+                            6.0,
+                        );
+                    });
+                });
+            });
+    });
+}
+
+/// Mouse-wheel scrolling for the library body (the UI tree is rebuilt often,
+/// so the offset is persisted in `LauncherState::scroll_y`).
+fn scroll_library(
+    mut wheel: MessageReader<MouseWheel>,
+    mut launcher: ResMut<LauncherState>,
+    mut q: Query<(&mut ScrollPosition, &ComputedNode), With<LibraryScroll>>,
+) {
+    let mut dy = 0.0;
+    for ev in wheel.read() {
+        dy += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 56.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if dy == 0.0 || launcher.screen != AppScreen::Library || launcher.modal != ModalKind::None {
+        return;
+    }
+    let Ok((mut pos, node)) = q.single_mut() else {
+        return;
+    };
+    let inv = node.inverse_scale_factor;
+    let max = ((node.content_size.y - node.size.y) * inv).max(0.0);
+    let current = node.scroll_position.y * inv;
+    let next = (current - dy).clamp(0.0, max);
+    pos.0.y = next;
+    launcher.scroll_y = next;
 }
 
 fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &SimState) {
@@ -3162,7 +3192,7 @@ fn spawn_playing_ui(commands: &mut Commands, launcher: &LauncherState, sim: &Sim
                             "Resume",
                             BTN_PLAY,
                             BTN_PLAY_HOVER,
-                            Color::srgb(0.03, 0.08, 0.07),
+                            TEXT_PRIMARY,
                             UiAction::ResumeGame,
                             15.0,
                             16.0,
@@ -3547,7 +3577,7 @@ fn execute_action(
             launcher.ui_dirty = true;
         }
         UiAction::ScanExamples => {
-            let added = launcher.library.scan_directory(&PathBuf::from("examples"));
+            let added = launcher.library.scan_examples();
             let _ = launcher.library.save();
             if launcher.selected_idx.is_none() && !launcher.library.entries.is_empty() {
                 launcher.selected_idx = Some(0);

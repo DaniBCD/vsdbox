@@ -94,10 +94,8 @@ impl GameLibrary {
         };
 
         if auto_discover {
-            let mut added = 0usize;
-            if lib.entries.is_empty() {
-                added += lib.scan_directory(&PathBuf::from("examples"));
-            }
+            // Always pick up every bundled example (new ones appear automatically).
+            let mut added = lib.scan_examples();
             if lib.mods_dir.exists() {
                 added += lib.scan_directory(&lib.mods_dir.clone());
             }
@@ -107,6 +105,38 @@ impl GameLibrary {
         }
 
         lib
+    }
+
+    /// Candidate `examples/` folders: CWD, next to (or above) the executable, and the source tree.
+    pub fn example_dirs() -> Vec<PathBuf> {
+        let mut candidates = vec![PathBuf::from("examples")];
+        if let Ok(exe) = std::env::current_exe() {
+            for anc in exe.ancestors().skip(1).take(5) {
+                candidates.push(anc.join("examples"));
+            }
+        }
+        if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+            candidates.push(PathBuf::from(manifest).join("..").join("..").join("examples"));
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        for c in candidates {
+            if !c.is_dir() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&c).unwrap_or(c);
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+        out
+    }
+
+    /// Add every example game (single files + multi-file project folders) not yet in the library.
+    pub fn scan_examples(&mut self) -> usize {
+        Self::example_dirs()
+            .iter()
+            .map(|d| self.scan_directory(d))
+            .sum()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -168,17 +198,11 @@ impl GameLibrary {
         Ok((1, idx))
     }
 
-    /// Scan a directory (non-recursive) for `.vsd` and `.vsdpkg` files not yet in the library.
+    /// Scan a directory for `.vsd` / `.vsdpkg` files not yet in the library. Sub-folders are
+    /// treated as multi-file projects when they contain `main.vsd` (or `<folder>.vsd`).
     pub fn scan_directory(&mut self, dir: &Path) -> usize {
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return 0;
-        };
         let existing: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
-        let mut found: Vec<PathBuf> = read_dir
-            .filter_map(|e| e.ok().map(|de| de.path()))
-            .filter(|p| p.is_file() && EntryKind::from_path(p).is_some())
-            .collect();
-        found.sort();
+        let found = collect_game_files(dir);
 
         let mut added = 0usize;
         for p in found {
@@ -409,27 +433,44 @@ scenario reach_goal {{
     pub fn discover_unadded_candidates(&self) -> Vec<PathBuf> {
         let existing: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
         let mut out = Vec::new();
-        for dir in [
-            PathBuf::from("."),
-            PathBuf::from("examples"),
-            self.mods_dir.clone(),
-        ] {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file() && EntryKind::from_path(&p).is_some() {
-                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
-                    if !existing.contains(&canon) && !out.contains(&canon) {
-                        out.push(canon);
-                    }
+        let mut dirs = vec![PathBuf::from("."), self.mods_dir.clone()];
+        dirs.extend(Self::example_dirs());
+        for dir in dirs {
+            for p in collect_game_files(&dir) {
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                if !existing.contains(&canon) && !out.contains(&canon) {
+                    out.push(canon);
                 }
             }
         }
         out.sort();
         out
     }
+}
+
+/// Game files directly inside `dir`, plus the entry point of each project sub-folder.
+fn collect_game_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for p in read_dir.filter_map(|e| e.ok().map(|de| de.path())) {
+        if p.is_file() && EntryKind::from_path(&p).is_some() {
+            found.push(p);
+        } else if p.is_dir() {
+            let main = p.join("main.vsd");
+            let named = p
+                .file_name()
+                .map(|n| p.join(format!("{}.vsd", n.to_string_lossy())));
+            if main.is_file() {
+                found.push(main);
+            } else if let Some(named) = named.filter(|n| n.is_file()) {
+                found.push(named);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 pub fn inspect_file_entry(path: &Path) -> Result<LibraryEntry, String> {
