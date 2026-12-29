@@ -35,7 +35,10 @@ const IMP_COUNT_IN_RADIUS: u32 = 22;
 const IMP_FIND_IN_RADIUS: u32 = 23;
 const IMP_VFX: u32 = 24;
 const IMP_CAMERA_SHAKE: u32 = 25;
-const NUM_IMPORTS: u32 = 26;
+const IMP_FLOATING_TEXT: u32 = 26;
+const IMP_HITSTOP: u32 = 27;
+const IMP_SFX: u32 = 28;
+const NUM_IMPORTS: u32 = 29;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -989,6 +992,37 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_CAMERA_SHAKE));
                         Ok(TypeExpr::Unit)
                     }
+                    "floating_text" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        if args.len() >= 3 {
+                            self.emit_expr(&args[2].value)?;
+                        } else {
+                            self.insns.push(Instruction::I32Const(0));
+                        }
+                        self.insns.push(Instruction::Call(IMP_FLOATING_TEXT));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "hitstop" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        self.insns.push(Instruction::Call(IMP_HITSTOP));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "sfx" => {
+                        self.emit_expr(&args[0].value)?;
+                        if args.len() >= 2 {
+                            self.emit_as_f32(&args[1].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(1.0.into()));
+                        }
+                        if args.len() >= 3 {
+                            self.emit_as_f32(&args[2].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(0.85.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_SFX));
+                        Ok(TypeExpr::Unit)
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1752,6 +1786,9 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_find_in_radius", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[ValType::I32]),
         ("host_vfx", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::I32, ValType::F32], &[]),
         ("host_camera_shake", &[ValType::F32, ValType::F32], &[]),
+        ("host_floating_text", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[]),
+        ("host_hitstop", &[ValType::F32], &[]),
+        ("host_sfx", &[ValType::I32, ValType::F32, ValType::F32], &[]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);

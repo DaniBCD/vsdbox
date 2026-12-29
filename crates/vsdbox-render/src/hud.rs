@@ -446,6 +446,69 @@ fn text_width(s: &str, scale: usize) -> usize {
     }
 }
 
+pub(crate) fn draw_centered_floating_label(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: i32,
+    cy: i32,
+    text: &str,
+    scale: usize,
+    color_rgb: [f32; 3],
+    alpha: f32,
+) {
+    let tw = text_width(text, scale) as i32;
+    let th = (7 * scale) as i32;
+    let x = cx - tw / 2;
+    let y = cy - th / 2;
+    if x < 0 || y < 0 || (x + tw) as usize >= w || (y + th) as usize >= h {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a < 10 {
+        return;
+    }
+    let shadow_a = ((a as u32 * 210) / 255) as u8;
+    let pad = 4usize;
+    let bx = (x as usize).saturating_sub(pad);
+    let by = (y as usize).saturating_sub(2);
+    fill_rect_blend(
+        rgba,
+        w,
+        h,
+        bx,
+        by,
+        tw as usize + pad * 2,
+        th as usize + 4,
+        [10, 14, 24, ((a as u32 * 145) / 255) as u8],
+    );
+    draw_text(
+        rgba,
+        w,
+        h,
+        x as usize + 1,
+        y as usize + 1,
+        text,
+        scale,
+        [0, 0, 0, shadow_a],
+    );
+    draw_text(
+        rgba,
+        w,
+        h,
+        x as usize,
+        y as usize,
+        text,
+        scale,
+        [
+            (color_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            a,
+        ],
+    );
+}
+
 fn draw_text(
     rgba: &mut [u8],
     w: usize,

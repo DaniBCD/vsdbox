@@ -16,6 +16,7 @@ use vsdbox_vm::{HostWorld, RayHit, SandboxVm, VmError};
 #[derive(Debug, Clone)]
 pub struct EntitySnapshot {
     pub entity_id: u32,
+    pub prefab_id: Option<u32>,
     pub part_name: Option<String>,
     pub position: [f32; 3],
     /// Quaternion in `[x, y, z, w]` order.
@@ -41,6 +42,30 @@ pub struct ShakeEvent {
     pub duration: f32,
 }
 
+/// Purely visual floating combat/score text popup (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct FloatingTextEvent {
+    pub text: String,
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub age_secs: f32,
+}
+
+/// Purely audio procedural SFX event (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct SfxEvent {
+    pub kind: String,
+    pub pitch: f32,
+    pub volume: f32,
+}
+
+/// Purely visual motion trail breadcrumb history for an entity with `trail:` enabled.
+#[derive(Debug, Clone)]
+pub struct EntityTrail {
+    pub color: [f32; 3],
+    pub points: Vec<[f32; 3]>,
+}
+
 /// Complete immutable scene frame captured at a specific simulation tick.
 #[derive(Debug, Clone)]
 pub struct SceneSnapshot {
@@ -50,6 +75,8 @@ pub struct SceneSnapshot {
     pub player_pose: Option<([f32; 3], [f32; 4])>,
     pub hud: BTreeMap<String, TelemetryValue>,
     pub vfx: Vec<VfxEvent>,
+    pub floating_texts: Vec<FloatingTextEvent>,
+    pub trails: Vec<EntityTrail>,
 }
 
 /// Deterministic xorshift64* PRNG (identical across all platforms).
@@ -89,7 +116,9 @@ struct WheelDriveState {
 struct SimEntityMeta {
     body_handle: RigidBodyHandle,
     collider_handle: ColliderHandle,
+    prefab_id: Option<u32>,
     part_name: Option<String>,
+    trail_color: Option<[f32; 3]>,
     is_trigger: bool,
     is_dynamic: bool,
     is_player: bool,
@@ -100,7 +129,9 @@ struct SimEntityMeta {
 /// Visual-only decorative entity (zero physics body/collider overhead, opaque rendering).
 #[derive(Debug, Clone)]
 struct DecorativeEntityMeta {
+    prefab_id: u32,
     part_name: String,
+    trail_color: Option<[f32; 3]>,
     position: AbiVec3,
     rotation_deg: AbiVec3,
     tags: HashSet<i32>,
@@ -132,6 +163,11 @@ pub struct RapierHostWorld {
     active_vfx: Vec<VfxEvent>,
     pending_vfx: Vec<VfxEvent>,
     pending_shake: Option<ShakeEvent>,
+    active_floating_texts: Vec<FloatingTextEvent>,
+    pending_floating_texts: Vec<FloatingTextEvent>,
+    pending_hitstop_ms: f32,
+    pending_sfx: Vec<SfxEvent>,
+    entity_trails: BTreeMap<u32, ([f32; 3], Vec<[f32; 3]>)>,
     rng: DetRng,
 }
 
@@ -180,6 +216,11 @@ impl RapierHostWorld {
             active_vfx: Vec::new(),
             pending_vfx: Vec::new(),
             pending_shake: None,
+            active_floating_texts: Vec::new(),
+            pending_floating_texts: Vec::new(),
+            pending_hitstop_ms: 0.0,
+            pending_sfx: Vec::new(),
+            entity_trails: BTreeMap::new(),
             rng: DetRng::new(seed),
         };
 
@@ -233,7 +274,9 @@ impl RapierHostWorld {
                     SimEntityMeta {
                         body_handle: bh,
                         collider_handle: ch,
+                        prefab_id: None,
                         part_name: pl.mesh_part.clone(),
+                        trail_color: None,
                         is_trigger: false,
                         is_dynamic: true,
                         is_player: true,
@@ -278,6 +321,7 @@ impl RapierHostWorld {
                 }
                 list.push(EntitySnapshot {
                     entity_id: eid,
+                    prefab_id: meta.prefab_id,
                     part_name: meta.part_name.clone(),
                     position: pos,
                     rotation: rot,
@@ -295,6 +339,7 @@ impl RapierHostWorld {
             );
             list.push(EntitySnapshot {
                 entity_id: eid,
+                prefab_id: Some(dec.prefab_id),
                 part_name: Some(dec.part_name.clone()),
                 position: dec.position.to_array(),
                 rotation: [rot.x, rot.y, rot.z, rot.w],
@@ -303,6 +348,17 @@ impl RapierHostWorld {
             });
         }
         (list, player_pose)
+    }
+
+    fn snapshot_trails(&self) -> Vec<EntityTrail> {
+        self.entity_trails
+            .values()
+            .filter(|(_, pts)| pts.len() >= 2)
+            .map(|(col, pts)| EntityTrail {
+                color: *col,
+                points: pts.clone(),
+            })
+            .collect()
     }
 
     fn spawn_with_id(
@@ -328,7 +384,9 @@ impl RapierHostWorld {
             self.decorative_entities.insert(
                 eid,
                 DecorativeEntityMeta {
+                    prefab_id,
                     part_name: prefab.part_name.clone(),
+                    trail_color: prefab.trail_color,
                     position: pos,
                     rotation_deg: rot_deg,
                     tags,
@@ -395,7 +453,9 @@ impl RapierHostWorld {
             SimEntityMeta {
                 body_handle: bh,
                 collider_handle: ch,
+                prefab_id: Some(prefab_id),
                 part_name: Some(prefab.part_name.clone()),
+                trail_color: prefab.trail_color,
                 is_trigger: prefab.trigger,
                 is_dynamic,
                 is_player: false,
@@ -618,6 +678,7 @@ impl RapierHostWorld {
 
     fn despawn_now(&mut self, eid: u32) {
         self.decorative_entities.remove(&eid);
+        self.entity_trails.remove(&eid);
         if let Some(meta) = self.entities.remove(&eid) {
             self.collider_to_entity.remove(&meta.collider_handle);
             self.rigid_body_set.remove(
@@ -646,6 +707,64 @@ impl RapierHostWorld {
             ev.age_secs += dt;
         }
         self.active_vfx.retain(|ev| ev.age_secs < 0.65);
+
+        for ft in &mut self.active_floating_texts {
+            ft.age_secs += dt;
+        }
+        self.active_floating_texts.retain(|ft| ft.age_secs < 1.15);
+
+        // Record purely visual trail breadcrumbs for entities whose prefab defines `trail: "#rrggbb"`
+        for (&eid, meta) in &self.entities {
+            if let Some(col) = meta.trail_color {
+                if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                    let t = rb.translation();
+                    let p = [t.x, t.y, t.z];
+                    let entry = self
+                        .entity_trails
+                        .entry(eid)
+                        .or_insert_with(|| (col, Vec::with_capacity(14)));
+                    let push = match entry.1.last() {
+                        None => true,
+                        Some(last) => {
+                            let dx = p[0] - last[0];
+                            let dy = p[1] - last[1];
+                            let dz = p[2] - last[2];
+                            dx * dx + dy * dy + dz * dz >= 0.015
+                        }
+                    };
+                    if push {
+                        if entry.1.len() >= 14 {
+                            entry.1.remove(0);
+                        }
+                        entry.1.push(p);
+                    }
+                }
+            }
+        }
+        for (&eid, dec) in &self.decorative_entities {
+            if let Some(col) = dec.trail_color {
+                let p = dec.position.to_array();
+                let entry = self
+                    .entity_trails
+                    .entry(eid)
+                    .or_insert_with(|| (col, Vec::with_capacity(14)));
+                let push = match entry.1.last() {
+                    None => true,
+                    Some(last) => {
+                        let dx = p[0] - last[0];
+                        let dy = p[1] - last[1];
+                        let dz = p[2] - last[2];
+                        dx * dx + dy * dy + dz * dz >= 0.015
+                    }
+                };
+                if push {
+                    if entry.1.len() >= 14 {
+                        entry.1.remove(0);
+                    }
+                    entry.1.push(p);
+                }
+            }
+        }
 
         self.apply_vehicle_suspension();
 
@@ -1048,12 +1167,16 @@ impl HostWorld for RapierHostWorld {
                 RigidBody::apply_impulse(rb, imp, true);
             }
         }
-        // Automatically emit cinematic explosion VFX + shockwave ring + camera shake
+        // Automatically emit cinematic explosion VFX + shockwave ring + camera shake + SFX + hitstop
         let sc = (radius * 0.65).clamp(0.6, 3.5);
         self.push_vfx("explosion", center, [1.0, 0.50, 0.14], sc);
         self.push_vfx("ring", center, [1.0, 0.78, 0.28], sc * 1.15);
         self.push_vfx("smoke", center, [0.42, 0.45, 0.50], sc * 0.9);
         self.camera_shake((radius * 0.14).clamp(0.14, 0.65), 0.28);
+        self.push_sfx("explosion", 1.0, 0.92);
+        if destroyed > 0 {
+            self.hitstop(45.0);
+        }
         destroyed
     }
 
@@ -1175,6 +1298,58 @@ impl HostWorld for RapierHostWorld {
             }
         }
     }
+
+    fn floating_text(&mut self, text_str_id: i32, pos: AbiVec3, color_str_id: i32) {
+        let text = self.game.string_by_id(text_str_id).to_string();
+        if text.is_empty() {
+            return;
+        }
+        let color_str = if color_str_id > 0 {
+            self.game.string_by_id(color_str_id)
+        } else {
+            ""
+        };
+        let color = parse_vfx_color(color_str).unwrap_or([1.0, 0.92, 0.38]);
+        let ev = FloatingTextEvent {
+            text,
+            position: pos.to_array(),
+            color,
+            age_secs: 0.0,
+        };
+        if self.active_floating_texts.len() >= 32 {
+            self.active_floating_texts.remove(0);
+        }
+        self.active_floating_texts.push(ev.clone());
+        if self.pending_floating_texts.len() < 32 {
+            self.pending_floating_texts.push(ev);
+        }
+    }
+
+    fn hitstop(&mut self, ms: f32) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let clamped = ms.clamp(10.0, 250.0);
+        self.pending_hitstop_ms = self.pending_hitstop_ms.max(clamped);
+    }
+
+    fn sfx(&mut self, kind_str_id: i32, pitch: f32, volume: f32) {
+        let kind = self.game.string_by_id(kind_str_id).to_string();
+        if kind.is_empty() {
+            return;
+        }
+        let p = if pitch.is_finite() {
+            pitch.clamp(0.35, 3.0)
+        } else {
+            1.0
+        };
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.85
+        };
+        self.push_sfx(&kind, p, v);
+    }
 }
 
 impl RapierHostWorld {
@@ -1192,6 +1367,16 @@ impl RapierHostWorld {
         self.active_vfx.push(ev.clone());
         if self.pending_vfx.len() < 64 {
             self.pending_vfx.push(ev);
+        }
+    }
+
+    fn push_sfx(&mut self, kind: &str, pitch: f32, volume: f32) {
+        if self.pending_sfx.len() < 16 {
+            self.pending_sfx.push(SfxEvent {
+                kind: kind.to_string(),
+                pitch,
+                volume,
+            });
         }
     }
 }
@@ -1357,6 +1542,8 @@ impl LiveSession {
             player_pose,
             hud: self.vm.read_hud(&self.game),
             vfx: self.vm.host().active_vfx.clone(),
+            floating_texts: self.vm.host().active_floating_texts.clone(),
+            trails: self.vm.host().snapshot_trails(),
         }
     }
 
@@ -1366,6 +1553,26 @@ impl LiveSession {
         let vfx: Vec<VfxEvent> = host.pending_vfx.drain(..).collect();
         let shake = host.pending_shake.take();
         (vfx, shake)
+    }
+
+    /// Drain all transient real-time presentation events (VFX, shake, floating text, hitstop ms, SFX).
+    pub fn drain_fx_events(
+        &mut self,
+    ) -> (
+        Vec<VfxEvent>,
+        Option<ShakeEvent>,
+        Vec<FloatingTextEvent>,
+        f32,
+        Vec<SfxEvent>,
+    ) {
+        let host = self.vm.host_mut();
+        let vfx: Vec<VfxEvent> = host.pending_vfx.drain(..).collect();
+        let shake = host.pending_shake.take();
+        let texts: Vec<FloatingTextEvent> = host.pending_floating_texts.drain(..).collect();
+        let hitstop_ms = host.pending_hitstop_ms;
+        host.pending_hitstop_ms = 0.0;
+        let sfx: Vec<SfxEvent> = host.pending_sfx.drain(..).collect();
+        (vfx, shake, texts, hitstop_ms, sfx)
     }
 }
 
@@ -1390,6 +1597,40 @@ pub fn simulate_to_tick(
         session.step(&frame)?;
     }
     Ok(session.snapshot())
+}
+
+/// Simulate a scenario once from tick `0..=to_tick` and capture `SceneSnapshot`s every `step_ticks`
+/// within `from_tick..=to_tick` for fast headless animated clip generation.
+pub fn simulate_clip_snapshots(
+    game: &CompiledGame,
+    scenario_name: Option<&str>,
+    from_tick: u32,
+    to_tick: u32,
+    step_ticks: u32,
+) -> Result<Vec<SceneSnapshot>, SimFailure> {
+    let sc = match scenario_name {
+        Some(n) => game.scenarios.iter().find(|s| s.name == n),
+        None => game.scenarios.first(),
+    };
+    let seed = sc.map(|s| s.seed).unwrap_or(game.world.seed);
+    let overrides = sc.map(|s| s.init_overrides.as_slice()).unwrap_or(&[]);
+    let mut session = LiveSession::new_with_overrides(game, seed, overrides)?;
+    let step = step_ticks.max(1);
+    let mut out = Vec::new();
+    if from_tick == 0 {
+        out.push(session.snapshot());
+    }
+    for tick in 0..to_tick {
+        let frame = sc
+            .map(|s| sample_scenario_input(s, tick))
+            .unwrap_or_default();
+        session.step(&frame)?;
+        let cur = tick + 1;
+        if cur >= from_tick && (cur - from_tick) % step == 0 {
+            out.push(session.snapshot());
+        }
+    }
+    Ok(out)
 }
 
 fn sample_scenario_input(sc: &ScenarioConfig, tick: u32) -> InputFrame {
@@ -1632,6 +1873,8 @@ fn run_simulation_episode(
                     player_pose,
                     hud: vm.read_hud(game),
                     vfx: vm.host().active_vfx.clone(),
+                    floating_texts: vm.host().active_floating_texts.clone(),
+                    trails: vm.host().snapshot_trails(),
                 };
                 for cap in captures {
                     if cap.tick == cur_tick {

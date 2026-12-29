@@ -57,6 +57,16 @@ pub enum ColliderKind {
     Trimesh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum VisualAnim {
+    #[default]
+    None,
+    Spin { deg_per_sec: f32 },
+    Bob { amp: f32, hz: f32 },
+    SpinBob { deg_per_sec: f32, amp: f32, hz: f32 },
+    Pulse { amp: f32, hz: f32 },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrefabConfig {
     pub id: u32,
@@ -67,6 +77,10 @@ pub struct PrefabConfig {
     pub trigger: bool,
     #[serde(default)]
     pub destructible: bool,
+    #[serde(default)]
+    pub anim: VisualAnim,
+    #[serde(default)]
+    pub trail_color: Option<[f32; 3]>,
     pub friction: f32,
     pub restitution: f32,
     pub linear_damping: f32,

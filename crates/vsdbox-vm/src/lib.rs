@@ -36,6 +36,9 @@ pub trait HostWorld: Send + 'static {
     fn find_in_radius(&self, center: Vec3, radius: f32, tag_str_id: i32) -> u32;
     fn vfx(&mut self, kind_str_id: i32, pos: Vec3, color_str_id: i32, scale: f32);
     fn camera_shake(&mut self, intensity: f32, duration: f32);
+    fn floating_text(&mut self, text_str_id: i32, pos: Vec3, color_str_id: i32);
+    fn hitstop(&mut self, ms: f32);
+    fn sfx(&mut self, kind_str_id: i32, pitch: f32, volume: f32);
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +380,44 @@ impl<H: HostWorld> SandboxVm<H> {
                 "host_camera_shake",
                 |mut caller: Caller<'_, VmState<H>>, intensity: f32, duration: f32| {
                     caller.data_mut().host.camera_shake(intensity, duration);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_floating_text",
+                |mut caller: Caller<'_, VmState<H>>,
+                 text_id: i32,
+                 x: f32,
+                 y: f32,
+                 z: f32,
+                 color_id: i32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .floating_text(text_id, Vec3::new(x, y, z), color_id);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_hitstop",
+                |mut caller: Caller<'_, VmState<H>>, ms: f32| {
+                    caller.data_mut().host.hitstop(ms);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_sfx",
+                |mut caller: Caller<'_, VmState<H>>, kind_id: i32, pitch: f32, volume: f32| {
+                    caller.data_mut().host.sfx(kind_id, pitch, volume);
                 },
             )
             .map_err(|e| VmError::Compile(e.to_string()))?;

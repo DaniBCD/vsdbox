@@ -1,3 +1,4 @@
+mod audio;
 mod library;
 
 use bevy::app::AppExit;
@@ -27,7 +28,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vsdbox_abi::InputFrame;
-use vsdbox_dsl::ir::{CompiledGame, HudWidgetConfig, HudWidgetKind, PlayerMode};
+use vsdbox_dsl::ir::{CompiledGame, HudWidgetConfig, HudWidgetKind, PlayerMode, VisualAnim};
 use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
 use vsdbox_render::hud as shared_hud;
 use vsdbox_sim::LiveSession;
@@ -99,6 +100,9 @@ struct AssetRegistry {
     active_sky: String,
     part_meshes: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     player_mesh: Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    prefab_anims: HashMap<u32, VisualAnim>,
+    prefab_trails: HashMap<u32, [f32; 3]>,
+    last_trail_pos: HashMap<u32, Vec3>,
     /// Compact emissive parts `(color, emissive_strength, local_center)` eligible for dynamic point lights.
     emissive_parts: HashMap<String, ([f32; 3], f32, Vec3)>,
     living_materials: Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
@@ -107,9 +111,25 @@ struct AssetRegistry {
     dynamic_lights: Vec<Entity>,
     vfx_entities: Vec<Entity>,
     weather_entities: Vec<Entity>,
+    floating_text_entities: Vec<Entity>,
     vfx_sphere: Option<Handle<Mesh>>,
     vfx_ring: Option<Handle<Mesh>>,
     weather_mesh: Option<Handle<Mesh>>,
+}
+
+#[derive(Resource)]
+struct AudioResource(audio::ProceduralAudio);
+
+#[derive(Resource, Default)]
+struct HitstopState {
+    time_left: f32,
+}
+
+#[derive(Component)]
+struct FloatingTextPopup {
+    world_pos: Vec3,
+    age: f32,
+    max_age: f32,
 }
 
 #[derive(Resource, Default)]
@@ -307,6 +327,10 @@ fn main() {
             is_fps: false,
         })
         .init_resource::<AssetRegistry>()
+        .insert_resource(AudioResource(audio::ProceduralAudio::new(
+            GameLibrary::default_root_dir(),
+        )))
+        .init_resource::<HitstopState>()
         .init_resource::<CameraShakeState>()
         .init_resource::<PendingUiActions>()
         .init_resource::<ThumbnailCache>()
@@ -752,6 +776,9 @@ fn clear_active_scene(
     for w_ent in registry.weather_entities.drain(..) {
         commands.entity(w_ent).despawn();
     }
+    for ft_ent in registry.floating_text_entities.drain(..) {
+        commands.entity(ft_ent).despawn();
+    }
     if let Some(cam) = registry.cam_ent {
         commands
             .entity(cam)
@@ -760,6 +787,9 @@ fn clear_active_scene(
             .remove::<EnvironmentMapLight>();
     }
     registry.part_meshes.clear();
+    registry.prefab_anims.clear();
+    registry.prefab_trails.clear();
+    registry.last_trail_pos.clear();
     registry.emissive_parts.clear();
     registry.living_materials.clear();
     registry.active_sky.clear();
@@ -849,6 +879,15 @@ fn load_game_into_scene(
     apply_sky_atmosphere(&game.world.sky, clear_color, ambient, fog, sun);
     apply_sky_cubemap_to_camera(&game.world.sky, registry.cam_ent, commands, images);
     registry.active_sky = game.world.sky.clone();
+
+    for pf in &game.prefabs {
+        if pf.anim != VisualAnim::None {
+            registry.prefab_anims.insert(pf.id, pf.anim);
+        }
+        if let Some(col) = pf.trail_color {
+            registry.prefab_trails.insert(pf.id, col);
+        }
+    }
 
     for (name, gm) in &game.parts {
         let subs = build_part_submeshes(gm, meshes, materials, images, &mut registry.living_materials);
@@ -2833,6 +2872,8 @@ fn handle_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     mut launcher: ResMut<LauncherState>,
     mut pending: ResMut<PendingUiActions>,
+    mut audio: ResMut<AudioResource>,
+    sim: Res<SimState>,
 ) {
     match launcher.screen {
         AppScreen::Library => {
@@ -2876,6 +2917,61 @@ fn handle_shortcuts(
                 }
                 if keys.just_pressed(KeyCode::KeyR) {
                     pending.0.push(UiAction::RestartGame);
+                }
+                if keys.just_pressed(KeyCode::KeyM) {
+                    audio.0.muted = !audio.0.muted;
+                    launcher.toast = Some(if audio.0.muted {
+                        "Audio muted (press M to unmute)".to_string()
+                    } else {
+                        "Audio enabled".to_string()
+                    });
+                    launcher.ui_dirty = true;
+                }
+                if keys.just_pressed(KeyCode::F12) {
+                    if let Some(session) = sim.session.as_ref() {
+                        let snap = session.snapshot();
+                        let game = session.game();
+                        let named_idx = sim.camera_idx.saturating_sub(1);
+                        let cam_cfg = game
+                            .cameras
+                            .get(named_idx)
+                            .cloned()
+                            .unwrap_or_else(|| vsdbox_render::resolve_camera(game, None));
+                        let slug: String = sim
+                            .game_title
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let out_path = GameLibrary::default_root_dir()
+                            .join("screenshots")
+                            .join(format!("{}_t{}.png", slug.trim_matches('_'), snap.tick));
+                        match vsdbox_render::render_snapshot_to_png(
+                            game,
+                            &snap,
+                            &cam_cfg,
+                            vsdbox_render::RenderOptions {
+                                width: 1280,
+                                height: 720,
+                                show_hud: true,
+                            },
+                            &out_path,
+                        ) {
+                            Ok(()) => {
+                                audio.0.play("click", 1.2, 0.7);
+                                launcher.toast = Some(format!("Screenshot saved: {}", out_path.display()));
+                            }
+                            Err(e) => {
+                                launcher.toast = Some(format!("Screenshot failed: {}", e));
+                            }
+                        }
+                        launcher.ui_dirty = true;
+                    }
                 }
             }
         }
@@ -3228,10 +3324,15 @@ fn step_simulation_and_sync(
     mut registry: ResMut<AssetRegistry>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shake: ResMut<CameraShakeState>,
+    mut hitstop: ResMut<HitstopState>,
+    mut audio: ResMut<AudioResource>,
     mut visuals: Query<(&mut Transform, &mut Visibility), (With<SimVisualEntity>, Without<PointLight>)>,
     mut dyn_lights: Query<(&mut Transform, &mut PointLight), Without<SimVisualEntity>>,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
+        return;
+    }
+    if hitstop.time_left > 0.0 {
         return;
     }
     let mut frame = InputFrame::default();
@@ -3254,7 +3355,7 @@ fn step_simulation_and_sync(
     frame.look_yaw = sim.yaw;
     frame.look_pitch = sim.pitch;
 
-    let (snap, vfx_events, shake_events) = {
+    let (snap, tick_hz, vfx_events, shake_events, floating_texts, hitstop_ms, sfx_events) = {
         let Some(session) = sim.session.as_mut() else {
             return;
         };
@@ -3262,10 +3363,55 @@ fn step_simulation_and_sync(
             sim.status_error = Some(format!("Game paused: {}", err.details));
             return;
         }
+        let tick_hz = session.game().world.tick_hz.max(1) as f32;
         let snap = session.snapshot();
-        let (vfxs, shakes) = session.drain_vfx_and_shake();
-        (snap, vfxs, shakes)
+        let (vfxs, shakes, texts, hs_ms, sfxs) = session.drain_fx_events();
+        (snap, tick_hz, vfxs, shakes, texts, hs_ms, sfxs)
     };
+
+    // Trigger procedural SFX playback
+    for sfx in sfx_events {
+        audio.0.play(&sfx.kind, sfx.pitch, sfx.volume);
+    }
+
+    // Apply brief impact hitstop freeze frame
+    if hitstop_ms > 0.0 {
+        hitstop.time_left = hitstop.time_left.max((hitstop_ms / 1000.0).clamp(0.01, 0.25));
+    }
+
+    // Spawn world-projected floating combat / score text popups
+    for ft in floating_texts {
+        let ent = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(-400.0),
+                    top: Val::Px(-400.0),
+                    padding: UiRect::axes(Val::Px(7.0), Val::Px(3.0)),
+                    border_radius: BorderRadius::all(Val::Px(5.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.78)),
+                ZIndex(45),
+                FloatingTextPopup {
+                    world_pos: Vec3::from_array(ft.position),
+                    age: 0.0,
+                    max_age: 1.15,
+                },
+            ))
+            .with_children(|cb| {
+                cb.spawn((
+                    Text::new(ft.text),
+                    TextFont {
+                        font_size: FontSize::Px(16.0),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(ft.color[0], ft.color[1], ft.color[2])),
+                ));
+            })
+            .id();
+        registry.floating_text_entities.push(ent);
+    }
 
     // Apply camera shake requests
     if let Some(sh) = shake_events {
@@ -3462,16 +3608,92 @@ fn step_simulation_and_sync(
     let hide_fps_player = sim.is_fps && sim.camera_idx == 0;
     let mut alive = HashSet::with_capacity(snap.entities.len());
     let mut dynamic_light_targets: Vec<(Vec3, [f32; 3], f32)> = Vec::with_capacity(8);
+    let t_secs = snap.tick as f32 / tick_hz;
+    let trail_sphere_h = registry.vfx_sphere.clone();
 
     for ent in &snap.entities {
         alive.insert(ent.entity_id);
-        let pos = Vec3::from_array(ent.position);
-        let rot = Quat::from_xyzw(
+        let base_pos = Vec3::from_array(ent.position);
+        let base_rot = Quat::from_xyzw(
             ent.rotation[0],
             ent.rotation[1],
             ent.rotation[2],
             ent.rotation[3],
         );
+
+        // Apply purely visual declarative prefab animation (`spin`, `bob`, `spin_bob`, `pulse`)
+        let anim = ent
+            .prefab_id
+            .and_then(|pid| registry.prefab_anims.get(&pid).copied())
+            .unwrap_or(VisualAnim::None);
+        let (pos, rot, vis_scale) = match anim {
+            VisualAnim::None => (base_pos, base_rot, Vec3::ONE),
+            VisualAnim::Spin { deg_per_sec } => (
+                base_pos,
+                base_rot * Quat::from_rotation_y((deg_per_sec * t_secs).to_radians()),
+                Vec3::ONE,
+            ),
+            VisualAnim::Bob { amp, hz } => {
+                let dy = (t_secs * hz * std::f32::consts::TAU).sin() * amp;
+                (base_pos + Vec3::Y * dy, base_rot, Vec3::ONE)
+            }
+            VisualAnim::SpinBob {
+                deg_per_sec,
+                amp,
+                hz,
+            } => {
+                let dy = (t_secs * hz * std::f32::consts::TAU).sin() * amp;
+                (
+                    base_pos + Vec3::Y * dy,
+                    base_rot * Quat::from_rotation_y((deg_per_sec * t_secs).to_radians()),
+                    Vec3::ONE,
+                )
+            }
+            VisualAnim::Pulse { amp, hz } => {
+                let sc = (1.0 + (t_secs * hz * std::f32::consts::TAU).sin() * amp).max(0.25);
+                (base_pos, base_rot, Vec3::splat(sc))
+            }
+        };
+
+        // Emit glowing fading trail spheres behind moving entities with `trail: "#rrggbb"`
+        if let Some(tcol) = ent
+            .prefab_id
+            .and_then(|pid| registry.prefab_trails.get(&pid).copied())
+        {
+            let should_emit = match registry.last_trail_pos.get(&ent.entity_id) {
+                None => true,
+                Some(&prev) => prev.distance_squared(pos) >= 0.04,
+            };
+            if should_emit {
+                registry.last_trail_pos.insert(ent.entity_id, pos);
+                if let Some(ref sh) = trail_sphere_h {
+                    let mat_h = materials.add(StandardMaterial {
+                        base_color: Color::srgba(tcol[0], tcol[1], tcol[2], 0.85),
+                        emissive: LinearRgba::rgb(tcol[0] * 3.0, tcol[1] * 3.0, tcol[2] * 3.0),
+                        unlit: true,
+                        alpha_mode: AlphaMode::Blend,
+                        ..default()
+                    });
+                    let tr_ent = commands
+                        .spawn((
+                            Mesh3d(sh.clone()),
+                            MeshMaterial3d(mat_h),
+                            Transform::from_translation(pos).with_scale(Vec3::splat(0.26)),
+                            VfxParticle {
+                                vel: Vec3::ZERO,
+                                gravity: 0.0,
+                                age: 0.0,
+                                max_age: 0.34,
+                                start_scale: 0.26,
+                                end_scale: 0.02,
+                                is_ring: false,
+                            },
+                        ))
+                        .id();
+                    registry.vfx_entities.push(tr_ent);
+                }
+            }
+        }
 
         if dynamic_light_targets.len() < registry.dynamic_lights.len() {
             if let Some(ref pname) = ent.part_name {
@@ -3491,6 +3713,7 @@ fn step_simulation_and_sync(
             if let Ok((mut tf, mut vis)) = visuals.get_mut(bevy_ent) {
                 tf.translation = pos;
                 tf.rotation = rot;
+                tf.scale = vis_scale;
                 *vis = target_vis;
             }
         } else {
@@ -3506,7 +3729,9 @@ fn step_simulation_and_sync(
                         .spawn((
                             Mesh3d(mesh_h),
                             MeshMaterial3d(mat_h),
-                            Transform::from_translation(pos).with_rotation(rot),
+                            Transform::from_translation(pos)
+                                .with_rotation(rot)
+                                .with_scale(vis_scale),
                             target_vis,
                             SimVisualEntity,
                         ))
@@ -3515,7 +3740,9 @@ fn step_simulation_and_sync(
                 } else if !subs.is_empty() {
                     let parent = commands
                         .spawn((
-                            Transform::from_translation(pos).with_rotation(rot),
+                            Transform::from_translation(pos)
+                                .with_rotation(rot)
+                                .with_scale(vis_scale),
                             target_vis,
                             SimVisualEntity,
                         ))
@@ -3671,10 +3898,11 @@ fn update_vfx_and_atmosphere(
     time: Res<Time>,
     mut commands: Commands,
     mut shake: ResMut<CameraShakeState>,
+    mut hitstop: ResMut<HitstopState>,
     mut registry: ResMut<AssetRegistry>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cam_q: Query<
-        &mut Transform,
+        (&Camera, &mut Transform, &GlobalTransform),
         (
             With<MainCamera>,
             Without<VfxParticle>,
@@ -3690,6 +3918,7 @@ fn update_vfx_and_atmosphere(
         (&mut Transform, &mut AmbientWeatherParticle),
         (Without<MainCamera>, Without<VfxParticle>),
     >,
+    mut text_q: Query<(Entity, &mut Node, &mut FloatingTextPopup)>,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
@@ -3697,9 +3926,13 @@ fn update_vfx_and_atmosphere(
     let dt = time.delta_secs().min(0.05);
     let elapsed = time.elapsed_secs();
 
+    if hitstop.time_left > 0.0 {
+        hitstop.time_left = (hitstop.time_left - dt).max(0.0);
+    }
+
     // 1. Damped procedural camera shake
     let mut cam_pos = Vec3::ZERO;
-    if let Ok(mut cam_tf) = cam_q.single_mut() {
+    if let Ok((camera, mut cam_tf, cam_gtf)) = cam_q.single_mut() {
         if shake.time_left > 0.0 {
             shake.time_left = (shake.time_left - dt).max(0.0);
             shake.phase += dt * 44.0;
@@ -3721,6 +3954,32 @@ fn update_vfx_and_atmosphere(
             }
         }
         cam_pos = cam_tf.translation;
+
+        // 1b. Project and rise floating combat/score text popups
+        let mut expired_texts = Vec::new();
+        for (ent, mut node, mut ft) in &mut text_q {
+            ft.age += dt;
+            if ft.age >= ft.max_age {
+                expired_texts.push(ent);
+                continue;
+            }
+            let wp = ft.world_pos + Vec3::Y * (ft.age * 1.45);
+            if let Ok(screen) = camera.world_to_viewport(cam_gtf, wp) {
+                node.left = Val::Px(screen.x - 36.0);
+                node.top = Val::Px(screen.y - 14.0);
+                node.display = Display::Flex;
+            } else {
+                node.display = Display::None;
+            }
+        }
+        if !expired_texts.is_empty() {
+            for ent in &expired_texts {
+                commands.entity(*ent).despawn();
+            }
+            registry
+                .floating_text_entities
+                .retain(|e| !expired_texts.contains(e));
+        }
     }
 
     // 2. Step and despawn VFX particles & shockwave rings
