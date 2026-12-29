@@ -1,0 +1,654 @@
+// ============================================================================
+// NUCLEO CERO - a reactor-defense action game for vsdbox
+//
+// You are the last operator of Reactor Siete. Three assault waves and a titan
+// are converging on the core. Hold the line, chain the volatile cells, and keep
+// the reactor above zero.
+//
+// Showcases: articulated character rigs (player, grunts, elites, titan), NPC AI
+// (move_towards / steer_avoid / has_los), floating 3D healthbars, destructible
+// chain explosions, dynamic weather + sky, procedural music, dialogue/toasts,
+// floating combat text, hitstop, camera shake, unified HUD with a wave table and
+// persistent high score.
+// ============================================================================
+
+world {
+  title: "NUCLEO CERO"
+  space: "3d"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-40..40, -6..40, -40..40]
+  sky: "sunset"
+  weather: "rain"
+  seed: 2026
+  fuel_per_tick: 90000
+}
+
+// ============================================================================
+// 1. GEOMETRY
+// ============================================================================
+
+part deck = box(44.0, 0.8, 44.0)
+  | mat("#6b7280", metallic=0.2, roughness=0.6, pattern="concrete", scale=6.0)
+
+part deck_inlay = cyl(11.0, 0.12, segs=40)
+  | mat("#334155", metallic=0.55, roughness=0.3, pattern="hex", scale=3.0)
+
+part wall_seg = box(44.0, 3.2, 0.9)
+  | mat("#475569", metallic=0.3, roughness=0.6, pattern="concrete", scale=3.0)
+
+part gate_frame = box(6.2, 4.6, 0.7)
+  | mat("#334155", metallic=0.55, roughness=0.4, pattern="metal", scale=2.0)
+  | cut(box(4.4, 3.4, 1.2) | at(0.0, -0.35, 0.0))
+  | add(box(0.35, 4.9, 0.9) | at(-3.0, 0.0, 0.0) | mat("#0ea5e9", emissive=1.1, roughness=0.2))
+  | add(box(0.35, 4.9, 0.9) | at(3.0, 0.0, 0.0) | mat("#0ea5e9", emissive=1.1, roughness=0.2))
+
+part reactor_base = cyl(2.6, 0.22, segs=32)
+  | mat("#0f172a", metallic=0.7, roughness=0.3, pattern="grid", scale=2.0)
+
+part reactor_column = cyl(0.62, 4.0, segs=24)
+  | smooth(55.0)
+  | mat("#7dd3fc", metallic=0.3, roughness=0.12, clearcoat=1.0, emissive=0.85)
+
+part reactor_ring = torus(1.75, 0.12, segs=32, tube_segs=12)
+  | mat("#38bdf8", emissive=1.5, roughness=0.15)
+
+part reactor_crown = revolve([(0.0, 0.0), (1.6, 0.35), (0.9, 0.9), (0.0, 1.25)], segs=24)
+  | mat("#e2e8f0", metallic=0.85, roughness=0.2, clearcoat=0.8)
+
+part pylon = box(0.7, 2.4, 0.7)
+  | mat("#1e293b", metallic=0.5, roughness=0.45, pattern="metal", scale=2.0)
+  | add(sphere(0.34, segs=14) | at(0.0, 1.35, 0.0) | mat("#f43f5e", emissive=1.4, roughness=0.15))
+
+part cell_barrel = cyl(0.55, 1.5, segs=18)
+  | mat("#b45309", metallic=0.45, roughness=0.35, pattern="metal", scale=2.5)
+  | add(cyl(0.58, 0.12, segs=18) | at(0.0, 0.62, 0.0) | mat("#facc15", emissive=1.2, roughness=0.2))
+  | add(cyl(0.58, 0.12, segs=18) | at(0.0, -0.55, 0.0) | mat("#facc15", emissive=1.2, roughness=0.2))
+
+part crate = box(1.2, 1.2, 1.2)
+  | mat("#78350f", roughness=0.65, pattern="wood", scale=2.0)
+  | add(box(1.26, 0.12, 1.26) | at(0.0, 0.5, 0.0) | mat("#a16207", metallic=0.4, roughness=0.4))
+
+part barrier = box(3.4, 1.0, 0.6)
+  | mat("#334155", metallic=0.4, roughness=0.5, pattern="brick", scale=2.0)
+  | add(box(3.5, 0.14, 0.7) | at(0.0, 0.42, 0.0) | mat("#facc15", emissive=0.8, roughness=0.3))
+
+part vent = cyl(0.9, 2.6, segs=16)
+  | mat("#0f172a", metallic=0.6, roughness=0.4, pattern="metal", scale=1.5)
+  | add(torus(0.95, 0.1, segs=20, tube_segs=8) | at(0.0, 1.1, 0.0) | mat("#22d3ee", emissive=1.3))
+
+part holo_emblem = torus(2.1, 0.10, segs=48, tube_segs=10) | mat("#38bdf8", emissive=0.9, metallic=0.4)
+part holo_core   = sphere(0.55, segs=24) | mat("#e0f2fe", emissive=1.0)
+
+// ============================================================================
+// 2. PREFABS
+// ============================================================================
+
+prefab deck_p      { mesh: deck,          body: static,     collider: box, friction: 0.85 }
+prefab inlay_p     { mesh: deck_inlay,    body: decorative }
+prefab wall_p      { mesh: wall_seg,      body: static,     collider: box }
+prefab gate_p      { mesh: gate_frame,    body: static,     collider: box }
+prefab reactor_p   { mesh: reactor_base,  body: decorative, tags: ["reactor"] }
+prefab column_p    { mesh: reactor_column, body: decorative, anim: pulse(0.05, 2.2) }
+prefab ring_p      { mesh: reactor_ring,  body: decorative, anim: spin(38.0) }
+prefab crown_p     { mesh: reactor_crown, body: decorative, anim: spin_bob(24.0, 0.12, 1.4) }
+prefab pylon_p     { mesh: pylon,         body: static,     collider: box }
+prefab barrel_p    { mesh: cell_barrel,   body: dynamic(mass=6.0), collider: convex, destructible: true, tags: ["volatile"], trail: "#f59e0b" }
+prefab crate_p     { mesh: crate,         body: dynamic(mass=14.0), collider: box, destructible: true, tags: ["volatile"] }
+prefab barrier_p   { mesh: barrier,       body: static,     collider: box }
+prefab vent_p      { mesh: vent,          body: static,     collider: box }
+prefab emblem_p    { mesh: holo_emblem,   body: decorative, anim: pulse(0.06, 1.8) }
+prefab core_p      { mesh: holo_core,     body: decorative, anim: pulse(0.10, 2.4) }
+
+// Assault grunt: light, fast, fragile
+prefab grunt_p {
+  rig: character("cyber", primary="#f87171", secondary="#7f1d1d", accent="#fde047", weapon="blaster", pack="none", scale=1.0)
+  body: dynamic(mass=55.0)
+  collider: capsule
+  tags: ["enemy"]
+}
+
+// Elite: heavier frame, shoulder cape, hits the core harder
+prefab elite_p {
+  rig: character("mech", primary="#fbbf24", secondary="#78350f", accent="#fef08a", weapon="rifle", pack="backpack", scale=1.2)
+  body: dynamic(mass=95.0)
+  collider: capsule
+  tags: ["enemy"]
+}
+
+// Titan: the boss of the assault
+prefab titan_p {
+  rig: character("knight", primary="#e2e8f0", secondary="#7f1d1d", accent="#f97316", weapon="sword", pack="cape", scale=2.3)
+  body: dynamic(mass=320.0)
+  collider: capsule
+  tags: ["enemy", "titan"]
+}
+
+// ============================================================================
+// 3. SCENE LAYOUT
+// ============================================================================
+
+entity deck_main: deck_p at (0.0, -0.4, 0.0)
+entity inlay_main: inlay_p at (0.0, 0.02, 0.0)
+
+entity wall_n: wall_p at (0.0, 1.6, -21.5)
+entity wall_s: wall_p at (0.0, 1.6, 21.5)
+entity wall_e: wall_p at (21.5, 1.6, 0.0) rot (0.0, 90.0, 0.0)
+entity wall_w: wall_p at (-21.5, 1.6, 0.0) rot (0.0, 90.0, 0.0)
+
+entity gate_n: gate_p at (0.0, 2.3, -21.2)
+entity gate_s: gate_p at (0.0, 2.3, 21.2) rot (0.0, 180.0, 0.0)
+entity gate_e: gate_p at (21.2, 2.3, 0.0) rot (0.0, 90.0, 0.0)
+entity gate_w: gate_p at (-21.2, 2.3, 0.0) rot (0.0, -90.0, 0.0)
+
+entity reactor_core: reactor_p at (0.0, 0.12, 0.0)
+entity reactor_column_mesh: column_p at (0.0, 2.9, 0.0)
+entity reactor_ring_a: ring_p at (0.0, 1.9, 0.0)
+entity reactor_ring_b: ring_p at (0.0, 3.8, 0.0) rot (0.0, 22.0, 0.0)
+entity reactor_crown_mesh: crown_p at (0.0, 5.2, 0.0)
+
+entity emblem: emblem_p at (0.0, 7.2, 0.0)
+entity emblem_core: core_p at (0.0, 7.2, 0.0)
+
+entity pylon_ne: pylon_p at (5.6, 1.2, -5.6)
+entity pylon_nw: pylon_p at (-5.6, 1.2, -5.6)
+entity pylon_se: pylon_p at (5.6, 1.2, 5.6)
+entity pylon_sw: pylon_p at (-5.6, 1.2, 5.6)
+
+
+entity barrier_d1: barrier_p at (9.5, 0.5, -9.5) rot (0.0, 45.0, 0.0)
+entity barrier_d2: barrier_p at (-9.5, 0.5, -9.5) rot (0.0, -45.0, 0.0)
+entity barrier_d3: barrier_p at (9.5, 0.5, 9.5) rot (0.0, -45.0, 0.0)
+entity barrier_d4: barrier_p at (-9.5, 0.5, 9.5) rot (0.0, 45.0, 0.0)
+entity vent_a: vent_p at (-15.0, 1.3, -15.0)
+entity vent_b: vent_p at (15.0, 1.3, -15.0)
+entity vent_c: vent_p at (15.0, 1.3, 15.0)
+entity vent_d: vent_p at (-15.0, 1.3, 15.0)
+
+// Volatile cells clustered around the reactor: chain them for crowd control
+entity cell_1: barrel_p at (3.2, 0.85, -3.2)
+entity cell_2: barrel_p at (4.0, 0.85, -2.2)
+entity cell_3: barrel_p at (-3.2, 0.85, -3.2)
+entity cell_4: barrel_p at (-4.0, 0.85, -2.2)
+entity cell_5: barrel_p at (3.2, 0.85, 3.2)
+entity cell_6: barrel_p at (-3.2, 0.85, 3.2)
+entity crate_1: crate_p at (7.6, 0.7, -7.6)
+entity crate_2: crate_p at (-7.6, 0.7, -7.6)
+entity crate_3: crate_p at (7.6, 0.7, 7.6)
+entity crate_4: crate_p at (-7.6, 0.7, 7.6)
+
+light reactor_glow { at: (0.0, 3.6, 0.0), color: "#38bdf8", intensity: 16.0, radius: 26.0 }
+light gate_n_lamp { at: (0.0, 3.0, -20.0), color: "#22d3ee", intensity: 9.0, radius: 16.0 }
+light gate_s_lamp { at: (0.0, 3.0, 20.0), color: "#22d3ee", intensity: 9.0, radius: 16.0 }
+light gate_e_lamp { at: (20.0, 3.0, 0.0), color: "#22d3ee", intensity: 9.0, radius: 16.0 }
+light gate_w_lamp { at: (-20.0, 3.0, 0.0), color: "#22d3ee", intensity: 9.0, radius: 16.0 }
+light core_alert { at: (0.0, 1.2, 6.0), color: "#f43f5e", intensity: 6.0, radius: 14.0 }
+light flood_ne { at: (11.0, 7.5, -11.0), color: "#fef3c7", intensity: 22.0, radius: 26.0 }
+light flood_nw { at: (-11.0, 7.5, -11.0), color: "#fef3c7", intensity: 22.0, radius: 26.0 }
+light flood_se { at: (11.0, 7.5, 11.0), color: "#fef3c7", intensity: 22.0, radius: 26.0 }
+light flood_sw { at: (-11.0, 7.5, 11.0), color: "#fef3c7", intensity: 22.0, radius: 26.0 }
+
+// ============================================================================
+// 4. PLAYER & CAMERAS
+// ============================================================================
+
+player operator {
+  mode: tps
+  rig: character("tactical", primary="#1e3a5f", secondary="#0f172a", accent="#38bdf8", weapon="rifle", pack="backpack", scale=1.0)
+  spawn: (0.0, 1.1, 9.0)
+  speed: 7.2
+  jump: 6.4
+  height: 1.8
+  radius: 0.36
+}
+
+camera cam_wide  { at: (0.0, 8.5, 19.0), look: (0.0, 1.6, -1.5), fov: 54.0 }
+camera cam_core  { at: (0.0, 5.2, 17.0), look: (0.0, 2.6, 0.0), fov: 52.0 }
+camera cam_gate  { at: (14.0, 4.4, -14.0), look: (0.0, 1.6, 0.0), fov: 58.0 }
+camera cam_hero  { at: (0.0, 4.2, 14.0), look: (0.0, 2.2, 0.0), follow: operator, offset: (0.0, 4.0, 7.0), smooth: 7.0 }
+
+// ============================================================================
+// 5. STATE & HUD
+// ============================================================================
+
+state {
+  @hud score: i32 = 0
+  @hud hp: i32 = 100
+  @hud core: i32 = 100
+  @hud wave: i32 = 0
+  @hud kills: i32 = 0
+  @hud ammo: i32 = 30
+  @hud status: str = "playing"
+  @hud wave_log: list<i32, 8> = []
+
+  fire_cd: f32 = 0.0
+  reload_t: f32 = 0.0
+  repair_cd: f32 = 0.0
+  wave_timer: f32 = 0.0
+  spawn_cd: f32 = 0.0
+  to_spawn: i32 = 0
+  spawn_idx: i32 = 0
+  wave_score: i32 = 0
+  aim_i: i32 = -1
+  aim_d: f32 = 999.0
+  boss_alive: bool = false
+  alive_count: i32 = 0
+  enemies: list<entity, 24> = []
+  enemy_hp: list<i32, 24> = []
+  enemy_kind: list<i32, 24> = []
+  enemy_cd: list<f32, 24> = []
+}
+
+hud {
+  bar    hp        label="OPERATOR"  max=100 color="#22c55e"
+  bar    core      label="REACTOR"   max=100 color="#38bdf8"
+  text   wave      label="WAVE"                color="#facc15"
+  text   kills     label="KILLS"               color="#fb923c"
+  text   ammo      label="AMMO"                color="#e2e8f0"
+  text   score     label="SCORE"               color="#38bdf8"
+  table  wave_log  label="WAVE LOG"
+  banner status    label="REACTOR SECURED"  when="won"  color="#22c55e"
+  banner status    label="REACTOR BREACHED" when="lost" color="#ef4444"
+}
+
+// ============================================================================
+// 6. PURE CONTRACTS
+// ============================================================================
+
+fn damage_after(shield: i32, dmg: i32) -> i32
+  requires shield >= 0 && dmg >= 0
+  ensures result >= 0 && result <= shield
+{
+  if shield - dmg < 0 { 0 } else { shield - dmg }
+}
+
+fn shot_damage(kind: i32) -> i32
+  requires kind >= 0 && kind <= 2
+  ensures result >= 34 && result <= 80
+{
+  if kind == 2 { 40 } else { if kind == 1 { 55 } else { 40 } }
+}
+
+fn kill_reward(kind: i32) -> i32
+  requires kind >= 0 && kind <= 2
+  ensures result >= 120 && result <= 2000
+{
+  if kind == 2 { 2000 } else { if kind == 1 { 320 } else { 120 } }
+}
+
+fn enemy_top_hp(kind: i32) -> i32
+  requires kind >= 0 && kind <= 2
+  ensures result >= 100 && result <= 2800
+{
+  if kind == 2 { 2800 } else { if kind == 1 { 220 } else { 100 } }
+}
+
+fn enemy_speed(kind: i32) -> f32
+  requires kind >= 0 && kind <= 2
+  ensures result >= 1.4 && result <= 3.4
+{
+  if kind == 2 { 3.0 } else { if kind == 1 { 2.3 } else { 3.1 } }
+}
+
+// ============================================================================
+// 7. WAVE DIRECTOR
+// ============================================================================
+
+on_init {
+  music("action", 0.42)
+  dialogue("REACTOR CONTROL", "Siete is the last core online. Three assault waves inbound. Hold the deck.", 4.5)
+  toast("DEFEND THE REACTOR", 3.0)
+  state.wave = 1
+  state.to_spawn = 4
+  state.spawn_cd = 1.2
+}
+
+
+// ============================================================================
+// 8. INPUT: hitscan with targeting computer
+// ============================================================================
+
+on_input(inp) {
+  if state.status != "playing" {
+    return
+  }
+
+  // Repair the reactor (E) when close enough
+  if inp.use && state.repair_cd <= 0.0 {
+    let dp = pos(operator).dist((0.0, 1.0, 0.0))
+    if dp < 9.0 && state.core < 100 {
+      state.core = if state.core + 6 > 100 { 100 } else { state.core + 6 }
+      state.repair_cd = 1.8
+      sfx("pickup", 1.1, 0.6)
+      vfx("ring", (0.0, 0.8, 0.0), "#38bdf8", 1.4)
+      floating_text("+6 REACTOR", (0.0, 3.2, 0.0), "#38bdf8")
+    }
+  }
+
+  // Fire: the targeting computer locks the closest hostile with clear line of sight
+  if inp.fire && state.fire_cd <= 0.0 && state.reload_t <= 0.0 && state.ammo > 0 {
+    state.ammo = state.ammo - 1
+    state.fire_cd = 0.11
+    play_anim(operator, "shoot")
+    sfx("laser", 1.18, 0.55)
+    camera_shake(0.09, 0.05)
+
+    let pp = pos(operator)
+    let eye = (pp.x, pp.y + 0.55, pp.z)
+    let n = state.enemies.len()
+
+    state.aim_i = -1
+    state.aim_d = 999.0
+    for i in 0..24 {
+      if i >= n {
+        break
+      }
+      let ehp = state.enemy_hp.get(i)
+      if ehp > 0 {
+        let e = state.enemies.get(i)
+        let ep = pos(e)
+        let d = eye.dist(ep)
+        if d < state.aim_d && d < 48.0 && has_los(eye, (ep.x, ep.y + 0.35, ep.z)) {
+          state.aim_i = i
+          state.aim_d = d
+        }
+      }
+    }
+
+    if state.aim_i >= 0 {
+      let tgt = state.enemies.get(state.aim_i)
+      let tp = pos(tgt)
+      let kind = state.enemy_kind.get(state.aim_i)
+      let chest = (tp.x, tp.y + 0.45, tp.z)
+      let cur = state.enemy_hp.get(state.aim_i)
+      let dmg = shot_damage(kind)
+      let next = damage_after(cur, dmg)
+      state.enemy_hp.set(state.aim_i, next)
+      vfx("hit", chest, "#fde047", 0.55)
+      if next == 0 {
+        state.kills = state.kills + 1
+        let rw = kill_reward(kind)
+        state.score = state.score + rw
+        state.wave_score = state.wave_score + rw
+        play_anim(tgt, "hurt")
+        set_healthbar(tgt, 0.0, 1.0, "#f43f5e")
+        if kind == 2 {
+          hitstop(90.0)
+          camera_shake(1.5, 0.6)
+          vfx("explosion", tp, "#f97316", 3.4)
+          vfx("ring", tp, "#facc15", 2.6)
+          sfx("explosion", 0.65, 0.95)
+          floating_text("TITAN DOWN +2000", tp, "#facc15")
+          state.boss_alive = false
+        } else {
+          hitstop(25.0)
+          vfx("explosion", tp, "#fb923c", 1.1)
+          sfx("explosion", 0.95, 0.7)
+          floating_text("+120", tp, "#fb923c")
+        }
+        // Chain the volatile cells around the corpse
+        let _blast = explode(tp, 3.6, 7.5)
+        despawn(tgt)
+      } else {
+        set_healthbar(tgt, f32(next), f32(enemy_top_hp(kind)), "#f43f5e")
+        play_anim(tgt, "hurt")
+        vfx("sparks", chest, "#fca5a5", 0.6)
+        sfx("hit", 1.0, 0.55)
+        floating_text("-40", chest, "#fca5a5")
+      }
+    } else {
+      // Nothing in the sights: tracer into the dark
+      let dir = (-sin(inp.look_yaw), sin(clamp(inp.look_pitch, -0.7, 0.7)), -cos(inp.look_yaw))
+      vfx("sparks", (eye.x + dir.x * 4.0, eye.y + dir.y * 4.0, eye.z + dir.z * 4.0), "#38bdf8", 0.4)
+    }
+
+    if state.ammo == 0 {
+      state.reload_t = 0.85
+      toast("RELOADING", 0.8)
+      sfx("click", 0.8, 0.6)
+    }
+  }
+}
+
+// ============================================================================
+// 9. SIMULATION TICK
+// ============================================================================
+
+on_tick(dt) {
+  if state.status != "playing" {
+    return
+  }
+
+  if state.fire_cd > 0.0 { state.fire_cd = max(0.0, state.fire_cd - dt) }
+  if state.repair_cd > 0.0 { state.repair_cd = max(0.0, state.repair_cd - dt) }
+  if state.reload_t > 0.0 {
+    state.reload_t = max(0.0, state.reload_t - dt)
+    if state.reload_t <= 0.0 {
+      state.ammo = 30
+    }
+  }
+
+  // ---- Wave director -------------------------------------------------------
+  if state.to_spawn > 0 {
+    if state.spawn_cd > 0.0 {
+      state.spawn_cd = max(0.0, state.spawn_cd - dt)
+    } else {
+      state.spawn_idx = state.spawn_idx + 1
+      let gate = state.spawn_idx % 4
+      let sx = if gate == 0 { 0.0 } else { if gate == 1 { 0.0 } else { if gate == 2 { 17.5 } else { -17.5 } } }
+      let sz = if gate == 0 { -17.5 } else { if gate == 1 { 17.5 } else { 0.0 } }
+      let jitter = f32(state.spawn_idx % 3) * 0.8 - 0.8
+      let kind = if state.wave == 4 {
+        2
+      } else {
+        if state.wave == 1 { 0 } else { if state.wave == 2 && state.spawn_idx == 4 { 1 } else { if state.wave == 3 && state.spawn_idx == 5 { 1 } else { if state.wave == 3 && state.spawn_idx == 9 { 1 } else { 0 } } } }
+      }
+      let pref = if kind == 2 { titan_p } else { if kind == 1 { elite_p } else { grunt_p } }
+      let spawn_at = if kind == 2 { (0.0, 1.8, -15.0) } else { (sx + jitter, 1.2, sz + jitter) }
+      if let e = spawn(pref, spawn_at, (0.0, 0.0, 0.0)) {
+        let hp = enemy_top_hp(kind)
+        if state.enemies.push(e) {
+          let _a = state.enemy_hp.push(hp)
+          let _b = state.enemy_kind.push(kind)
+          let _c = state.enemy_cd.push(0.6)
+          set_healthbar(e, f32(hp), f32(hp), if kind == 2 { "#f97316" } else { "#f43f5e" })
+          if kind == 2 {
+            vfx("ring", spawn_at, "#f97316", 2.2)
+            camera_shake(0.8, 0.4)
+            sfx("explosion", 0.6, 0.8)
+          }
+        } else {
+          despawn(e)
+        }
+      }
+      state.to_spawn = state.to_spawn - 1
+      state.spawn_cd = if state.wave == 4 { 1.0 } else { 0.85 }
+    }
+  }
+
+  // ---- Hostile AI ----------------------------------------------------------
+  let core_pos = (0.0, 1.0, 0.0)
+  let op_pos = pos(operator)
+  let n = state.enemies.len()
+  state.alive_count = 0
+
+  for i in 0..24 {
+    if i >= n {
+      break
+    }
+    let ehp = state.enemy_hp.get(i)
+    if ehp > 0 {
+      let e = state.enemies.get(i)
+      let kind = state.enemy_kind.get(i)
+      let ep = pos(e)
+      let to_core = ep.dist(core_pos)
+      let speed = enemy_speed(kind)
+
+      if kind == 2 {
+        // The titan hunts the operator, not the core, and holds at sword range
+        if ep.dist(op_pos) > 7.6 {
+          move_towards(e, (op_pos.x, ep.y, op_pos.z), speed)
+        }
+      } else {
+        if to_core > 5.0 {
+          steer_avoid(e, (core_pos.x, ep.y, core_pos.z), speed, 1.9)
+        }
+      }
+
+      // Face the target (rigs look down -Z)
+      let np = pos(e)
+      let tx = if kind == 2 { op_pos.x } else { 0.0 }
+      let tz = if kind == 2 { op_pos.z } else { 0.0 }
+      set_rot(e, (0.0, atan2(-(tx - np.x), -(tz - np.z)) * 57.2958, 0.0))
+
+      // Attack cadence
+      let cd = state.enemy_cd.get(i)
+      let next_cd = cd - dt
+      if next_cd <= 0.0 {
+        if kind == 2 {
+          let d = np.dist(op_pos)
+          if d < 8.2 {
+            state.hp = damage_after(state.hp, 14)
+            play_anim(e, "slash")
+            camera_shake(0.7, 0.25)
+            sfx("hit", 0.6, 0.85)
+            vfx("hit", op_pos, "#f97316", 0.9)
+            state.enemy_cd.set(i, 1.1)
+          } else {
+            state.enemy_cd.set(i, 0.35)
+          }
+        } else {
+          let d = np.dist(core_pos)
+          if d < 5.8 {
+            let dmg = if kind == 1 { 8 } else { 5 }
+            state.core = damage_after(state.core, dmg)
+            play_anim(e, "slash")
+            vfx("hit", (0.0, 2.0, 0.0), "#f43f5e", 0.8)
+            sfx("hit", 0.75, 0.5)
+            camera_shake(0.22, 0.12)
+            state.enemy_cd.set(i, 0.9)
+          } else {
+            state.enemy_cd.set(i, 0.3)
+          }
+        }
+      } else {
+        state.enemy_cd.set(i, next_cd)
+      }
+
+      if state.hp == 0 {
+        state.status = "lost"
+        music("stop", 0.3)
+        dialogue("REACTOR CONTROL", "Operator down. The deck is lost.", 4.0)
+        return
+      }
+      if state.core == 0 {
+        state.status = "lost"
+        music("stop", 0.3)
+        camera_shake(1.6, 0.9)
+        vfx("explosion", (0.0, 2.0, 0.0), "#ef4444", 4.0)
+        dialogue("REACTOR CONTROL", "Core breach. Reactor Siete is gone.", 4.0)
+        return
+      }
+    }
+  }
+
+  // ---- Wave transitions ----------------------------------------------------
+  for i in 0..24 {
+    if i >= n {
+      break
+    }
+    if state.enemy_hp.get(i) > 0 {
+      state.alive_count = state.alive_count + 1
+    }
+  }
+  if state.to_spawn == 0 && state.alive_count == 0 {
+    if state.wave < 4 {
+      state.wave_timer = state.wave_timer + dt
+      if state.wave_timer > 2.2 {
+        state.wave_timer = 0.0
+        let _log = state.wave_log.push(state.wave_score)
+        state.wave = state.wave + 1
+        state.wave_score = 0
+        if state.wave == 2 {
+          state.to_spawn = 7
+          toast("WAVE 2 - HEAVY ESCORT", 2.4)
+          dialogue("REACTOR CONTROL", "Elite frame detected. Drop the core runners first.", 3.2)
+          music("synthwave", 0.40)
+        }
+        if state.wave == 3 {
+          state.to_spawn = 9
+          toast("WAVE 3 - FINAL PUSH", 2.4)
+          dialogue("REACTOR CONTROL", "They are throwing everything at us. Chain the volatile cells!", 3.4)
+          set_sky("night")
+          set_weather("snow")
+        }
+        if state.wave == 4 {
+          state.to_spawn = 1
+          toast("TITAN ON THE DECK", 3.0)
+          dialogue("REACTOR CONTROL", "That thing is not a drone. Bring it down.", 3.4)
+          music("action", 0.50)
+          set_sky("sunset")
+          set_weather("ash")
+          state.boss_alive = true
+        }
+      }
+    } else {
+      state.status = "won"
+      music("sanctuary", 0.4)
+      set_sky("dawn")
+      set_weather("none")
+      play_anim(operator, "celebrate")
+      vfx("ring", (0.0, 3.0, 0.0), "#22c55e", 3.0)
+      dialogue("REACTOR CONTROL", "Titan down. Reactor Siete holds. Outstanding work, operator.", 5.0)
+    }
+  }
+}
+
+// ============================================================================
+// 10. INVARIANTS, SCENARIO & FUZZ
+// ============================================================================
+
+invariant reactor_contained {
+  state.core >= 0 && state.core <= 100
+    && state.hp >= 0 && state.hp <= 100
+    && state.score >= 0
+    && state.kills >= 0
+    && state.wave >= 1 && state.wave <= 4
+    && state.ammo >= 0 && state.ammo <= 30
+}
+
+invariant operator_on_deck {
+  let p = pos(operator)
+  p.x >= -22.0 && p.x <= 22.0 && p.y >= -1.5 && p.y <= 14.0 && p.z >= -22.0 && p.z <= 22.0
+}
+
+scenario nucleo_defense {
+  seed: 2026
+  ticks: 2540
+  inputs: [
+    at 0..2540 => { fire: true },
+    at 300..330  => { move: (1, 0, 0) },
+    at 900..930  => { move: (-1, 0, 0) },
+    at 1200..1230 => { use: true },
+    at 1500..1565 => { move: (1, 0, 0) }
+  ]
+  expect: [
+    within 2400 => state.status == "won",
+    always => state.core >= 0,
+    always => state.score >= 0,
+    no_tunneling(operator)
+  ]
+  capture: [
+    at 40   cam cam_wide -> "nucleo_wave1.png",
+    at 700  cam cam_gate -> "nucleo_wave2.png",
+    at 1200 cam cam_core -> "nucleo_wave3.png",
+    at 2200 cam cam_wide -> "nucleo_titan.png"
+  ]
+}
+
+fuzz reactor_stress {
+  runs: 8
+  ticks: 900
+  actions: ["move", "jump", "fire", "use", "alt"]
+  expect: [ always => all_invariants_hold ]
+           }
