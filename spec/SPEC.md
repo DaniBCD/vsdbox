@@ -30,7 +30,7 @@ world {
 ```
 
 ## 2. Geometry (`part`, pipe-DSL)
-3D Primitives: `box(w,h,d)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `terrain(w,d,seed=42,amp=2.5,freq=0.08,segs=24)` (watertight procedural heightfield; `collider: auto` uses exact `trimesh`), `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`.  
+3D Primitives: `box(w,h,d)`, `rounded_box(w,h,d,r=0.12,segs=2)`, `capsule(r,h,segs=16)`, `cyl(r,h,segs=24)`, `sphere(r,segs=24)`, `cone(r,h,segs=24)`, `plane(w,d)`, `terrain(w,d,seed=42,amp=2.5,freq=0.08,segs=24)` (watertight procedural heightfield; `collider: auto` uses exact `trimesh`), `torus(major,minor,segs=24,tube_segs=14)`, `extrude([(x,z),...], height)`, `revolve([(r,y),...], segs=24)`, `tube([(x,y,z),...], radius, segs=12)`, `import_glb("path/to/model.glb")` (pure-Rust glTF 2.0 binary importer; relative to the importing `.vsd`, auto-watched and bundled into `.vsdpkg`).  
 2D XY Primitives (watertight): `rect(w,h,depth=0.4)`, `circle(r,segs=24,depth=0.4)`, `capsule2d(r,h,segs=16,depth=0.4)`, `poly([(x,y),...], depth=0.4)`.  
 Pipe ops (`|`): `at(x,y,z)`, `layer(z)` (2D depth layer = `at(0,0,z)`), `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `add(p)` / `join(p)` (preserves per-subpart materials), `cut(p)` / `intersect(p)` (exact watertight CSG), `mirror(x|y|z)`, `array(n, step=(dx,dy,dz))`, `bevel(all|vertical|top|bottom, r, segs=4)`, `smooth(angle=60.0)` / `flat()` (auto-smooth crease angle; default `42°`), `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, clearcoat=0.0, pattern="solid", scale=1.0)`.  
 Patterns (15, with procedural Normal + Roughness/Metallic maps): `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`, `"brick"`, `"wood"`, `"grass"`, `"water"`, `"sand"`, `"marble"`.  
@@ -41,10 +41,11 @@ part ship = extrude([(0,-1.5),(1,0.8),(-1,0.8)], 0.3) | mat("#cbd5e1", metallic=
   | add(cyl(0.2, 0.4) | at(0, 0, 1.0) | mat("#22d3ee", emissive=1.4))
 part crate_mesh(col: color, h: f32) = box(1.0, h, 1.0) | mat(col)
 part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
+part external_prop = import_glb("assets/relic.glb") | scale(1.2)
 ```
 Static checks automatically report: `wt` (watertight), `vol`, `bbox`, `gap` warnings (`<0.02m` near-misses), and initial overlaps.
 
-## 3. Prefabs, Entities, Repeat, Groups, Joints, Player, Lights, Camera
+## 3. Prefabs, Articulated Characters, Entities, Repeat, Groups, Joints, Player, Lights, Camera
 ```vsd
 prefab crate(col: color, h: f32) {
   mesh: crate_mesh(col, h)
@@ -58,6 +59,12 @@ prefab crate(col: color, h: f32) {
   restitution: 0.1
   tags: ["movable"]
   fields: { hp: i32 = 100 }
+}
+prefab knight_npc {               // 6-limb articulated procedural character with automatic walk/run/jump/action animation
+  rig: character("knight", primary="#c8d0dc", secondary="#2b303a", accent="#ff6b35", weapon="sword", pack="cape", scale=1.0)
+  // styles: "adventurer"|"tactical"|"cyber"|"knight"|"mech"|"stylized_2d"
+  // weapon: "none"|"rifle"|"blaster"|"sword"|"staff"; pack: "none"|"backpack"|"cape"|"jetpack"
+  body: dynamic(mass=70.0), collider: capsule, tags: ["enemy"]
 }
 entity c1: crate("#ff6b6b", 1.2) at (0, 2, -5) rot (0, 45, 0)
 repeat i in 0..5 {                // compile-time static unrolling (top-level or inside group; nestable, max 512)
@@ -75,6 +82,7 @@ joint j1: wheel {                 // fixed | hinge | ball | slider | wheel
 player hero {
   mode: fps                       // fps | tps | side2d | topdown2d | vehicle(target=car)
   mesh: ship                      // optional custom visual `part` for the player
+  rig: character("adventurer", weapon="blaster", pack="jetpack")  // or articulated 6-limb character rig
   spawn: (0, 1.2, 0), speed: 7.0, jump: 6.5, height: 1.8, radius: 0.35
 }
 light neon_gate { at: (0, 8, -10), color: "#ec4899", intensity: 24.0, radius: 30.0 }
@@ -117,8 +125,8 @@ List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if fu
 
 ## 5. Host Stdlib
 - Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- World & Destruction: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + SFX + hitstop + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
-- Visual VFX, Game Feel & Procedural Audio (purely cosmetic, never affects physics or `state_hash`): `vfx(kind, at[, color[, scale]])` (`"explosion"|"sparks"|"smoke"|"ring"|"hit"|"dust"`), `camera_shake(intensity[, duration])`, `floating_text(msg, at[, color])`, `hitstop(ms)`, `sfx(kind[, pitch[, volume]])` (`"explosion"|"laser"|"jump"|"pickup"|"hit"|"win"|"click"`).
+- World, Destruction & NPC AI (deterministic): `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `has_los(from, to) -> bool` (unobstructed line-of-sight query), `move_towards(e, target, speed)`, `steer_avoid(e, target, speed[, avoid_dist=2.2])` (multi-feeler obstacle avoidance in 3D XZ or 2D XY), `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + SFX + hitstop + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
+- Visual VFX, Articulated Actions, Healthbars & Procedural Audio (purely cosmetic, never affects physics or `state_hash`): `vfx(kind, at[, color[, scale]])` (`"explosion"|"sparks"|"smoke"|"ring"|"hit"|"dust"`), `camera_shake(intensity[, duration])`, `floating_text(msg, at[, color])`, `hitstop(ms)`, `sfx(kind[, pitch[, volume]])` (`"explosion"|"laser"|"jump"|"pickup"|"hit"|"win"|"click"`), `play_anim(e, kind)` (`"shoot"|"slash"|"hurt"|"celebrate"|"wave"`), `set_healthbar(e, cur, max[, color])` (floating 3D healthbar above entity in both CPU renders and Bevy client; pass `max <= 0` to hide).
 - Math/RNG (deterministic `libm`): `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32()`, `rand_range(a, b)`.
 
 ## 6. Contracts, Scenarios & Fuzzing

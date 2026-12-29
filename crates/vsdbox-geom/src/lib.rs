@@ -1,4 +1,6 @@
 pub mod csg;
+pub mod glb;
+pub mod rig;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -59,7 +61,7 @@ fn default_smooth_angle() -> f32 {
 }
 
 /// PBR material parameters matching the `.vsd` `mat(...)` pipe operation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub color: [f32; 3],
     pub metallic: f32,
@@ -468,6 +470,183 @@ impl GeomMesh {
         }
 
         Self::from_raw(positions, triangles)
+    }
+
+    /// Watertight 3D capsule along Y axis with radius `r` and total height `total_h` (`>= 2*r`).
+    pub fn make_capsule(r: f32, total_h: f32, segs: u32) -> Self {
+        let r = r.max(1e-3);
+        let half_cyl = ((total_h - 2.0 * r) * 0.5).max(0.0);
+        if half_cyl < 1e-4 {
+            return Self::make_sphere(r, segs);
+        }
+        let segs = segs.max(6);
+        let hemi_rings = (segs / 4).max(3);
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+
+        let top_pole = 0u32;
+        positions.push([0.0, half_cyl + r, 0.0]);
+
+        // Top hemisphere rings (excluding north pole, including upper equator)
+        let mut ring_count = 0u32;
+        for i in 1..=hemi_rings {
+            let phi = (PI * 0.5) * (i as f32) / (hemi_rings as f32);
+            let y = half_cyl + r * phi.cos();
+            let ring_r = r * phi.sin();
+            for s in 0..segs {
+                let theta = 2.0 * PI * (s as f32) / (segs as f32);
+                positions.push([ring_r * theta.cos(), y, ring_r * theta.sin()]);
+            }
+            ring_count += 1;
+        }
+        // Bottom hemisphere rings (including lower equator, excluding south pole)
+        for i in 0..hemi_rings {
+            let phi = (PI * 0.5) + (PI * 0.5) * (i as f32) / (hemi_rings as f32);
+            let y = -half_cyl + r * phi.cos();
+            let ring_r = r * phi.sin();
+            for s in 0..segs {
+                let theta = 2.0 * PI * (s as f32) / (segs as f32);
+                positions.push([ring_r * theta.cos(), y, ring_r * theta.sin()]);
+            }
+            ring_count += 1;
+        }
+
+        let bottom_pole = positions.len() as u32;
+        positions.push([0.0, -half_cyl - r, 0.0]);
+
+        for s in 0..segs {
+            let next = (s + 1) % segs;
+            triangles.push([top_pole, 1 + next, 1 + s]);
+        }
+        for ring in 0..(ring_count - 1) {
+            let row0 = 1 + ring * segs;
+            let row1 = 1 + (ring + 1) * segs;
+            for s in 0..segs {
+                let next = (s + 1) % segs;
+                let a = row0 + s;
+                let b = row0 + next;
+                let c = row1 + next;
+                let d = row1 + s;
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+        }
+        let last_row = 1 + (ring_count - 1) * segs;
+        for s in 0..segs {
+            let next = (s + 1) % segs;
+            triangles.push([bottom_pole, last_row + s, last_row + next]);
+        }
+
+        let mut m = Self::from_raw(positions, triangles);
+        m.smooth_angle_deg = 65.0;
+        m
+    }
+
+    /// Watertight smooth rounded box centered at origin via a welded subdivided cube mapped onto
+    /// an exact Minkowski rounded-cuboid surface (`radius` clamped to half of smallest dimension).
+    pub fn make_rounded_box(w: f32, h: f32, d: f32, radius: f32, segs: u32) -> Self {
+        let hx = (w * 0.5).max(1e-3);
+        let hy = (h * 0.5).max(1e-3);
+        let hz = (d * 0.5).max(1e-3);
+        let rad = radius.clamp(0.0, hx.min(hy).min(hz) * 0.92);
+        if rad < 1e-4 {
+            return Self::make_box(w, h, d);
+        }
+
+        let ihx = (hx - rad).max(0.0);
+        let ihy = (hy - rad).max(0.0);
+        let ihz = (hz - rad).max(0.0);
+        // Grid divisions per face: even number >= 4 gives crisp flat face centers + smooth rounded bevels
+        let n = (segs.clamp(1, 5) * 2 + 2) as i32;
+        let half_n = n / 2;
+
+        // Concentrate grid samples slightly near the edges/corners so bevels are super smooth!
+        let sample_axis = |idx: i32, half_extent: f32, inner: f32| -> f32 {
+            let t = idx as f32 / half_n as f32; // -1..1
+            let sign = t.signum();
+            let a = t.abs();
+            // Place first subdivision right at the inner flat boundary, rest spaced across the bevel
+            let inner_frac = if half_extent > 1e-5 {
+                (inner / half_extent).clamp(0.0, 0.95)
+            } else {
+                0.0
+            };
+            let mapped = if a <= 0.5 {
+                (a / 0.5) * inner_frac
+            } else {
+                inner_frac + ((a - 0.5) / 0.5) * (1.0 - inner_frac)
+            };
+            sign * mapped * half_extent
+        };
+
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut vert_map: HashMap<(i32, i32, i32), u32> = HashMap::new();
+        let mut get_vert = |ix: i32, iy: i32, iz: i32| -> u32 {
+            if let Some(&id) = vert_map.get(&(ix, iy, iz)) {
+                return id;
+            }
+            let px = sample_axis(ix, hx, ihx);
+            let py = sample_axis(iy, hy, ihy);
+            let pz = sample_axis(iz, hz, ihz);
+            let cx = px.clamp(-ihx, ihx);
+            let cy = py.clamp(-ihy, ihy);
+            let cz = pz.clamp(-ihz, ihz);
+            let dx = px - cx;
+            let dy = py - cy;
+            let dz = pz - cz;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            let pos = if len > 1e-6 {
+                [
+                    cx + (dx / len) * rad,
+                    cy + (dy / len) * rad,
+                    cz + (dz / len) * rad,
+                ]
+            } else {
+                [px, py, pz]
+            };
+            let id = positions.len() as u32;
+            positions.push(pos);
+            vert_map.insert((ix, iy, iz), id);
+            id
+        };
+
+        let mut triangles: Vec<[u32; 3]> = Vec::with_capacity((6 * n * n * 2) as usize);
+        // 6 faces with outward CCW winding
+        let faces: [([i32; 3], [i32; 3], [i32; 3]); 6] = [
+            ([half_n, 0, 0], [0, 0, -1], [0, 1, 0]),  // +X
+            ([-half_n, 0, 0], [0, 0, 1], [0, 1, 0]),  // -X
+            ([0, half_n, 0], [1, 0, 0], [0, 0, -1]),  // +Y
+            ([0, -half_n, 0], [1, 0, 0], [0, 0, 1]),  // -Y
+            ([0, 0, half_n], [1, 0, 0], [0, 1, 0]),   // +Z
+            ([0, 0, -half_n], [-1, 0, 0], [0, 1, 0]), // -Z
+        ];
+        for (base, u_axis, v_axis) in faces {
+            for iv in -half_n..half_n {
+                for iu in -half_n..half_n {
+                    let pt = |u: i32, v: i32| {
+                        (
+                            base[0] + u_axis[0] * u + v_axis[0] * v,
+                            base[1] + u_axis[1] * u + v_axis[1] * v,
+                            base[2] + u_axis[2] * u + v_axis[2] * v,
+                        )
+                    };
+                    let p00 = pt(iu, iv);
+                    let p10 = pt(iu + 1, iv);
+                    let p11 = pt(iu + 1, iv + 1);
+                    let p01 = pt(iu, iv + 1);
+                    let a = get_vert(p00.0, p00.1, p00.2);
+                    let b = get_vert(p10.0, p10.1, p10.2);
+                    let c = get_vert(p11.0, p11.1, p11.2);
+                    let d = get_vert(p01.0, p01.1, p01.2);
+                    triangles.push([a, b, c]);
+                    triangles.push([a, c, d]);
+                }
+            }
+        }
+
+        let mut m = Self::from_raw(positions, triangles);
+        m.smooth_angle_deg = 65.0;
+        m
     }
 
     /// Closed cone along Y axis, base at `-h/2`, apex at `+h/2`.

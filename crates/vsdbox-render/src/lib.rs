@@ -481,11 +481,21 @@ pub fn render_snapshot_rgba(
         m
     });
 
-    // Precompute area-weighted auto-smooth vertex normals per part once per frame
+    // Precompute area-weighted auto-smooth vertex normals per part and per articulated rig limb
     let mut part_normals: std::collections::HashMap<&str, Vec<[f32; 3]>> =
         std::collections::HashMap::with_capacity(game.parts.len());
     for (name, mesh) in &game.parts {
         part_normals.insert(name.as_str(), mesh.compute_vertex_normals());
+    }
+    let mut rig_limb_normals: std::collections::HashMap<&str, Vec<Vec<[f32; 3]>>> =
+        std::collections::HashMap::with_capacity(game.rigs.len());
+    for (rname, rig) in &game.rigs {
+        let norms: Vec<Vec<[f32; 3]>> = rig
+            .limbs
+            .iter()
+            .map(|l| l.mesh.compute_vertex_normals())
+            .collect();
+        rig_limb_normals.insert(rname.as_str(), norms);
     }
     let fallback_player_normals = fallback_player_mesh
         .as_ref()
@@ -533,6 +543,9 @@ pub fn render_snapshot_rgba(
     for ent in &snapshot.entities {
         if auto_lights >= 10 {
             break;
+        }
+        if ent.rig_name.is_some() {
+            continue;
         }
         let Some(ref pname) = ent.part_name else { continue };
         let Some(mesh) = game.parts.get(pname) else { continue };
@@ -583,6 +596,16 @@ pub fn render_snapshot_rgba(
         if ent.is_trigger {
             continue;
         }
+        if let Some(ref rname) = ent.rig_name {
+            if let Some(rig) = game.rigs.get(rname) {
+                let (root_pos, root_rot, pose) = eval_entity_rig_state(ent, rig, t_secs);
+                for limb in &rig.limbs {
+                    let (lpos, lrot) = rig_limb_world_transform(root_pos, root_rot, limb, &pose);
+                    shadow_map.rasterize_mesh(&limb.mesh, lpos, lrot, 1.0);
+                }
+                continue;
+            }
+        }
         let mesh_opt = match &ent.part_name {
             Some(name) => game.parts.get(name),
             None if ent.is_player => fallback_player_mesh.as_ref(),
@@ -605,6 +628,47 @@ pub fn render_snapshot_rgba(
     // 4. Render opaque pass first, then transparent/trigger pass (per-triangle material support!)
     for transparent_pass in [false, true] {
         for ent in &snapshot.entities {
+            if let Some(ref rname) = ent.rig_name {
+                if let (Some(rig), Some(lnorms)) =
+                    (game.rigs.get(rname), rig_limb_normals.get(rname.as_str()))
+                {
+                    let (root_pos, root_rot, pose) = eval_entity_rig_state(ent, rig, t_secs);
+                    for (limb, vnorms) in rig.limbs.iter().zip(lnorms.iter()) {
+                        let any_matching = if ent.is_trigger {
+                            transparent_pass
+                        } else {
+                            limb.mesh
+                                .material_palette()
+                                .iter()
+                                .any(|m| (m.opacity < 0.99) == transparent_pass)
+                        };
+                        if !any_matching {
+                            continue;
+                        }
+                        let (lpos, lrot) =
+                            rig_limb_world_transform(root_pos, root_rot, limb, &pose);
+                        rasterize_mesh(
+                            &limb.mesh,
+                            vnorms,
+                            lpos,
+                            lrot,
+                            1.0,
+                            ent.is_trigger,
+                            transparent_pass,
+                            &cam,
+                            &sky,
+                            &shadow_map,
+                            &point_lights,
+                            w,
+                            h,
+                            &mut color_buf,
+                            &mut depth_buf,
+                        );
+                    }
+                    continue;
+                }
+            }
+
             let (mesh_opt, vnorms_opt) = match &ent.part_name {
                 Some(name) => (
                     game.parts.get(name),
@@ -695,6 +759,9 @@ pub fn render_snapshot_rgba(
             rgba.push(aces_to_u8(c[2] * vig));
             rgba.push(255);
         }
+    }
+    if !snapshot.healthbars.is_empty() {
+        draw_healthbars(&snapshot.healthbars, &cam, w, h, &mut rgba);
     }
     if !snapshot.floating_texts.is_empty() {
         draw_floating_texts(&snapshot.floating_texts, &cam, w, h, &mut rgba);
@@ -1848,6 +1915,106 @@ fn draw_floating_texts(
             alpha,
         );
     }
+}
+
+/// Draw world-projected floating 3D healthbars onto the tone-mapped RGBA framebuffer.
+fn draw_healthbars(
+    bars: &[vsdbox_sim::HealthbarSnapshot],
+    cam: &CameraBasis,
+    w: usize,
+    h: usize,
+    rgba: &mut [u8],
+) {
+    let wf = w as f32;
+    let hf = h as f32;
+    let bar_w = if w >= 640 { 64 } else { 44 };
+    let bar_h = if w >= 640 { 8 } else { 6 };
+
+    for hb in bars {
+        if hb.max <= 0.0 {
+            continue;
+        }
+        let wp = V3(hb.position[0], hb.position[1] + hb.y_offset, hb.position[2]);
+        let cp = cam.world_to_cam(wp);
+        if cp.2 < 0.25 {
+            continue;
+        }
+        let (sx, sy, _) = cam.project(cp, wf, hf);
+        let ratio = (hb.cur / hb.max).clamp(0.0, 1.0);
+        hud::draw_world_healthbar(
+            rgba,
+            w,
+            h,
+            sx.round() as i32,
+            sy.round() as i32,
+            ratio,
+            hb.color,
+            bar_w,
+            bar_h,
+        );
+    }
+}
+
+#[inline]
+fn quat_from_euler_xyz_deg(rot_deg: [f32; 3]) -> [f32; 4] {
+    let (sx, cx) = (rot_deg[0].to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (rot_deg[1].to_radians() * 0.5).sin_cos();
+    let (sz, cz) = (rot_deg[2].to_radians() * 0.5).sin_cos();
+    let qx = [sx, 0.0, 0.0, cx];
+    let qy = [0.0, sy, 0.0, cy];
+    let qz = [0.0, 0.0, sz, cz];
+    quat_mul(quat_mul(qz, qy), qx)
+}
+
+fn eval_entity_rig_state(
+    ent: &vsdbox_sim::EntitySnapshot,
+    rig: &vsdbox_geom::rig::CharacterRig,
+    t_secs: f32,
+) -> (V3, [f32; 4], vsdbox_geom::rig::RigPose) {
+    let has_weapon = !rig.config.weapon.eq_ignore_ascii_case("none") && !rig.config.weapon.is_empty();
+    let action = ent.active_anim.as_ref().map(|(k, a)| (k.as_str(), *a));
+    let pose = vsdbox_geom::rig::eval_rig_pose(
+        ent.velocity,
+        ent.is_grounded,
+        t_secs,
+        has_weapon,
+        action,
+    );
+    let base_rot = if let Some(yaw) = ent.facing_yaw {
+        let half = yaw * 0.5;
+        [0.0, half.sin(), 0.0, half.cos()]
+    } else {
+        ent.rotation
+    };
+    let lean_q = quat_from_euler_xyz_deg([pose.root_lean_x_deg, 0.0, 0.0]);
+    let root_rot = quat_mul(base_rot, lean_q);
+    let root_pos = V3(ent.position[0], ent.position[1] + pose.root_bob_y, ent.position[2]);
+    (root_pos, root_rot, pose)
+}
+
+fn rig_limb_world_transform(
+    root_pos: V3,
+    root_rot: [f32; 4],
+    limb: &vsdbox_geom::rig::RigLimb,
+    pose: &vsdbox_geom::rig::RigPose,
+) -> (V3, [f32; 4]) {
+    let lp = match limb.kind {
+        vsdbox_geom::rig::LimbKind::Torso => pose.torso,
+        vsdbox_geom::rig::LimbKind::Head => pose.head,
+        vsdbox_geom::rig::LimbKind::LeftArm => pose.left_arm,
+        vsdbox_geom::rig::LimbKind::RightArm => pose.right_arm,
+        vsdbox_geom::rig::LimbKind::LeftLeg => pose.left_leg,
+        vsdbox_geom::rig::LimbKind::RightLeg => pose.right_leg,
+    };
+    let local_p = V3(
+        limb.pivot[0] + lp.offset[0],
+        (limb.pivot[1] + lp.offset[1]) * pose.root_squash_y,
+        limb.pivot[2] + lp.offset[2],
+    );
+    let world_p = root_pos.add(quat_rotate(root_rot, local_p));
+    let limb_q = quat_from_euler_xyz_deg(lp.rot_deg);
+    let world_rot = quat_mul(root_rot, limb_q);
+    (world_p, world_rot)
 }
 
 /// Fast half-resolution separable Gaussian bloom pass for emissive neon & specular highlights.

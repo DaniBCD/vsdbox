@@ -99,6 +99,15 @@ struct AssetRegistry {
     cam_ent: Option<Entity>,
     active_sky: String,
     part_meshes: HashMap<String, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    rig_limbs: HashMap<
+        String,
+        Vec<(
+            vsdbox_geom::rig::LimbKind,
+            Vec3,
+            Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+        )>,
+    >,
+    rig_has_weapon: HashMap<String, bool>,
     player_mesh: Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     prefab_anims: HashMap<u32, VisualAnim>,
     prefab_trails: HashMap<u32, [f32; 3]>,
@@ -107,11 +116,14 @@ struct AssetRegistry {
     emissive_parts: HashMap<String, ([f32; 3], f32, Vec3)>,
     living_materials: Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
     spawned: HashMap<u32, Entity>,
+    spawned_rig_limbs: HashMap<u32, Vec<(vsdbox_geom::rig::LimbKind, Vec3, Entity)>>,
     spawned_lights: Vec<Entity>,
     dynamic_lights: Vec<Entity>,
     vfx_entities: Vec<Entity>,
     weather_entities: Vec<Entity>,
     floating_text_entities: Vec<Entity>,
+    healthbar_entities: HashMap<u32, (Entity, Entity)>,
+    latest_healthbars: Vec<vsdbox_sim::HealthbarSnapshot>,
     vfx_sphere: Option<Handle<Mesh>>,
     vfx_ring: Option<Handle<Mesh>>,
     weather_mesh: Option<Handle<Mesh>>,
@@ -131,6 +143,12 @@ struct FloatingTextPopup {
     age: f32,
     max_age: f32,
 }
+
+#[derive(Component)]
+struct HealthbarFrameUi;
+
+#[derive(Component)]
+struct HealthbarFillUi;
 
 #[derive(Resource, Default)]
 struct CameraShakeState {
@@ -779,6 +797,11 @@ fn clear_active_scene(
     for ft_ent in registry.floating_text_entities.drain(..) {
         commands.entity(ft_ent).despawn();
     }
+    for (_, (frame_ent, _)) in registry.healthbar_entities.drain() {
+        commands.entity(frame_ent).despawn();
+    }
+    registry.latest_healthbars.clear();
+    registry.spawned_rig_limbs.clear();
     if let Some(cam) = registry.cam_ent {
         commands
             .entity(cam)
@@ -787,6 +810,8 @@ fn clear_active_scene(
             .remove::<EnvironmentMapLight>();
     }
     registry.part_meshes.clear();
+    registry.rig_limbs.clear();
+    registry.rig_has_weapon.clear();
     registry.prefab_anims.clear();
     registry.prefab_trails.clear();
     registry.last_trail_pos.clear();
@@ -938,6 +963,24 @@ fn load_game_into_scene(
             ))
             .id();
         registry.spawned_lights.push(ent);
+    }
+
+    for (rname, rig) in &game.rigs {
+        let mut built = Vec::with_capacity(rig.limbs.len());
+        for limb in &rig.limbs {
+            let subs = build_part_submeshes(
+                &limb.mesh,
+                meshes,
+                materials,
+                images,
+                &mut registry.living_materials,
+            );
+            built.push((limb.kind, Vec3::from_array(limb.pivot), subs));
+        }
+        let has_weapon =
+            !rig.config.weapon.eq_ignore_ascii_case("none") && !rig.config.weapon.is_empty();
+        registry.rig_limbs.insert(rname.clone(), built);
+        registry.rig_has_weapon.insert(rname.clone(), has_weapon);
     }
 
     if let Some(pl) = &game.player {
@@ -3709,6 +3752,98 @@ fn step_simulation_and_sync(
             Visibility::Inherited
         };
 
+        if let Some(ref rname) = ent.rig_name {
+            if let Some(rig_def) = registry.rig_limbs.get(rname).cloned() {
+                let has_weapon = registry.rig_has_weapon.get(rname).copied().unwrap_or(false);
+                let action = ent.active_anim.as_ref().map(|(k, a)| (k.as_str(), *a));
+                let pose = vsdbox_geom::rig::eval_rig_pose(
+                    ent.velocity,
+                    ent.is_grounded,
+                    t_secs,
+                    has_weapon,
+                    action,
+                );
+                let base_rot_faced = if let Some(yaw) = ent.facing_yaw {
+                    Quat::from_rotation_y(yaw)
+                } else {
+                    rot
+                };
+                let root_pos = pos + Vec3::Y * pose.root_bob_y;
+                let root_rot =
+                    base_rot_faced * Quat::from_rotation_x(pose.root_lean_x_deg.to_radians());
+
+                let limb_local_tf = |kind: vsdbox_geom::rig::LimbKind, pivot: Vec3| -> Transform {
+                    let lp = match kind {
+                        vsdbox_geom::rig::LimbKind::Torso => pose.torso,
+                        vsdbox_geom::rig::LimbKind::Head => pose.head,
+                        vsdbox_geom::rig::LimbKind::LeftArm => pose.left_arm,
+                        vsdbox_geom::rig::LimbKind::RightArm => pose.right_arm,
+                        vsdbox_geom::rig::LimbKind::LeftLeg => pose.left_leg,
+                        vsdbox_geom::rig::LimbKind::RightLeg => pose.right_leg,
+                    };
+                    let t = Vec3::new(
+                        pivot.x + lp.offset[0],
+                        (pivot.y + lp.offset[1]) * pose.root_squash_y,
+                        pivot.z + lp.offset[2],
+                    );
+                    let q = Quat::from_euler(
+                        EulerRot::ZYX,
+                        lp.rot_deg[2].to_radians(),
+                        lp.rot_deg[1].to_radians(),
+                        lp.rot_deg[0].to_radians(),
+                    );
+                    Transform::from_translation(t).with_rotation(q)
+                };
+
+                if let Some(&bevy_ent) = registry.spawned.get(&ent.entity_id) {
+                    if let Ok((mut tf, mut vis)) = visuals.get_mut(bevy_ent) {
+                        tf.translation = root_pos;
+                        tf.rotation = root_rot;
+                        tf.scale = vis_scale;
+                        *vis = target_vis;
+                    }
+                    if let Some(limb_ents) = registry.spawned_rig_limbs.get(&ent.entity_id) {
+                        for &(kind, pivot, lent) in limb_ents {
+                            if let Ok((mut ltf, _)) = visuals.get_mut(lent) {
+                                *ltf = limb_local_tf(kind, pivot);
+                            }
+                        }
+                    }
+                } else {
+                    let mut limb_ents = Vec::with_capacity(rig_def.len());
+                    let parent = commands
+                        .spawn((
+                            Transform::from_translation(root_pos)
+                                .with_rotation(root_rot)
+                                .with_scale(vis_scale),
+                            target_vis,
+                            SimVisualEntity,
+                        ))
+                        .with_children(|cb| {
+                            for (kind, pivot, subs) in rig_def {
+                                let lent = cb
+                                    .spawn((
+                                        limb_local_tf(kind, pivot),
+                                        Visibility::Inherited,
+                                        SimVisualEntity,
+                                    ))
+                                    .with_children(|lcb| {
+                                        for (mesh_h, mat_h) in subs {
+                                            lcb.spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h)));
+                                        }
+                                    })
+                                    .id();
+                                limb_ents.push((kind, pivot, lent));
+                            }
+                        })
+                        .id();
+                    registry.spawned.insert(ent.entity_id, parent);
+                    registry.spawned_rig_limbs.insert(ent.entity_id, limb_ents);
+                }
+                continue;
+            }
+        }
+
         if let Some(&bevy_ent) = registry.spawned.get(&ent.entity_id) {
             if let Ok((mut tf, mut vis)) = visuals.get_mut(bevy_ent) {
                 tf.translation = pos;
@@ -3758,6 +3893,60 @@ fn step_simulation_and_sync(
         }
     }
 
+    // Sync floating 3D healthbar UI entities with snapshot
+    let mut alive_bars = HashSet::with_capacity(snap.healthbars.len());
+    for hb in &snap.healthbars {
+        alive_bars.insert(hb.entity_id);
+        if !registry.healthbar_entities.contains_key(&hb.entity_id) {
+            let mut fill_id = Entity::PLACEHOLDER;
+            let frame_id = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: Val::Px(68.0),
+                        height: Val::Px(9.0),
+                        padding: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(3.0)),
+                        display: Display::None,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.05, 0.08, 0.14, 0.86)),
+                    ZIndex(18),
+                    HealthbarFrameUi,
+                ))
+                .with_children(|cb| {
+                    fill_id = cb
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                height: Val::Percent(100.0),
+                                border_radius: BorderRadius::all(Val::Px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(hb.color[0], hb.color[1], hb.color[2])),
+                            HealthbarFillUi,
+                        ))
+                        .id();
+                })
+                .id();
+            registry
+                .healthbar_entities
+                .insert(hb.entity_id, (frame_id, fill_id));
+        }
+    }
+    let stale_bars: Vec<u32> = registry
+        .healthbar_entities
+        .keys()
+        .copied()
+        .filter(|id| !alive_bars.contains(id))
+        .collect();
+    for id in stale_bars {
+        if let Some((frame_id, _)) = registry.healthbar_entities.remove(&id) {
+            commands.entity(frame_id).despawn();
+        }
+    }
+    registry.latest_healthbars = snap.healthbars.clone();
+
     // Position pooled dynamic emissive point lights
     for (idx, &light_ent) in registry.dynamic_lights.iter().enumerate() {
         if let Ok((mut tf, mut pl)) = dyn_lights.get_mut(light_ent) {
@@ -3779,6 +3968,7 @@ fn step_simulation_and_sync(
         .filter(|id| !alive.contains(id))
         .collect();
     for id in stale {
+        registry.spawned_rig_limbs.remove(&id);
         if let Some(bevy_ent) = registry.spawned.remove(&id) {
             commands.entity(bevy_ent).despawn();
         }
@@ -3918,7 +4108,26 @@ fn update_vfx_and_atmosphere(
         (&mut Transform, &mut AmbientWeatherParticle),
         (Without<MainCamera>, Without<VfxParticle>),
     >,
-    mut text_q: Query<(Entity, &mut Node, &mut FloatingTextPopup)>,
+    mut text_q: Query<
+        (Entity, &mut Node, &mut FloatingTextPopup),
+        (Without<HealthbarFrameUi>, Without<HealthbarFillUi>),
+    >,
+    mut hb_frame_q: Query<
+        &mut Node,
+        (
+            With<HealthbarFrameUi>,
+            Without<FloatingTextPopup>,
+            Without<HealthbarFillUi>,
+        ),
+    >,
+    mut hb_fill_q: Query<
+        (&mut Node, &mut BackgroundColor),
+        (
+            With<HealthbarFillUi>,
+            Without<FloatingTextPopup>,
+            Without<HealthbarFrameUi>,
+        ),
+    >,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
@@ -3979,6 +4188,35 @@ fn update_vfx_and_atmosphere(
             registry
                 .floating_text_entities
                 .retain(|e| !expired_texts.contains(e));
+        }
+
+        // 1c. Project floating 3D entity healthbars
+        for hb in &registry.latest_healthbars {
+            if let Some(&(frame_id, fill_id)) = registry.healthbar_entities.get(&hb.entity_id) {
+                let wp = Vec3::new(
+                    hb.position[0],
+                    hb.position[1] + hb.y_offset,
+                    hb.position[2],
+                );
+                if let Ok(mut fnode) = hb_frame_q.get_mut(frame_id) {
+                    if let Ok(screen) = camera.world_to_viewport(cam_gtf, wp) {
+                        fnode.left = Val::Px(screen.x - 34.0);
+                        fnode.top = Val::Px(screen.y - 5.0);
+                        fnode.display = Display::Flex;
+                    } else {
+                        fnode.display = Display::None;
+                    }
+                }
+                if let Ok((mut fill_node, mut fill_bg)) = hb_fill_q.get_mut(fill_id) {
+                    let pct = if hb.max > 0.0 {
+                        (hb.cur / hb.max).clamp(0.0, 1.0) * 100.0
+                    } else {
+                        0.0
+                    };
+                    fill_node.width = Val::Percent(pct);
+                    fill_bg.0 = Color::srgb(hb.color[0], hb.color[1], hb.color[2]);
+                }
+            }
         }
     }
 

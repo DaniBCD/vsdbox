@@ -509,6 +509,52 @@ pub(crate) fn draw_centered_floating_label(
     );
 }
 
+/// Draw a crisp world-projected 3D floating healthbar centered at `(cx, cy)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_world_healthbar(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: i32,
+    cy: i32,
+    ratio: f32,
+    color_rgb: [f32; 3],
+    bar_w: usize,
+    bar_h: usize,
+) {
+    let x0 = cx - (bar_w as i32) / 2;
+    let y0 = cy - (bar_h as i32) / 2;
+    if x0 < 0 || y0 < 0 || (x0 as usize) + bar_w >= w || (y0 as usize) + bar_h >= h {
+        return;
+    }
+    let ux = x0 as usize;
+    let uy = y0 as usize;
+    // Outer shadow / dark backdrop
+    fill_rect_blend(rgba, w, h, ux.saturating_sub(1), uy.saturating_sub(1), bar_w + 2, bar_h + 2, [8, 12, 20, 215]);
+    fill_rect_blend(rgba, w, h, ux, uy, bar_w, bar_h, [22, 30, 46, 230]);
+    let fill_w = ((bar_w as f32) * ratio.clamp(0.0, 1.0)).round() as usize;
+    if fill_w > 0 {
+        let r = (color_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let g = (color_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let b = (color_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        fill_rect_blend(rgba, w, h, ux, uy, fill_w.min(bar_w), bar_h, [r, g, b, 245]);
+        // Subtle top gloss highlight
+        if bar_h >= 4 {
+            fill_rect_blend(
+                rgba,
+                w,
+                h,
+                ux,
+                uy,
+                fill_w.min(bar_w),
+                (bar_h / 3).max(1),
+                [255, 255, 255, 65],
+            );
+        }
+    }
+    stroke_rect_blend(rgba, w, h, ux, uy, bar_w, bar_h, [203, 213, 225, 165]);
+}
+
 fn draw_text(
     rgba: &mut [u8],
     w: usize,

@@ -2,13 +2,18 @@ use crate::ast::*;
 use crate::ir::*;
 use crate::lexer::Span;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use vsdbox_abi::{mem_layout, Diagnostic, GeomPartReport, InputFrame, Vec3};
+use vsdbox_geom::rig::{CharacterRig, CharacterRigConfig};
 use vsdbox_geom::{parse_hex_color, Aabb, GeomMesh, Material, SurfacePattern};
 
 pub struct CheckedProgram {
     pub program: Program,
     pub world: WorldConfig,
     pub parts: HashMap<String, GeomMesh>,
+    pub rigs: HashMap<String, CharacterRig>,
+    pub asset_deps: Vec<PathBuf>,
+    pub current_base_dir: Option<PathBuf>,
     pub part_aabbs: HashMap<String, Aabb>,
     pub part_order: Vec<String>,
     pub geometry_reports: Vec<GeomPartReport>,
@@ -58,6 +63,9 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         program: program.clone(),
         world: WorldConfig::default(),
         parts: HashMap::new(),
+        rigs: HashMap::new(),
+        asset_deps: Vec::new(),
+        current_base_dir: None,
         part_aabbs: HashMap::new(),
         part_order: Vec::new(),
         geometry_reports: Vec::new(),
@@ -104,6 +112,9 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
     let mut seen_world = false;
     for (idx, item) in program.items.iter().enumerate() {
         let err_start = errors.len();
+        checked.current_base_dir = program
+            .file_for_item(idx)
+            .and_then(|f| Path::new(f).parent().map(|p| p.to_path_buf()));
         match item {
             TopItem::World(w) => {
                 if seen_world {
@@ -217,7 +228,7 @@ pub fn check_program(program: Program) -> Result<CheckedProgram, Vec<Diagnostic>
         if let TopItem::Player(pl) = item {
             let err_start = errors.len();
             let entity_id = (checked.entities.len() + 1) as u32;
-            match eval_player(entity_id, pl, &checked.entity_ids, &checked.parts) {
+            match eval_player(entity_id, pl, &mut checked, &mut errors) {
                 Ok(cfg) => {
                     checked.entity_ids.insert(cfg.name.clone(), cfg.entity_id);
                     checked.player = Some(cfg);
@@ -555,7 +566,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -1464,7 +1475,7 @@ fn eval_hud_block(h: &HudDecl, checked: &mut CheckedProgram, errors: &mut Vec<Di
 fn eval_pipe_stages_env(
     stages: &[PipeCall],
     env: &ConstEnv,
-    checked: &CheckedProgram,
+    checked: &mut CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     if stages.is_empty() {
         return Err(Diagnostic::error("E_EMPTY_PART", "part has no geometry expression", None, None, None));
@@ -1479,7 +1490,7 @@ fn eval_pipe_stages_env(
 fn eval_primitive_env(
     call: &PipeCall,
     env: &ConstEnv,
-    checked: &CheckedProgram,
+    checked: &mut CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     match call.name.as_str() {
         "box" => {
@@ -1487,6 +1498,20 @@ fn eval_primitive_env(
             let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
             let d = arg_f32_env(&call.args, 2, None, call.span, env)?;
             Ok(GeomMesh::make_box(w, h, d))
+        }
+        "rounded_box" => {
+            let w = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let d = arg_f32_env(&call.args, 2, None, call.span, env)?;
+            let r = opt_arg_f32_env(&call.args, 3, Some("r"), env).unwrap_or(0.12);
+            let segs = opt_arg_f32_env(&call.args, 4, Some("segs"), env).unwrap_or(2.0) as u32;
+            Ok(GeomMesh::make_rounded_box(w, h, d, r, segs))
+        }
+        "capsule" => {
+            let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
+            let h = arg_f32_env(&call.args, 1, None, call.span, env)?;
+            let segs = opt_arg_f32_env(&call.args, 2, Some("segs"), env).unwrap_or(16.0) as u32;
+            Ok(GeomMesh::make_capsule(r, h, segs))
         }
         "cyl" => {
             let r = arg_f32_env(&call.args, 0, None, call.span, env)?;
@@ -1578,10 +1603,44 @@ fn eval_primitive_env(
             let segs = opt_arg_f32_env(&call.args, 5, Some("segs"), env).unwrap_or(24.0) as u32;
             Ok(GeomMesh::make_terrain(w, d, seed, amp, freq, segs))
         }
+        "import_glb" => {
+            let path_arg = call.args.first().ok_or_else(|| {
+                Diagnostic::error(
+                    "E_GLB_ARG",
+                    "import_glb(\"path/to/model.glb\") requires a file path string",
+                    Some(call.span.line),
+                    Some(call.span.col),
+                    None,
+                )
+            })?;
+            let raw_path = eval_const_str_env(&path_arg.value, env)?;
+            let candidate = Path::new(&raw_path);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else if let Some(base) = &checked.current_base_dir {
+                base.join(candidate)
+            } else {
+                candidate.to_path_buf()
+            };
+            let mesh = vsdbox_geom::glb::import_glb_file(&resolved).map_err(|msg| {
+                Diagnostic::error(
+                    "E_GLB_IMPORT",
+                    format!("import_glb(\"{}\"): {}", raw_path, msg),
+                    Some(call.span.line),
+                    Some(call.span.col),
+                    Some("Ensure the `.glb` path exists relative to this `.vsd` file and contains glTF 2.0 triangle meshes".to_string()),
+                )
+            })?;
+            let tracked = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            if !checked.asset_deps.contains(&tracked) {
+                checked.asset_deps.push(tracked);
+            }
+            Ok(mesh)
+        }
         other => {
             if let Some(m) = checked.parts.get(other) {
                 Ok(m.clone())
-            } else if let Some(tmpl) = checked.part_templates.get(other) {
+            } else if let Some(tmpl) = checked.part_templates.get(other).cloned() {
                 let (param_env, _) = bind_decl_params(other, &tmpl.params, &call.args, env, call.span)?;
                 eval_pipe_stages_env(&tmpl.stages, &param_env, checked)
             } else {
@@ -1590,7 +1649,7 @@ fn eval_primitive_env(
                     format!("unknown geometry primitive '{}'", other),
                     Some(call.span.line),
                     Some(call.span.col),
-                    Some("Valid primitives: box, cyl, sphere, cone, plane, torus, extrude, revolve, tube, rect, circle, capsule2d, poly, terrain".to_string()),
+                    Some("Valid primitives: box, rounded_box, capsule, cyl, sphere, cone, plane, torus, extrude, revolve, tube, rect, circle, capsule2d, poly, terrain, import_glb".to_string()),
                 ))
             }
         }
@@ -1600,7 +1659,7 @@ fn eval_primitive_env(
 fn eval_mesh_expr_env(
     expr: &Expr,
     env: &ConstEnv,
-    checked: &CheckedProgram,
+    checked: &mut CheckedProgram,
 ) -> Result<GeomMesh, Diagnostic> {
     match expr {
         Expr::Pipe { stages, .. } => eval_pipe_stages_env(stages, env, checked),
@@ -1616,7 +1675,7 @@ fn eval_mesh_expr_env(
         Expr::Ident(name, span) => {
             if let Some(m) = checked.parts.get(name) {
                 Ok(m.clone())
-            } else if let Some(tmpl) = checked.part_templates.get(name) {
+            } else if let Some(tmpl) = checked.part_templates.get(name).cloned() {
                 let (param_env, _) = bind_decl_params(name, &tmpl.params, &[], env, *span)?;
                 eval_pipe_stages_env(&tmpl.stages, &param_env, checked)
             } else {
@@ -1631,7 +1690,7 @@ fn eval_mesh_expr_env(
         }
         other => Err(Diagnostic::error(
             "E_BAD_GEOM_ARG",
-            "expected a geometry expression (box/cyl/sphere/cone/torus/extrude/revolve/tube/rect/circle/capsule2d/poly/terrain/part)",
+            "expected a geometry expression (box/rounded_box/capsule/cyl/sphere/cone/torus/extrude/revolve/tube/rect/circle/capsule2d/poly/terrain/import_glb/part)",
             Some(other.span().line),
             Some(other.span().col),
             None,
@@ -1643,7 +1702,7 @@ fn apply_pipe_op_env(
     mesh: &mut GeomMesh,
     op: &PipeCall,
     env: &ConstEnv,
-    checked: &CheckedProgram,
+    checked: &mut CheckedProgram,
 ) -> Result<(), Diagnostic> {
     match op.name.as_str() {
         "at" => {
@@ -1788,6 +1847,100 @@ fn apply_pipe_op_env(
     Ok(())
 }
 
+fn eval_character_rig_prop(
+    v: &PropValue,
+    env: &ConstEnv,
+    span: Span,
+    owner_name: &str,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
+) -> Result<(String, String), Diagnostic> {
+    let mut cfg = match v {
+        PropValue::Expr(Expr::Str(s, _)) | PropValue::Expr(Expr::Ident(s, _)) => {
+            CharacterRigConfig::from_style(s)
+        }
+        PropValue::Call { name, args } if name == "character" => {
+            let mut style = "adventurer".to_string();
+            for (idx, arg) in args.iter().enumerate() {
+                if arg.name.as_deref() == Some("style") || (arg.name.is_none() && idx == 0) {
+                    if let Ok(s) = eval_const_str_env(&arg.value, env) {
+                        style = s;
+                    } else if let Expr::Ident(id, _) = &arg.value {
+                        style = id.clone();
+                    }
+                }
+            }
+            let mut cfg = CharacterRigConfig::from_style(&style);
+            for arg in args {
+                let Some(k) = arg.name.as_deref() else { continue };
+                match k {
+                    "style" => {}
+                    "primary" | "secondary" | "accent" => {
+                        let s = eval_const_str_env(&arg.value, env)?;
+                        let rgb = parse_hex_color(&s).map_err(|msg| {
+                            Diagnostic::error(
+                                "E_BAD_COLOR",
+                                format!("invalid rig {} color '{}': {}", k, s, msg),
+                                Some(arg.span.line),
+                                Some(arg.span.col),
+                                None,
+                            )
+                        })?;
+                        match k {
+                            "primary" => cfg.primary = rgb,
+                            "secondary" => cfg.secondary = rgb,
+                            "accent" => cfg.accent = rgb,
+                            _ => {}
+                        }
+                    }
+                    "weapon" => {
+                        cfg.weapon = match &arg.value {
+                            Expr::Ident(id, _) => id.clone(),
+                            _ => eval_const_str_env(&arg.value, env)?,
+                        };
+                    }
+                    "pack" => {
+                        cfg.pack = match &arg.value {
+                            Expr::Ident(id, _) => id.clone(),
+                            _ => eval_const_str_env(&arg.value, env)?,
+                        };
+                    }
+                    "scale" => {
+                        cfg.scale = eval_const_f32_env(&arg.value, env)?.clamp(0.35, 3.0);
+                    }
+                    other => {
+                        return Err(Diagnostic::error(
+                            "E_RIG_PROP",
+                            format!("unknown character rig option '{}'", other),
+                            Some(arg.span.line),
+                            Some(arg.span.col),
+                            Some("Valid character() options: style, primary, secondary, accent, weapon, pack, scale".to_string()),
+                        ));
+                    }
+                }
+            }
+            cfg
+        }
+        _ => {
+            return Err(Diagnostic::error(
+                "E_BAD_RIG",
+                "rig must be `character(style, primary=..., secondary=..., accent=..., weapon=..., pack=..., scale=...)` or a style name",
+                Some(span.line),
+                Some(span.col),
+                Some("Valid styles: adventurer, tactical, cyber, knight, mech, stylized_2d".to_string()),
+            ));
+        }
+    };
+    cfg.scale = cfg.scale.clamp(0.35, 3.0);
+
+    let rig = CharacterRig::build(&cfg);
+    let rig_name = format!("__rig_{}", owner_name);
+    let combined = rig.to_combined_mesh();
+    checked.rigs.insert(rig_name.clone(), rig);
+    register_concrete_part(&rig_name, span, combined, checked, errors);
+    Ok((rig_name.clone(), rig_name))
+}
+
 fn eval_prefab_with_env(
     id: u32,
     concrete_name: &str,
@@ -1797,6 +1950,7 @@ fn eval_prefab_with_env(
     errors: &mut Vec<Diagnostic>,
 ) -> Result<PrefabConfig, Diagnostic> {
     let mut part_name = String::new();
+    let mut rig_name: Option<String> = None;
     let mut body = BodyKind::Static;
     let mut collider = ColliderKind::Auto;
     let mut trigger = false;
@@ -1840,6 +1994,14 @@ fn eval_prefab_with_env(
                     ));
                 }
             },
+            "rig" => {
+                let (rname, pname) =
+                    eval_character_rig_prop(v, env, *span, concrete_name, checked, errors)?;
+                rig_name = Some(rname);
+                if part_name.is_empty() {
+                    part_name = pname;
+                }
+            }
             "body" => match v {
                 PropValue::Expr(Expr::Ident(s, _)) if s == "static" => body = BodyKind::Static,
                 PropValue::Expr(Expr::Ident(s, _)) if s == "kinematic" => body = BodyKind::Kinematic,
@@ -2030,7 +2192,7 @@ fn eval_prefab_with_env(
     if part_name.is_empty() {
         return Err(Diagnostic::error(
             "E_PREFAB_NO_MESH",
-            format!("prefab '{}' is missing required `mesh:` property", pf.name),
+            format!("prefab '{}' is missing required `mesh:` or `rig:` property", pf.name),
             Some(pf.span.line),
             Some(pf.span.col),
             None,
@@ -2041,6 +2203,7 @@ fn eval_prefab_with_env(
         id,
         name: concrete_name.to_string(),
         part_name,
+        rig_name,
         body,
         collider,
         trigger,
@@ -2058,9 +2221,10 @@ fn eval_prefab_with_env(
 fn eval_player(
     entity_id: u32,
     pl: &PlayerDecl,
-    entity_ids: &HashMap<String, u32>,
-    parts: &HashMap<String, GeomMesh>,
+    checked: &mut CheckedProgram,
+    errors: &mut Vec<Diagnostic>,
 ) -> Result<PlayerConfig, Diagnostic> {
+    let empty_env: ConstEnv = HashMap::new();
     let mut mode = PlayerMode::Fps;
     let mut spawn = Vec3::new(0.0, 1.1, 0.0);
     let mut speed = 7.0;
@@ -2068,6 +2232,7 @@ fn eval_player(
     let mut height = 1.8;
     let mut radius = 0.35;
     let mut mesh_part: Option<String> = None;
+    let mut rig_name: Option<String> = None;
 
     for (k, v, span) in &pl.props {
         match k.as_str() {
@@ -2087,7 +2252,7 @@ fn eval_player(
                         .ok_or_else(|| {
                             Diagnostic::error("E_PLAYER_VEHICLE", "vehicle() requires target=<entity>", Some(span.line), Some(span.col), None)
                         })?;
-                    let Some(&tid) = entity_ids.get(&target_name) else {
+                    let Some(&tid) = checked.entity_ids.get(&target_name) else {
                         return Err(Diagnostic::error(
                             "E_UNKNOWN_ENTITY",
                             format!("player vehicle target '{}' does not exist", target_name),
@@ -2104,7 +2269,7 @@ fn eval_player(
             },
             "mesh" => {
                 if let PropValue::Expr(Expr::Ident(n, _)) = v {
-                    if !parts.contains_key(n) {
+                    if !checked.parts.contains_key(n) {
                         return Err(Diagnostic::error(
                             "E_UNKNOWN_PART",
                             format!("player '{}' references unknown part '{}'", pl.name, n),
@@ -2114,6 +2279,20 @@ fn eval_player(
                         ));
                     }
                     mesh_part = Some(n.clone());
+                }
+            }
+            "rig" => {
+                let (rname, pname) = eval_character_rig_prop(
+                    v,
+                    &empty_env,
+                    *span,
+                    &format!("player_{}", pl.name),
+                    checked,
+                    errors,
+                )?;
+                rig_name = Some(rname);
+                if mesh_part.is_none() {
+                    mesh_part = Some(pname);
                 }
             }
             "spawn" => {
@@ -2160,6 +2339,7 @@ fn eval_player(
         height,
         radius,
         mesh_part,
+        rig_name,
     })
 }
 
@@ -2981,8 +3161,8 @@ fn check_expr(
                 "explode" => Ok(TypeExpr::I32),
                 "count_in_radius" => Ok(TypeExpr::I32),
                 "find_in_radius" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
-                "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" => Ok(TypeExpr::Unit),
-                "has_tag" => Ok(TypeExpr::Bool),
+                "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "play_anim" | "set_healthbar" | "move_towards" | "steer_avoid" => Ok(TypeExpr::Unit),
+                "has_tag" | "has_los" => Ok(TypeExpr::Bool),
                 "f32" => {
                     if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {
                         return Err(Diagnostic::error("E_CAST_TYPE", "f32(x) expects i32 or f32", Some(span.line), Some(span.col), None));

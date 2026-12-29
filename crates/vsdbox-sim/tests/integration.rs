@@ -1228,3 +1228,224 @@ scenario drop_gem {
     assert_eq!(clip_snaps.len(), 6); // ticks 0, 6, 12, 18, 24, 30
 }
 
+#[test]
+fn import_glb_end_to_end_compiles_verifies_and_packages() {
+    let dir = std::env::temp_dir().join(format!("vsdbox_glb_import_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // Export a valid multi-material GLB mesh to disk
+    let mut prop = vsdbox_geom::GeomMesh::make_capsule(0.35, 1.2, 14);
+    prop.apply_material(vsdbox_geom::Material {
+        color: [0.15, 0.78, 0.92],
+        metallic: 0.7,
+        roughness: 0.25,
+        ..Default::default()
+    });
+    let glb_bytes = vsdbox_geom::export_scene_glb(&[("statue", &prop)]);
+    let glb_path = dir.join("statue.glb");
+    std::fs::write(&glb_path, &glb_bytes).expect("write glb");
+
+    let vsd_path = dir.join("main.vsd");
+    let vsd_src = r##"
+world {
+    title: "GLB Import Test"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "day"
+    seed: 5
+    fuel_per_tick: 50000
+}
+
+part floor_m = rounded_box(16.0, 1.0, 16.0, 0.12, 2) | mat("#3a4b5c")
+part imported_statue = import_glb("statue.glb") | scale(1.1)
+
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab statue_p { mesh: imported_statue, body: dynamic(mass=5.0), collider: capsule }
+
+entity floor: floor_p at (0.0, -0.5, 0.0)
+entity statue: statue_p at (0.0, 2.0, 0.0)
+
+scenario settle {
+    seed: 5
+    ticks: 60
+    inputs: []
+    expect: [ within 60 => pos(statue).y > 0.2 && pos(statue).y < 1.2 ]
+}
+"##;
+    std::fs::write(&vsd_path, vsd_src).expect("write vsd");
+
+    let (game, deps) = vsdbox_dsl::compile_file_with_deps(&vsd_path).expect("compile_file_with_deps");
+    assert!(
+        deps.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("statue.glb")),
+        "expected statue.glb to be tracked in hot-reload deps: {:?}",
+        deps
+    );
+    let statue_part = game.parts.get("imported_statue").expect("imported_statue part");
+    assert!(statue_part.triangles.len() >= 100);
+    assert!(statue_part.is_watertight());
+
+    let rep = verify_game(&game, 0);
+    assert_eq!(rep.verdict, "PASS", "verify failed: {:?}", rep);
+
+    // Pack and unpack .vsdpkg to prove imported GLB geometry is self-contained inside the package
+    let (_pack_manifest, pkg_bytes) =
+        vsdbox_dsl::pkg::pack_vsdpkg(&game, true, std::collections::BTreeMap::new()).expect("pack");
+    let (_manifest, unpacked, _scene_glb) =
+        vsdbox_dsl::pkg::unpack_vsdpkg(&pkg_bytes).expect("unpack");
+    let rep2 = verify_game(&unpacked, 0);
+    assert_eq!(rep2.verdict, "PASS");
+    assert_eq!(rep.scenarios[0].state_hash, rep2.scenarios[0].state_hash);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn articulated_rig_play_anim_and_healthbar_are_visual_only() {
+    let base_src = r##"
+world {
+    title: "Rig & Healthbar Determinism"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "day"
+    seed: 9
+    fuel_per_tick: 50000
+}
+
+part floor_m = box(20.0, 1.0, 20.0) | mat("#334455")
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab knight_p {
+    rig: character("knight", primary="#c0c8d4", secondary="#2a2f3a", accent="#ff6b35", weapon="sword", pack="cape")
+    body: dynamic(mass=70.0)
+    collider: capsule
+}
+
+entity floor: floor_p at (0.0, -0.5, 0.0)
+entity npc: knight_p at (0.0, 1.2, 0.0)
+
+state {
+    @hud ticks: i32 = 0
+}
+
+on_tick(dt) {
+    state.ticks = state.ticks + 1
+    move_towards(npc, (4.0, 1.2, -3.0), 3.0)
+    __VIS_HOOK__
+}
+
+scenario walk {
+    seed: 9
+    ticks: 40
+    inputs: []
+    expect: [ within 40 => pos(npc).x > 0.8 ]
+}
+"##;
+
+    let src_plain = base_src.replace("__VIS_HOOK__", "");
+    let src_vis = base_src.replace(
+        "__VIS_HOOK__",
+        "if state.ticks == 10 { play_anim(npc, \"slash\")\n set_healthbar(npc, 65.0, 100.0, \"#22c55e\") }",
+    );
+
+    let g_plain = vsdbox_dsl::compile_source(&src_plain, Some("rig_plain.vsd")).expect("compile plain");
+    let g_vis = vsdbox_dsl::compile_source(&src_vis, Some("rig_vis.vsd")).expect("compile vis");
+    assert!(!g_vis.rigs.is_empty(), "expected CharacterRig to be registered in CompiledGame.rigs");
+
+    let r_plain = verify_game(&g_plain, 0);
+    let r_vis = verify_game(&g_vis, 0);
+    assert_eq!(r_plain.verdict, "PASS");
+    assert_eq!(r_vis.verdict, "PASS");
+    assert_eq!(
+        r_plain.scenarios[0].state_hash, r_vis.scenarios[0].state_hash,
+        "play_anim and set_healthbar must never alter physics or state_hash"
+    );
+
+    let mut sess = vsdbox_sim::LiveSession::new(&g_vis, 9).expect("session");
+    for _ in 0..14 {
+        sess.step(&vsdbox_abi::InputFrame::default()).expect("step");
+    }
+    let snap = sess.snapshot();
+    let npc_snap = snap
+        .entities
+        .iter()
+        .find(|e| e.rig_name.is_some())
+        .expect("rigged npc snapshot");
+    assert_eq!(
+        npc_snap.active_anim.as_ref().map(|(k, _)| k.as_str()),
+        Some("slash")
+    );
+    assert_eq!(snap.healthbars.len(), 1);
+    assert!((snap.healthbars[0].cur - 65.0).abs() < 1e-3);
+}
+
+#[test]
+fn deterministic_npc_ai_has_los_move_towards_and_steer_avoid() {
+    let src = r##"
+world {
+    title: "NPC AI Verification"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-25..25, -10..25, -25..25]
+    sky: "studio"
+    seed: 21
+    fuel_per_tick: 50000
+}
+
+part floor_m = box(30.0, 1.0, 30.0) | mat("#334155")
+part pillar_m = box(2.4, 3.0, 2.4) | mat("#94a3b8")
+
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab pillar_p { mesh: pillar_m, body: static, collider: box }
+prefab bot_p {
+    rig: character("cyber", primary="#38bdf8", secondary="#0f172a", accent="#f43f5e", weapon="rifle")
+    body: dynamic(mass=65.0)
+    collider: capsule
+}
+
+entity floor: floor_p at (0.0, -0.5, 0.0)
+// Solid pillar directly between bot_a (0, 1.2, 6) and goal (0, 1.2, -6)
+entity center_pillar: pillar_p at (0.0, 1.5, 0.0)
+entity bot_a: bot_p at (0.0, 1.2, 6.0)
+entity bot_b: bot_p at (6.0, 1.2, 6.0)
+
+state {
+    @hud los_blocked: bool = true
+    @hud los_clear: bool = false
+}
+
+on_init {
+    state.los_blocked = has_los((0.0, 1.2, 6.0), (0.0, 1.2, -6.0))
+    state.los_clear = has_los((6.0, 1.2, 6.0), (6.0, 1.2, -6.0))
+}
+
+on_tick(dt) {
+    // bot_a must steer around the central pillar to reach z = -6
+    steer_avoid(bot_a, (0.0, 1.2, -6.0), 4.5, 2.6)
+    // bot_b has clear path and moves directly
+    move_towards(bot_b, (6.0, 1.2, -6.0), 4.5)
+}
+
+scenario ai_navigation {
+    seed: 21
+    ticks: 240
+    inputs: []
+    expect: [
+        always => !state.los_blocked && state.los_clear,
+        within 240 => pos(bot_a).z < -4.2 && pos(bot_b).z < -5.2
+    ]
+}
+"##;
+
+    let game = vsdbox_dsl::compile_source(src, Some("npc_ai.vsd")).expect("compile npc_ai");
+    let r1 = verify_game(&game, 0);
+    let r2 = verify_game(&game, 0);
+    assert_eq!(r1.verdict, "PASS", "NPC AI scenario failed: {:?}", r1);
+    assert_eq!(
+        r1.scenarios[0].state_hash, r2.scenarios[0].state_hash,
+        "NPC AI steering must be bit-identical across runs"
+    );
+}
+
+

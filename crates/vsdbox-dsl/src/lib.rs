@@ -16,7 +16,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use vsdbox_abi::Diagnostic;
 
-fn compile_program(program: Program, default_file: Option<&str>) -> Result<CompiledGame, Vec<Diagnostic>> {
+fn compile_program(
+    program: Program,
+    default_file: Option<&str>,
+) -> Result<(CompiledGame, Vec<PathBuf>), Vec<Diagnostic>> {
     let attach_file = |mut d: Diagnostic| {
         if d.file.is_none() {
             d.file = default_file.map(|s| s.to_string());
@@ -27,29 +30,34 @@ fn compile_program(program: Program, default_file: Option<&str>) -> Result<Compi
     let mut checked = check_program(program)
         .map_err(|ds| ds.into_iter().map(attach_file).collect::<Vec<_>>())?;
     let wasm = compile_to_wasm(&mut checked).map_err(|d| vec![attach_file(d)])?;
+    let asset_deps = checked.asset_deps;
 
-    Ok(CompiledGame {
-        world: checked.world,
-        parts: checked.parts,
-        part_aabbs: checked.part_aabbs,
-        part_order: checked.part_order,
-        geometry_reports: checked.geometry_reports,
-        spatial_warnings: checked.spatial_warnings,
-        prefabs: checked.prefabs,
-        entities: checked.entities,
-        groups: checked.groups,
-        hud_widgets: checked.hud_widgets,
-        joints: checked.joints,
-        player: checked.player,
-        cameras: checked.cameras,
-        lights: checked.lights,
-        state_slots: checked.state_slots,
-        strings: checked.strings,
-        contracts: checked.contracts,
-        scenarios: checked.scenarios,
-        fuzzes: checked.fuzzes,
-        wasm,
-    })
+    Ok((
+        CompiledGame {
+            world: checked.world,
+            parts: checked.parts,
+            rigs: checked.rigs,
+            part_aabbs: checked.part_aabbs,
+            part_order: checked.part_order,
+            geometry_reports: checked.geometry_reports,
+            spatial_warnings: checked.spatial_warnings,
+            prefabs: checked.prefabs,
+            entities: checked.entities,
+            groups: checked.groups,
+            hud_widgets: checked.hud_widgets,
+            joints: checked.joints,
+            player: checked.player,
+            cameras: checked.cameras,
+            lights: checked.lights,
+            state_slots: checked.state_slots,
+            strings: checked.strings,
+            contracts: checked.contracts,
+            scenarios: checked.scenarios,
+            fuzzes: checked.fuzzes,
+            wasm,
+        },
+        asset_deps,
+    ))
 }
 
 /// Compile a single in-memory `.vsd` source string through Layer 1.
@@ -81,7 +89,7 @@ pub fn compile_source(src: &str, filename: Option<&str>) -> Result<CompiledGame,
         }
     }
 
-    compile_program(program, filename)
+    compile_program(program, filename).map(|(g, _)| g)
 }
 
 /// Compile a `.vsd` entry file on disk, recursively resolving all `import "..."` modules.
@@ -91,7 +99,7 @@ pub fn compile_file(path: &Path) -> Result<CompiledGame, Vec<Diagnostic>> {
 }
 
 /// Compile a `.vsd` entry file on disk, returning both the compiled game and the ordered list
-/// of all files loaded (root + all transitive `import`s) for hot-reload / dependency tracking.
+/// of all files loaded (root + all transitive `import`s + imported `.glb` assets) for hot-reload.
 pub fn compile_file_with_deps(path: &Path) -> Result<(CompiledGame, Vec<PathBuf>), Vec<Diagnostic>> {
     let mut merged_items = Vec::new();
     let mut merged_item_files = Vec::new();
@@ -110,13 +118,18 @@ pub fn compile_file_with_deps(path: &Path) -> Result<(CompiledGame, Vec<PathBuf>
     )?;
 
     let root_label = path.display().to_string();
-    let game = compile_program(
+    let (game, asset_deps) = compile_program(
         Program {
             items: merged_items,
             item_files: merged_item_files,
         },
         Some(&root_label),
     )?;
+    for dep in asset_deps {
+        if !dep_order.contains(&dep) {
+            dep_order.push(dep);
+        }
+    }
     Ok((game, dep_order))
 }
 

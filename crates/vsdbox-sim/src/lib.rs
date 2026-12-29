@@ -18,11 +18,28 @@ pub struct EntitySnapshot {
     pub entity_id: u32,
     pub prefab_id: Option<u32>,
     pub part_name: Option<String>,
+    pub rig_name: Option<String>,
     pub position: [f32; 3],
     /// Quaternion in `[x, y, z, w]` order.
     pub rotation: [f32; 4],
+    pub velocity: [f32; 3],
+    pub is_grounded: bool,
+    pub active_anim: Option<(String, f32)>,
+    /// Visual facing yaw in radians (character `-Z` forward rotated around `+Y`).
+    pub facing_yaw: Option<f32>,
     pub is_trigger: bool,
     pub is_player: bool,
+}
+
+/// Purely visual floating 3D healthbar above an entity (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct HealthbarSnapshot {
+    pub entity_id: u32,
+    pub position: [f32; 3],
+    pub y_offset: f32,
+    pub cur: f32,
+    pub max: f32,
+    pub color: [f32; 3],
 }
 
 /// Purely visual transient VFX burst (never affects physics or `state_hash`).
@@ -77,6 +94,7 @@ pub struct SceneSnapshot {
     pub vfx: Vec<VfxEvent>,
     pub floating_texts: Vec<FloatingTextEvent>,
     pub trails: Vec<EntityTrail>,
+    pub healthbars: Vec<HealthbarSnapshot>,
 }
 
 /// Deterministic xorshift64* PRNG (identical across all platforms).
@@ -118,6 +136,7 @@ struct SimEntityMeta {
     collider_handle: ColliderHandle,
     prefab_id: Option<u32>,
     part_name: Option<String>,
+    rig_name: Option<String>,
     trail_color: Option<[f32; 3]>,
     is_trigger: bool,
     is_dynamic: bool,
@@ -131,6 +150,7 @@ struct SimEntityMeta {
 struct DecorativeEntityMeta {
     prefab_id: u32,
     part_name: String,
+    rig_name: Option<String>,
     trail_color: Option<[f32; 3]>,
     position: AbiVec3,
     rotation_deg: AbiVec3,
@@ -168,6 +188,9 @@ pub struct RapierHostWorld {
     pending_hitstop_ms: f32,
     pending_sfx: Vec<SfxEvent>,
     entity_trails: BTreeMap<u32, ([f32; 3], Vec<[f32; 3]>)>,
+    active_anims: HashMap<u32, (String, f32)>,
+    healthbars: BTreeMap<u32, (f32, f32, [f32; 3])>,
+    visual_facing: HashMap<u32, f32>,
     rng: DetRng,
 }
 
@@ -221,6 +244,9 @@ impl RapierHostWorld {
             pending_hitstop_ms: 0.0,
             pending_sfx: Vec::new(),
             entity_trails: BTreeMap::new(),
+            active_anims: HashMap::new(),
+            healthbars: BTreeMap::new(),
+            visual_facing: HashMap::new(),
             rng: DetRng::new(seed),
         };
 
@@ -276,6 +302,7 @@ impl RapierHostWorld {
                         collider_handle: ch,
                         prefab_id: None,
                         part_name: pl.mesh_part.clone(),
+                        rig_name: pl.rig_name.clone(),
                         trail_color: None,
                         is_trigger: false,
                         is_dynamic: true,
@@ -316,6 +343,9 @@ impl RapierHostWorld {
                     pose.rotation.z,
                     pose.rotation.w,
                 ];
+                let lv = rb.linvel();
+                let vel = [lv.x, lv.y, lv.z];
+                let is_grounded = lv.y.abs() < 0.45;
                 if player_eid == Some(eid) {
                     player_pose = Some((pos, rot));
                 }
@@ -323,8 +353,13 @@ impl RapierHostWorld {
                     entity_id: eid,
                     prefab_id: meta.prefab_id,
                     part_name: meta.part_name.clone(),
+                    rig_name: meta.rig_name.clone(),
                     position: pos,
                     rotation: rot,
+                    velocity: vel,
+                    is_grounded,
+                    active_anim: self.active_anims.get(&eid).cloned(),
+                    facing_yaw: self.visual_facing.get(&eid).copied(),
                     is_trigger: meta.is_trigger,
                     is_player: meta.is_player,
                 });
@@ -341,8 +376,13 @@ impl RapierHostWorld {
                 entity_id: eid,
                 prefab_id: Some(dec.prefab_id),
                 part_name: Some(dec.part_name.clone()),
+                rig_name: dec.rig_name.clone(),
                 position: dec.position.to_array(),
                 rotation: [rot.x, rot.y, rot.z, rot.w],
+                velocity: [0.0, 0.0, 0.0],
+                is_grounded: true,
+                active_anim: self.active_anims.get(&eid).cloned(),
+                facing_yaw: self.visual_facing.get(&eid).copied(),
                 is_trigger: false,
                 is_player: false,
             });
@@ -359,6 +399,39 @@ impl RapierHostWorld {
                 points: pts.clone(),
             })
             .collect()
+    }
+
+    fn snapshot_healthbars(&self) -> Vec<HealthbarSnapshot> {
+        let mut out = Vec::with_capacity(self.healthbars.len());
+        for (&eid, &(cur, max, color)) in &self.healthbars {
+            if max <= 0.0 {
+                continue;
+            }
+            let (pos, part_name) = if let Some(meta) = self.entities.get(&eid) {
+                let Some(rb) = self.rigid_body_set.get(meta.body_handle) else {
+                    continue;
+                };
+                let t = rb.translation();
+                ([t.x, t.y, t.z], meta.part_name.as_deref())
+            } else if let Some(dec) = self.decorative_entities.get(&eid) {
+                (dec.position.to_array(), Some(dec.part_name.as_str()))
+            } else {
+                continue;
+            };
+            let y_offset = part_name
+                .and_then(|pn| self.game.part_aabbs.get(pn))
+                .map(|bb| bb.max[1].max(0.8) + 0.42)
+                .unwrap_or(1.35);
+            out.push(HealthbarSnapshot {
+                entity_id: eid,
+                position: pos,
+                y_offset,
+                cur,
+                max,
+                color,
+            });
+        }
+        out
     }
 
     fn spawn_with_id(
@@ -386,6 +459,7 @@ impl RapierHostWorld {
                 DecorativeEntityMeta {
                     prefab_id,
                     part_name: prefab.part_name.clone(),
+                    rig_name: prefab.rig_name.clone(),
                     trail_color: prefab.trail_color,
                     position: pos,
                     rotation_deg: rot_deg,
@@ -427,6 +501,9 @@ impl RapierHostWorld {
                                 | LockedAxes::ROTATION_LOCKED_X
                                 | LockedAxes::ROTATION_LOCKED_Y,
                         );
+                    } else if prefab.rig_name.is_some() {
+                        // Keep dynamic humanoid/character rigs upright during locomotion
+                        b = b.lock_rotations();
                     }
                     (b, true)
                 }
@@ -455,6 +532,7 @@ impl RapierHostWorld {
                 collider_handle: ch,
                 prefab_id: Some(prefab_id),
                 part_name: Some(prefab.part_name.clone()),
+                rig_name: prefab.rig_name.clone(),
                 trail_color: prefab.trail_color,
                 is_trigger: prefab.trigger,
                 is_dynamic,
@@ -679,6 +757,9 @@ impl RapierHostWorld {
     fn despawn_now(&mut self, eid: u32) {
         self.decorative_entities.remove(&eid);
         self.entity_trails.remove(&eid);
+        self.active_anims.remove(&eid);
+        self.healthbars.remove(&eid);
+        self.visual_facing.remove(&eid);
         if let Some(meta) = self.entities.remove(&eid) {
             self.collider_to_entity.remove(&meta.collider_handle);
             self.rigid_body_set.remove(
@@ -712,6 +793,25 @@ impl RapierHostWorld {
             ft.age_secs += dt;
         }
         self.active_floating_texts.retain(|ft| ft.age_secs < 1.15);
+
+        for (_, age) in self.active_anims.values_mut() {
+            *age += dt;
+        }
+        self.active_anims.retain(|_, (_, age)| *age < 0.90);
+
+        // Update purely visual facing yaw for rigged characters moving horizontally
+        for (&eid, meta) in &self.entities {
+            if meta.rig_name.is_some() {
+                if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
+                    let v = rb.linvel();
+                    let speed_sq = v.x * v.x + v.z * v.z;
+                    if speed_sq > 0.09 {
+                        let target_yaw = (-v.x).atan2(-v.z);
+                        self.visual_facing.insert(eid, target_yaw);
+                    }
+                }
+            }
+        }
 
         // Record purely visual trail breadcrumbs for entities whose prefab defines `trail: "#rrggbb"`
         for (&eid, meta) in &self.entities {
@@ -1350,9 +1450,254 @@ impl HostWorld for RapierHostWorld {
         };
         self.push_sfx(&kind, p, v);
     }
+
+    fn play_anim(&mut self, entity_id: u32, anim_str_id: i32) {
+        let anim = self.game.string_by_id(anim_str_id).to_string();
+        if anim.is_empty() {
+            return;
+        }
+        self.active_anims.insert(entity_id, (anim, 0.0));
+    }
+
+    fn set_healthbar(&mut self, entity_id: u32, cur: f32, max: f32, color_str_id: i32) {
+        if !cur.is_finite() || !max.is_finite() || max <= 0.0 {
+            self.healthbars.remove(&entity_id);
+            return;
+        }
+        let color_str = self.game.string_by_id(color_str_id);
+        let ratio = (cur / max).clamp(0.0, 1.0);
+        let rgb = if color_str.is_empty() {
+            if ratio > 0.5 {
+                [0.24, 0.90, 0.42]
+            } else if ratio > 0.25 {
+                [0.98, 0.78, 0.20]
+            } else {
+                [0.96, 0.25, 0.28]
+            }
+        } else {
+            vsdbox_geom::parse_hex_color(color_str).unwrap_or([0.24, 0.90, 0.42])
+        };
+        self.healthbars.insert(entity_id, (cur.max(0.0), max, rgb));
+    }
+
+    fn has_los(&self, from: AbiVec3, to: AbiVec3) -> bool {
+        let a = to_rapier_vec(from);
+        let b = to_rapier_vec(to);
+        let delta = b - a;
+        let dist = delta.length();
+        if !dist.is_finite() || dist <= 0.05 {
+            return true;
+        }
+        let dir = delta / dist;
+        let ray = Ray::new(a, dir);
+        for meta in self.entities.values() {
+            if meta.is_trigger {
+                continue;
+            }
+            let Some(col) = self.collider_set.get(meta.collider_handle) else {
+                continue;
+            };
+            if col.is_sensor() {
+                continue;
+            }
+            let pos = col.position();
+            if col.shape().contains_point(pos, a) || col.shape().contains_point(pos, b) {
+                continue;
+            }
+            if col.shape().cast_ray(pos, &ray, dist, true).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn move_towards(&mut self, entity_id: u32, target: AbiVec3, speed: f32) {
+        if !speed.is_finite() || speed <= 0.0 {
+            return;
+        }
+        self.steer_entity_towards(entity_id, target, speed, 0.0);
+    }
+
+    fn steer_avoid(&mut self, entity_id: u32, target: AbiVec3, speed: f32, avoid_dist: f32) {
+        if !speed.is_finite() || speed <= 0.0 {
+            return;
+        }
+        let lookahead = if avoid_dist.is_finite() {
+            avoid_dist.clamp(0.4, 20.0)
+        } else {
+            2.2
+        };
+        self.steer_entity_towards(entity_id, target, speed, lookahead);
+    }
 }
 
 impl RapierHostWorld {
+    /// Shared deterministic steering helper for `move_towards` (`avoid_dist == 0`)
+    /// and `steer_avoid` (`avoid_dist > 0`, casts 3 obstacle-avoidance feeler rays).
+    fn steer_entity_towards(
+        &mut self,
+        entity_id: u32,
+        target: AbiVec3,
+        speed: f32,
+        avoid_dist: f32,
+    ) {
+        let dt = self.integration_parameters.dt;
+        let is_2d = self.game.world.space == WorldSpace::TwoD;
+
+        if let Some(meta) = self.entities.get(&entity_id).cloned() {
+            let Some(rb) = self.rigid_body_set.get(meta.body_handle) else {
+                return;
+            };
+            let pos = rb.translation();
+            let cur_vel = rb.linvel();
+            let mut dx = target.x - pos.x;
+            let mut dy = if is_2d {
+                target.y - pos.y
+            } else if self.gravity.y.abs() > 0.5 && meta.is_dynamic {
+                0.0
+            } else {
+                target.y - pos.y
+            };
+            let mut dz = if is_2d { 0.0 } else { target.z - pos.z };
+
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !dist.is_finite() || dist < 0.08 {
+                if let Some(rb_mut) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    if meta.is_dynamic {
+                        let vy = if self.gravity.y.abs() > 0.5 && !is_2d {
+                            cur_vel.y
+                        } else {
+                            0.0
+                        };
+                        rb_mut.set_linvel(Vector::new(0.0, vy, 0.0), true);
+                    }
+                }
+                return;
+            }
+            dx /= dist;
+            dy /= dist;
+            dz /= dist;
+
+            // Deterministic 3-feeler obstacle avoidance in XZ (3D) or XY (2D)
+            if avoid_dist > 0.05 && dist > 0.35 {
+                let feeler_len = avoid_dist.min(dist);
+                let qp = self.broad_phase.as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.rigid_body_set,
+                    &self.collider_set,
+                    QueryFilter::default()
+                        .exclude_sensors()
+                        .exclude_collider(meta.collider_handle),
+                );
+                let cast_feeler = |origin: Vector, dir: Vector| -> f32 {
+                    let ray = Ray::new(origin, dir);
+                    qp.cast_ray(&ray, feeler_len, true)
+                        .map(|(_, toi)| toi)
+                        .unwrap_or(feeler_len)
+                };
+
+                if is_2d {
+                    let check_2d = |ux: f32, uy: f32| -> f32 {
+                        let d = Vector::new(ux, uy, 0.0);
+                        let perp = Vector::new(-uy, ux, 0.0) * 0.35;
+                        cast_feeler(pos, d)
+                            .min(cast_feeler(pos + perp, d))
+                            .min(cast_feeler(pos - perp, d))
+                    };
+                    let d_center = check_2d(dx, dy);
+                    if d_center < feeler_len * 0.92 {
+                        let mut best = (dx, dy);
+                        let mut best_score = d_center;
+                        for deg in [35.0f32, -35.0, 70.0, -70.0] {
+                            let (sa, ca) = deg.to_radians().sin_cos();
+                            let cx = dx * ca - dy * sa;
+                            let cy = dx * sa + dy * ca;
+                            let score = check_2d(cx, cy) - (deg.abs() / 180.0) * 0.20;
+                            if score > best_score {
+                                best_score = score;
+                                best = (cx, cy);
+                            }
+                        }
+                        dx = best.0;
+                        dy = best.1;
+                    }
+                } else {
+                    let horiz_len = (dx * dx + dz * dz).sqrt();
+                    if horiz_len > 1e-4 {
+                        let hx = dx / horiz_len;
+                        let hz = dz / horiz_len;
+                        let check_3d = |ux: f32, uz: f32| -> f32 {
+                            let d = Vector::new(ux, 0.0, uz);
+                            // Shoulder-width feelers prevent capsule colliders from clipping corners
+                            let right = Vector::new(-uz, 0.0, ux) * 0.55;
+                            cast_feeler(pos, d)
+                                .min(cast_feeler(pos + right, d))
+                                .min(cast_feeler(pos - right, d))
+                        };
+                        let d_center = check_3d(hx, hz);
+                        if d_center < feeler_len * 0.92 {
+                            let mut best_dir = (hx, hz);
+                            let mut best_score = d_center;
+                            for deg in [34.0f32, -34.0, 64.0, -64.0, 92.0, -92.0] {
+                                let (s, c) = deg.to_radians().sin_cos();
+                                let cx = hx * c + hz * s;
+                                let cz = -hx * s + hz * c;
+                                let clearance = check_3d(cx, cz);
+                                let score = clearance - (deg.abs() / 180.0) * 0.20;
+                                if score > best_score {
+                                    best_score = score;
+                                    best_dir = (cx, cz);
+                                }
+                            }
+                            dx = best_dir.0;
+                            dz = best_dir.1;
+                        }
+                    }
+                }
+            }
+
+            let step_speed = speed.min(dist / dt.max(1e-4));
+            let vx = dx * step_speed;
+            let vz = dz * step_speed;
+            if meta.is_dynamic {
+                let vy = if !is_2d && self.gravity.y.abs() > 0.5 {
+                    cur_vel.y
+                } else {
+                    dy * step_speed
+                };
+                if let Some(rb_mut) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    rb_mut.set_linvel(Vector::new(vx, vy, vz), true);
+                }
+            } else {
+                let vy = dy * step_speed;
+                let next_pos = Vector::new(pos.x + vx * dt, pos.y + vy * dt, pos.z + vz * dt);
+                if let Some(rb_mut) = self.rigid_body_set.get_mut(meta.body_handle) {
+                    rb_mut.set_translation(next_pos, true);
+                }
+            }
+            if vx * vx + vz * vz > 0.04 {
+                self.visual_facing.insert(entity_id, (-vx).atan2(-vz));
+            }
+        } else if let Some(dec) = self.decorative_entities.get_mut(&entity_id) {
+            let mut dx = target.x - dec.position.x;
+            let mut dy = target.y - dec.position.y;
+            let mut dz = if is_2d { 0.0 } else { target.z - dec.position.z };
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > 0.05 {
+                let step = (speed * dt).min(dist);
+                dx = dx / dist * step;
+                dy = dy / dist * step;
+                dz = dz / dist * step;
+                dec.position.x += dx;
+                dec.position.y += dy;
+                dec.position.z += dz;
+                if dx * dx + dz * dz > 1e-6 {
+                    self.visual_facing.insert(entity_id, (-dx).atan2(-dz));
+                }
+            }
+        }
+    }
+
     fn push_vfx(&mut self, kind: &str, pos: AbiVec3, color: [f32; 3], scale: f32) {
         if self.active_vfx.len() >= 64 {
             self.active_vfx.remove(0);
@@ -1544,6 +1889,7 @@ impl LiveSession {
             vfx: self.vm.host().active_vfx.clone(),
             floating_texts: self.vm.host().active_floating_texts.clone(),
             trails: self.vm.host().snapshot_trails(),
+            healthbars: self.vm.host().snapshot_healthbars(),
         }
     }
 
@@ -1875,6 +2221,7 @@ fn run_simulation_episode(
                     vfx: vm.host().active_vfx.clone(),
                     floating_texts: vm.host().active_floating_texts.clone(),
                     trails: vm.host().snapshot_trails(),
+                    healthbars: vm.host().snapshot_healthbars(),
                 };
                 for cap in captures {
                     if cap.tick == cur_tick {
