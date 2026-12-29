@@ -24,6 +24,23 @@ pub struct EntitySnapshot {
     pub is_player: bool,
 }
 
+/// Purely visual transient VFX burst (never affects physics or `state_hash`).
+#[derive(Debug, Clone)]
+pub struct VfxEvent {
+    pub kind: String,
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub scale: f32,
+    pub age_secs: f32,
+}
+
+/// Purely visual camera shake request (never affects physics or `state_hash`).
+#[derive(Debug, Clone, Copy)]
+pub struct ShakeEvent {
+    pub intensity: f32,
+    pub duration: f32,
+}
+
 /// Complete immutable scene frame captured at a specific simulation tick.
 #[derive(Debug, Clone)]
 pub struct SceneSnapshot {
@@ -32,6 +49,7 @@ pub struct SceneSnapshot {
     pub entities: Vec<EntitySnapshot>,
     pub player_pose: Option<([f32; 3], [f32; 4])>,
     pub hud: BTreeMap<String, TelemetryValue>,
+    pub vfx: Vec<VfxEvent>,
 }
 
 /// Deterministic xorshift64* PRNG (identical across all platforms).
@@ -111,6 +129,9 @@ pub struct RapierHostWorld {
     next_entity_id: u32,
     wheel_drives: HashMap<u32, WheelDriveState>,
     pending_despawns: Vec<u32>,
+    active_vfx: Vec<VfxEvent>,
+    pending_vfx: Vec<VfxEvent>,
+    pending_shake: Option<ShakeEvent>,
     rng: DetRng,
 }
 
@@ -156,6 +177,9 @@ impl RapierHostWorld {
             next_entity_id: 1,
             wheel_drives: HashMap::new(),
             pending_despawns: Vec::new(),
+            active_vfx: Vec::new(),
+            pending_vfx: Vec::new(),
+            pending_shake: None,
             rng: DetRng::new(seed),
         };
 
@@ -617,6 +641,12 @@ impl RapierHostWorld {
 
     /// Advance physics by 1 fixed timestep and collect canonical collision & sensor trigger pairs.
     fn step_physics(&mut self) -> (Vec<(u32, u32, f32)>, Vec<(u32, u32)>) {
+        let dt = self.integration_parameters.dt;
+        for ev in &mut self.active_vfx {
+            ev.age_secs += dt;
+        }
+        self.active_vfx.retain(|ev| ev.age_secs < 0.65);
+
         self.apply_vehicle_suspension();
 
         let (coll_tx, coll_rx) = std::sync::mpsc::channel();
@@ -1018,6 +1048,12 @@ impl HostWorld for RapierHostWorld {
                 RigidBody::apply_impulse(rb, imp, true);
             }
         }
+        // Automatically emit cinematic explosion VFX + shockwave ring + camera shake
+        let sc = (radius * 0.65).clamp(0.6, 3.5);
+        self.push_vfx("explosion", center, [1.0, 0.50, 0.14], sc);
+        self.push_vfx("ring", center, [1.0, 0.78, 0.28], sc * 1.15);
+        self.push_vfx("smoke", center, [0.42, 0.45, 0.50], sc * 0.9);
+        self.camera_shake((radius * 0.14).clamp(0.14, 0.65), 0.28);
         destroyed
     }
 
@@ -1106,6 +1142,81 @@ impl HostWorld for RapierHostWorld {
 
         best.map(|(_, eid)| eid).unwrap_or(0)
     }
+
+    fn vfx(&mut self, kind_str_id: i32, pos: AbiVec3, color_str_id: i32, scale: f32) {
+        let kind = self.game.string_by_id(kind_str_id).to_string();
+        let color_str = if color_str_id > 0 {
+            self.game.string_by_id(color_str_id)
+        } else {
+            ""
+        };
+        let color = parse_vfx_color(color_str).unwrap_or_else(|| default_vfx_color(&kind));
+        let sc = if scale.is_finite() {
+            scale.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        self.push_vfx(&kind, pos, color, sc);
+    }
+
+    fn camera_shake(&mut self, intensity: f32, duration: f32) {
+        if !intensity.is_finite() || !duration.is_finite() || intensity <= 0.0 || duration <= 0.0 {
+            return;
+        }
+        let intensity = intensity.clamp(0.01, 3.0);
+        let duration = duration.clamp(0.05, 2.5);
+        match &mut self.pending_shake {
+            Some(prev) => {
+                prev.intensity = prev.intensity.max(intensity);
+                prev.duration = prev.duration.max(duration);
+            }
+            None => {
+                self.pending_shake = Some(ShakeEvent { intensity, duration });
+            }
+        }
+    }
+}
+
+impl RapierHostWorld {
+    fn push_vfx(&mut self, kind: &str, pos: AbiVec3, color: [f32; 3], scale: f32) {
+        if self.active_vfx.len() >= 64 {
+            self.active_vfx.remove(0);
+        }
+        let ev = VfxEvent {
+            kind: kind.to_string(),
+            position: pos.to_array(),
+            color,
+            scale,
+            age_secs: 0.0,
+        };
+        self.active_vfx.push(ev.clone());
+        if self.pending_vfx.len() < 64 {
+            self.pending_vfx.push(ev);
+        }
+    }
+}
+
+fn default_vfx_color(kind: &str) -> [f32; 3] {
+    match kind {
+        "explosion" => [1.0, 0.50, 0.14],
+        "sparks" => [1.0, 0.80, 0.22],
+        "smoke" => [0.55, 0.58, 0.64],
+        "dust" => [0.78, 0.74, 0.66],
+        "ring" => [0.22, 0.85, 0.98],
+        "hit" => [0.30, 0.90, 1.0],
+        _ => [1.0, 0.75, 0.30],
+    }
+}
+
+fn parse_vfx_color(s: &str) -> Option<[f32; 3]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+    Some([r, g, b])
 }
 
 fn build_collider(
@@ -1118,7 +1229,15 @@ fn build_collider(
     let hz = he[2].max(0.02);
     let c = mesh.aabb().center();
     let offset = Vector::new(c[0], c[1], c[2]);
-    match prefab.collider {
+    let effective_kind = match prefab.collider {
+        ColliderKind::Auto
+            if matches!(prefab.body, BodyKind::Static) && mesh.triangles.len() > 64 =>
+        {
+            ColliderKind::Trimesh
+        }
+        other => other,
+    };
+    match effective_kind {
         ColliderKind::Sphere => ColliderBuilder::ball(hx.max(hy).max(hz)).translation(offset),
         ColliderKind::Capsule => {
             ColliderBuilder::capsule_y((hy - hx).max(0.05), hx.max(hz)).translation(offset)
@@ -1237,7 +1356,16 @@ impl LiveSession {
             entities,
             player_pose,
             hud: self.vm.read_hud(&self.game),
+            vfx: self.vm.host().active_vfx.clone(),
         }
+    }
+
+    /// Drain newly emitted VFX bursts and camera shake requests since the last call (for real-time clients).
+    pub fn drain_vfx_and_shake(&mut self) -> (Vec<VfxEvent>, Option<ShakeEvent>) {
+        let host = self.vm.host_mut();
+        let vfx: Vec<VfxEvent> = host.pending_vfx.drain(..).collect();
+        let shake = host.pending_shake.take();
+        (vfx, shake)
     }
 }
 
@@ -1503,6 +1631,7 @@ fn run_simulation_episode(
                     entities,
                     player_pose,
                     hud: vm.read_hud(game),
+                    vfx: vm.host().active_vfx.clone(),
                 };
                 for cap in captures {
                     if cap.tick == cur_tick {

@@ -1,0 +1,287 @@
+// Emerald Valley Sanctuary — AAA Visuals Pack Showcase
+// Demonstrates: organic procedural terrain + auto trimesh, auto-smooth normals,
+// clearcoat lacquered materials, all 6 new PBR patterns (grass, water, sand,
+// wood, brick, marble), dynamic VFX bursts, camera shake, destructible barrels,
+// dynamic emissive lighting, and unified HUD.
+
+world {
+  title: "Emerald Valley Sanctuary"
+  gravity: (0, -9.81, 0)
+  tick_hz: 60
+  bounds: [-40..40, -12..40, -40..40]
+  sky: "sunset"
+  seed: 17
+  fuel_per_tick: 80000
+}
+
+// ============================================================================
+// 1. ORGANIC TERRAIN, LAGOON & SANDY SHORELINE
+// ============================================================================
+
+part valley_terrain = terrain(48.0, 48.0, seed=17, amp=2.1, freq=0.072, segs=24)
+  | smooth(68.0)
+  | mat("#3b7c46", roughness=0.86, pattern="grass", scale=1.1)
+
+part lagoon_water = box(28.0, 0.28, 22.0)
+  | mat("#126e8a", roughness=0.06, metallic=0.12, clearcoat=1.0, opacity=0.84, pattern="water", scale=0.85)
+
+part sand_bank = cyl(7.2, 0.65, segs=24)
+  | smooth(60.0)
+  | mat("#d8b982", roughness=0.85, pattern="sand", scale=1.2)
+
+part plaza_floor = box(11.0, 0.5, 11.0)
+  | mat("#e6dfd4", roughness=0.22, clearcoat=0.65, pattern="marble", scale=0.8)
+  | add(box(11.8, 0.32, 11.8) | at(0.0, -0.18, 0.0) | mat("#b55a3c", roughness=0.80, pattern="brick", scale=1.2))
+
+// ============================================================================
+// 2. WOODEN BRIDGE & MARBLE/BRICK SANCTUARY RUINS
+// ============================================================================
+
+part wood_bridge = box(3.4, 0.24, 11.5)
+  | mat("#8a5832", roughness=0.58, pattern="wood", scale=1.1)
+  | add(box(0.22, 0.85, 11.2) | at(-1.62, 0.42, 0.0) | mat("#6e4324", roughness=0.62, pattern="wood", scale=1.4))
+  | add(box(0.22, 0.85, 11.2) | at(1.62, 0.42, 0.0) | mat("#6e4324", roughness=0.62, pattern="wood", scale=1.4))
+
+part marble_pillar(h: f32) = cyl(0.55, h, segs=18)
+  | smooth(65.0)
+  | mat("#ede8df", roughness=0.16, clearcoat=0.85, pattern="marble", scale=0.9)
+  | add(box(1.5, 0.45, 1.5) | at(0.0, -2.48, 0.0) | mat("#d8d0c2", roughness=0.25, clearcoat=0.5, pattern="marble", scale=1.0))
+  | add(box(1.5, 0.42, 1.5) | at(0.0, 2.49, 0.0) | mat("#d8d0c2", roughness=0.25, clearcoat=0.5, pattern="marble", scale=1.0))
+
+part brick_ruin_wall(w: f32, h: f32) = box(w, h, 0.75)
+  | mat("#b25236", roughness=0.78, pattern="brick", scale=1.25)
+  | add(box(w + 0.3, 0.28, 0.95) | at(0.0, 1.74, 0.0) | mat("#dcd5c8", roughness=0.24, clearcoat=0.55, pattern="marble", scale=0.9))
+
+part temple_arch_lintel = box(8.8, 0.75, 1.55)
+  | mat("#eae3d6", roughness=0.18, clearcoat=0.8, pattern="marble", scale=0.85)
+  | add(box(7.4, 0.48, 1.25) | at(0.0, 0.60, 0.0) | mat("#b85838", roughness=0.76, pattern="brick", scale=1.1))
+
+part pine_tree = cyl(0.28, 2.2, segs=10)
+  | smooth(50.0)
+  | at(0.0, 1.1, 0.0)
+  | mat("#5e3b22", roughness=0.72, pattern="wood", scale=1.4)
+  | add(cone(1.65, 2.6, segs=14) | smooth(55.0) | at(0.0, 2.9, 0.0) | mat("#225a34", roughness=0.84, pattern="grass", scale=1.5))
+  | add(cone(1.25, 2.2, segs=14) | smooth(55.0) | at(0.0, 4.3, 0.0) | mat("#2d6f40", roughness=0.82, pattern="grass", scale=1.5))
+
+// ============================================================================
+// 3. GLOSSY CLEARCOAT EXPLORER, RELIC OBELISK & VOLATILE BARRELS
+// ============================================================================
+
+part explorer_mesh = cyl(0.42, 1.0, segs=16)
+  | smooth(70.0)
+  | mat("#0f8f7b", metallic=0.65, roughness=0.18, clearcoat=1.0)
+  | add(sphere(0.38, segs=16) | smooth(70.0) | at(0.0, 0.62, 0.0) | mat("#e8eef4", metallic=0.35, roughness=0.14, clearcoat=1.0))
+  | add(box(0.46, 0.16, 0.24) | at(0.0, 0.64, -0.28) | mat("#38e8ff", emissive=1.35, roughness=0.12))
+
+part relic_orb = sphere(0.48, segs=18)
+  | smooth(70.0)
+  | mat("#22f0ff", metallic=0.3, roughness=0.08, clearcoat=1.0, emissive=1.4)
+  | add(torus(0.72, 0.08, segs=18, tube_segs=10) | smooth(65.0) | rot(65.0, 0.0, 25.0) | mat("#ffd166", metallic=0.92, roughness=0.16, clearcoat=0.9, emissive=0.55))
+
+part volatile_barrel = cyl(0.46, 1.35, segs=16)
+  | smooth(65.0)
+  | mat("#d93829", metallic=0.45, roughness=0.22, clearcoat=0.95)
+  | add(torus(0.47, 0.05, segs=16, tube_segs=8) | at(0.0, 0.38, 0.0) | mat("#ffbe3b", metallic=0.85, roughness=0.22, emissive=0.75))
+  | add(torus(0.47, 0.05, segs=16, tube_segs=8) | at(0.0, -0.38, 0.0) | mat("#ffbe3b", metallic=0.85, roughness=0.22, emissive=0.75))
+
+part brazier_flame = cyl(0.42, 0.85, segs=12)
+  | smooth(50.0)
+  | mat("#3a3f4a", metallic=0.8, roughness=0.38, pattern="metal")
+  | add(sphere(0.32, segs=12) | smooth(60.0) | at(0.0, 0.65, 0.0) | mat("#ff9233", emissive=0.95, roughness=0.1))
+
+// ============================================================================
+// 4. PREFABS & WORLD PLACEMENT
+// ============================================================================
+
+prefab terrain_p { mesh: valley_terrain, body: static, collider: auto }
+prefab water_p { mesh: lagoon_water, body: decorative }
+prefab sand_p { mesh: sand_bank, body: static, collider: box }
+prefab plaza_p { mesh: plaza_floor, body: static, collider: box }
+prefab bridge_p { mesh: wood_bridge, body: static, collider: trimesh }
+prefab pillar_p { mesh: marble_pillar(5.4), body: static, collider: box }
+prefab wall_p(w: f32) { mesh: brick_ruin_wall(w, 3.2), body: static, collider: box }
+prefab lintel_p { mesh: temple_arch_lintel, body: static, collider: box }
+prefab tree_p { mesh: pine_tree, body: decorative }
+prefab brazier_p { mesh: brazier_flame, body: decorative }
+prefab relic_p { mesh: relic_orb, body: static, collider: sphere, trigger: true, tags: ["relic"] }
+prefab barrel_p { mesh: volatile_barrel, body: dynamic(mass=4.0), collider: box, destructible: true, tags: ["barrel"] }
+
+entity ground: terrain_p at (0.0, -1.8, 0.0)
+entity water: water_p at (0.0, -0.30, 2.0)
+entity start_bank: sand_p at (0.0, -0.08, 11.2)
+entity bridge: bridge_p at (0.0, 0.18, 4.2)
+entity sanctuary: plaza_p at (0.0, 0.02, -6.2)
+
+// Marble Temple Archway
+entity col_fl: pillar_p at (-3.6, 2.95, -3.2)
+entity col_fr: pillar_p at (3.6, 2.95, -3.2)
+entity col_bl: pillar_p at (-3.6, 2.95, -9.2)
+entity col_br: pillar_p at (3.6, 2.95, -9.2)
+entity arch_front: lintel_p at (0.0, 5.85, -3.2)
+entity arch_back: lintel_p at (0.0, 5.85, -9.2)
+
+// Weathered Brick Sanctuary Side Walls
+entity wall_left: wall_p(6.2) at (-5.2, 1.85, -6.2) rot (0.0, 90.0, 0.0)
+entity wall_right: wall_p(6.2) at (5.2, 1.85, -6.2) rot (0.0, 90.0, 0.0)
+
+// Braziers & Framing Alpine Trees
+entity brazier_l: brazier_p at (-2.4, 0.72, -2.0)
+entity brazier_r: brazier_p at (2.4, 0.72, -2.0)
+
+entity tree_1: tree_p at (-11.5, 0.2, -7.5)
+entity tree_2: tree_p at (11.2, 0.4, -8.0)
+entity tree_3: tree_p at (-13.0, 0.0, 4.0)
+entity tree_4: tree_p at (12.8, 0.1, 3.5)
+entity tree_5: tree_p at (-8.5, 0.5, -13.5)
+entity tree_6: tree_p at (9.0, 0.3, -14.0)
+
+// Destructible Volatile Barrels & Sanctuary Relic
+entity barrel_1: barrel_p at (0.0, 1.05, -3.8)
+entity barrel_2: barrel_p at (-1.5, 1.05, -4.6)
+entity barrel_3: barrel_p at (1.5, 1.05, -4.6)
+entity relic_core: relic_p at (0.0, 1.55, -7.2)
+
+// Warm Sanctuary Lights
+light sanctuary_glow {
+  at: (0.0, 3.4, -6.8)
+  color: "#ffbb66"
+  intensity: 1.1
+  radius: 18.0
+}
+
+light lagoon_shimmer {
+  at: (0.0, 1.8, 3.0)
+  color: "#44d8ff"
+  intensity: 1.0
+  radius: 16.0
+}
+
+// ============================================================================
+// 5. PLAYER, CAMERAS & UNIFIED HUD
+// ============================================================================
+
+player explorer {
+  mode: tps
+  mesh: explorer_mesh
+  spawn: (0.0, 1.25, 10.0)
+  speed: 7.5
+  jump: 6.5
+  radius: 0.45
+  height: 1.65
+}
+
+camera vista {
+  at: (11.5, 7.6, 13.8)
+  look: (0.0, 1.6, -4.5)
+  fov: 50.0
+}
+
+camera action {
+  at: (-6.5, 4.8, 4.5)
+  look: (0.0, 1.5, -5.2)
+  fov: 54.0
+}
+
+state {
+  @hud barrels_left: i32 = 3
+  @hud score: i32 = 0
+  @hud energy: i32 = 100
+  @hud cleared: bool = false
+  blast_cooldown: i32 = 0
+  relic_taken: bool = false
+  want_fire: bool = false
+}
+
+hud {
+  bar energy label="ENERGY" max=100 color="#38e8ff"
+  text score label="SCORE" color="#ffd166"
+  text barrels_left label="BARRELS" color="#ff6b6b"
+  banner cleared label="SANCTUARY CLEARED!" when="true" color="#22c55e"
+}
+
+// ============================================================================
+// 6. RULES: PLASMA BLASTS WITH AUTO VFX + CAMERA SHAKE + RELIC COLLECTION
+// ============================================================================
+
+on_input(inp) {
+  state.want_fire = inp.fire
+}
+
+on_tick(dt) {
+  if state.blast_cooldown > 0 {
+    state.blast_cooldown = state.blast_cooldown - 1
+  }
+  if state.energy < 100 {
+    state.energy = state.energy + 1
+  }
+
+  let p = pos(explorer)
+  if state.want_fire && state.blast_cooldown == 0 && state.energy >= 25 {
+    state.blast_cooldown = 18
+    state.energy = state.energy - 25
+    let origin = (p.x, p.y + 0.35, p.z - 0.6)
+    let target = (p.x, 1.1, p.z - 6.0)
+    if let hit = raycast(origin, (0.0, -0.05, -1.0), 16.0) {
+      let broken = explode(hit.point, 5.0, 24.0)
+      if broken > 0 {
+        state.score = state.score + broken * 150
+      } else {
+        vfx("sparks", hit.point, "#38e8ff", 0.9)
+        camera_shake(0.22, 0.16)
+      }
+    } else {
+      let broken = explode(target, 5.0, 24.0)
+      if broken > 0 {
+        state.score = state.score + broken * 150
+      } else {
+        vfx("sparks", target, "#38e8ff", 0.8)
+      }
+    }
+  }
+
+  let rem = count_in_radius((0.0, 1.2, -4.5), 9.0, "barrel")
+  state.barrels_left = rem
+
+  if !state.relic_taken && dist(p, (0.0, 1.2, -7.2)) < 2.2 {
+    state.relic_taken = true
+    state.score = state.score + 500
+    vfx("ring", (0.0, 1.4, -7.2), "#22f0ff", 1.8)
+    vfx("sparks", (0.0, 1.6, -7.2), "#ffd166", 1.4)
+    camera_shake(0.32, 0.24)
+    despawn(relic_core)
+  }
+
+  if state.barrels_left == 0 && state.relic_taken {
+    state.cleared = true
+  }
+}
+
+invariant safe_bounds {
+  pos(explorer).y > -6.0
+}
+
+// ============================================================================
+// 7. DETERMINISTIC VERIFICATION SCENARIO & FUZZ
+// ============================================================================
+
+scenario clear_sanctuary {
+  seed: 17
+  ticks: 240
+  inputs: [
+    at 0..95 => { move: (0.0, 0.0, 1.0) },
+    at 95..102 => { fire: true },
+    at 104..225 => { move: (0.0, 0.0, 1.0) }
+  ]
+  expect: [
+    within 120 => state.barrels_left == 0,
+    within 240 => state.cleared && state.score >= 950,
+    always => pos(explorer).y > -6.0
+  ]
+}
+
+fuzz random_play {
+  runs: 2
+  ticks: 120
+  actions: ["move", "jump", "fire"]
+  expect: [ always => all_invariants_hold ]
+}

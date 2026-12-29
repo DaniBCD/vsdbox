@@ -19,6 +19,12 @@ pub enum SurfacePattern {
     Checker,
     Concrete,
     Hex,
+    Brick,
+    Wood,
+    Grass,
+    Water,
+    Sand,
+    Marble,
 }
 
 impl SurfacePattern {
@@ -33,6 +39,12 @@ impl SurfacePattern {
             "checker" | "checkered" => Some(Self::Checker),
             "concrete" | "stone" => Some(Self::Concrete),
             "hex" | "honeycomb" => Some(Self::Hex),
+            "brick" | "bricks" | "masonry" => Some(Self::Brick),
+            "wood" | "planks" | "timber" => Some(Self::Wood),
+            "grass" | "turf" | "moss" => Some(Self::Grass),
+            "water" | "ocean" | "sea" | "waves" => Some(Self::Water),
+            "sand" | "desert" | "dune" => Some(Self::Sand),
+            "marble" | "granite" => Some(Self::Marble),
             _ => None,
         }
     }
@@ -40,6 +52,10 @@ impl SurfacePattern {
 
 fn default_pattern_scale() -> f32 {
     1.0
+}
+
+fn default_smooth_angle() -> f32 {
+    42.0
 }
 
 /// PBR material parameters matching the `.vsd` `mat(...)` pipe operation.
@@ -50,6 +66,8 @@ pub struct Material {
     pub roughness: f32,
     pub emissive: f32,
     pub opacity: f32,
+    #[serde(default)]
+    pub clearcoat: f32,
     #[serde(default)]
     pub pattern: SurfacePattern,
     #[serde(default = "default_pattern_scale")]
@@ -64,6 +82,7 @@ impl Default for Material {
             roughness: 0.5,
             emissive: 0.0,
             opacity: 1.0,
+            clearcoat: 0.0,
             pattern: SurfacePattern::Solid,
             pattern_scale: 1.0,
         }
@@ -175,6 +194,10 @@ pub struct GeomMesh {
     /// Whether `mat(...)` has been explicitly applied to this mesh or its sub-parts.
     #[serde(default)]
     pub has_explicit_mat: bool,
+    /// Auto-smooth crease angle threshold in degrees (faces within this angle share smooth vertex normals;
+    /// `0.0` forces hard flat shading; default `42.0` keeps 90° box edges sharp while smoothing curves).
+    #[serde(default = "default_smooth_angle")]
+    pub smooth_angle_deg: f32,
     pub is_plane: bool,
     pub warnings: Vec<String>,
 }
@@ -190,9 +213,95 @@ impl GeomMesh {
             materials: vec![mat],
             tri_materials,
             has_explicit_mat: false,
+            smooth_angle_deg: default_smooth_angle(),
             is_plane: false,
             warnings: Vec::new(),
         }
+    }
+
+    /// Compute auto-smoothed per-triangle-corner normals (`len == triangles.len() * 3`).
+    /// Adjacent faces sharing a quantized vertex position are averaged only when their angle is
+    /// `<= smooth_angle_deg`, keeping hard 90° edges crisp while making curved surfaces silky smooth.
+    pub fn compute_vertex_normals(&self) -> Vec<[f32; 3]> {
+        let n_tris = self.triangles.len();
+        let mut face_normals = Vec::with_capacity(n_tris);
+        let mut face_areas = Vec::with_capacity(n_tris);
+
+        for &[i0, i1, i2] in &self.triangles {
+            let p0 = self.positions[i0 as usize];
+            let p1 = self.positions[i1 as usize];
+            let p2 = self.positions[i2 as usize];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            let len = (cx * cx + cy * cy + cz * cz).sqrt();
+            if len > 1e-8 {
+                face_normals.push([cx / len, cy / len, cz / len]);
+                face_areas.push(len);
+            } else {
+                face_normals.push([0.0, 1.0, 0.0]);
+                face_areas.push(0.0);
+            }
+        }
+
+        if self.smooth_angle_deg <= 0.5 {
+            let mut out = Vec::with_capacity(n_tris * 3);
+            for fnrm in &face_normals {
+                out.push(*fnrm);
+                out.push(*fnrm);
+                out.push(*fnrm);
+            }
+            return out;
+        }
+
+        let cos_thresh = self.smooth_angle_deg.clamp(0.0, 180.0).to_radians().cos();
+        let mut vert_faces: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        for (ti, &[i0, i1, i2]) in self.triangles.iter().enumerate() {
+            for idx in [i0, i1, i2] {
+                let p = self.positions[idx as usize];
+                let key = (
+                    (p[0] * 1000.0).round() as i64,
+                    (p[1] * 1000.0).round() as i64,
+                    (p[2] * 1000.0).round() as i64,
+                );
+                vert_faces.entry(key).or_default().push(ti);
+            }
+        }
+
+        let mut out = Vec::with_capacity(n_tris * 3);
+        for (ti, &[i0, i1, i2]) in self.triangles.iter().enumerate() {
+            let fn_i = face_normals[ti];
+            for idx in [i0, i1, i2] {
+                let p = self.positions[idx as usize];
+                let key = (
+                    (p[0] * 1000.0).round() as i64,
+                    (p[1] * 1000.0).round() as i64,
+                    (p[2] * 1000.0).round() as i64,
+                );
+                let mut acc = [0.0f32; 3];
+                if let Some(adj) = vert_faces.get(&key) {
+                    for &tj in adj {
+                        let fn_j = face_normals[tj];
+                        let dot = fn_i[0] * fn_j[0] + fn_i[1] * fn_j[1] + fn_i[2] * fn_j[2];
+                        if dot >= cos_thresh {
+                            let w = face_areas[tj].max(1e-5);
+                            acc[0] += fn_j[0] * w;
+                            acc[1] += fn_j[1] * w;
+                            acc[2] += fn_j[2] * w;
+                        }
+                    }
+                }
+                let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+                if len > 1e-8 {
+                    out.push([acc[0] / len, acc[1] / len, acc[2] / len]);
+                } else {
+                    out.push(fn_i);
+                }
+            }
+        }
+        out
     }
 
     pub fn new_empty() -> Self {
@@ -560,6 +669,127 @@ impl GeomMesh {
         }
 
         Self::from_raw(positions, triangles)
+    }
+
+    /// Watertight procedural fBm heightfield terrain slab (`w` x `d` in XZ, `segs x segs` grid).
+    /// Includes closed side skirts down to a flat base slab so `is_watertight()` is strictly true.
+    pub fn make_terrain(w: f32, d: f32, seed: u32, amp: f32, freq: f32, segs: u32) -> Self {
+        let w = w.max(0.5);
+        let d = d.max(0.5);
+        let n = segs.clamp(4, 64) as usize;
+        let stride = n + 1;
+        let base_y = -(amp.abs().max(0.4) + 1.0);
+        let freq = freq.max(0.005);
+
+        let fbm_height = |x: f32, z: f32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut a = 1.0f32;
+            let mut f = freq;
+            let mut norm = 0.0f32;
+            for oct in 0..4u32 {
+                let nval = terrain_noise_2d(x * f + (seed as f32) * 13.7 + oct as f32 * 31.3, z * f + (seed as f32) * 7.3);
+                sum += (nval * 2.0 - 1.0) * a;
+                norm += a;
+                a *= 0.5;
+                f *= 2.05;
+            }
+            if norm > 0.0 {
+                (sum / norm) * amp
+            } else {
+                0.0
+            }
+        };
+
+        // Top grid: 0 .. stride*stride
+        // Bottom grid: stride*stride .. 2*stride*stride (exact matching vertex grid for guaranteed watertight manifold!)
+        let grid_verts = stride * stride;
+        let mut positions = Vec::with_capacity(grid_verts * 2);
+        for iz in 0..=n {
+            let tz = (iz as f32) / (n as f32) - 0.5;
+            let z = tz * d;
+            for ix in 0..=n {
+                let tx = (ix as f32) / (n as f32) - 0.5;
+                let x = tx * w;
+                positions.push([x, fbm_height(x, z), z]);
+            }
+        }
+        for iz in 0..=n {
+            let tz = (iz as f32) / (n as f32) - 0.5;
+            let z = tz * d;
+            for ix in 0..=n {
+                let tx = (ix as f32) / (n as f32) - 0.5;
+                let x = tx * w;
+                positions.push([x, base_y, z]);
+            }
+        }
+
+        let top = |ix: usize, iz: usize| -> u32 { (iz * stride + ix) as u32 };
+        let bot = |ix: usize, iz: usize| -> u32 { (grid_verts + iz * stride + ix) as u32 };
+
+        let mut triangles = Vec::with_capacity(n * n * 4 + n * 8);
+
+        // Top surface (+Y outward) and bottom surface (-Y outward)
+        for iz in 0..n {
+            for ix in 0..n {
+                let t00 = top(ix, iz);
+                let t10 = top(ix + 1, iz);
+                let t01 = top(ix, iz + 1);
+                let t11 = top(ix + 1, iz + 1);
+                // Top: (t01 - t00) x (t10 - t00) = (0,0,+dz) x (+dx,0,0) = (0, +dx*dz, 0) -> +Y!
+                triangles.push([t00, t01, t11]);
+                triangles.push([t00, t11, t10]);
+
+                let b00 = bot(ix, iz);
+                let b10 = bot(ix + 1, iz);
+                let b01 = bot(ix, iz + 1);
+                let b11 = bot(ix + 1, iz + 1);
+                // Bottom (-Y outward)
+                triangles.push([b00, b11, b01]);
+                triangles.push([b00, b10, b11]);
+            }
+        }
+
+        // Four perimeter skirts (strictly sharing edges with top and bottom grids -> 100% watertight!)
+        // Back edge (iz = 0, outward -Z)
+        for ix in 0..n {
+            let t0 = top(ix, 0);
+            let t1 = top(ix + 1, 0);
+            let b0 = bot(ix, 0);
+            let b1 = bot(ix + 1, 0);
+            triangles.push([t0, t1, b1]);
+            triangles.push([t0, b1, b0]);
+        }
+        // Front edge (iz = n, outward +Z)
+        for ix in 0..n {
+            let t0 = top(ix, n);
+            let t1 = top(ix + 1, n);
+            let b0 = bot(ix, n);
+            let b1 = bot(ix + 1, n);
+            triangles.push([t0, b1, t1]);
+            triangles.push([t0, b0, b1]);
+        }
+        // Left edge (ix = 0, outward -X)
+        for iz in 0..n {
+            let t0 = top(0, iz);
+            let t1 = top(0, iz + 1);
+            let b0 = bot(0, iz);
+            let b1 = bot(0, iz + 1);
+            triangles.push([t0, b1, t1]);
+            triangles.push([t0, b0, b1]);
+        }
+        // Right edge (ix = n, outward +X)
+        for iz in 0..n {
+            let t0 = top(n, iz);
+            let t1 = top(n, iz + 1);
+            let b0 = bot(n, iz);
+            let b1 = bot(n, iz + 1);
+            triangles.push([t0, t1, b1]);
+            triangles.push([t0, b1, b0]);
+        }
+
+        let mut m = Self::from_raw(positions, triangles);
+        m.smooth_angle_deg = 60.0;
+        m
     }
 
     /// Lathe / revolve a 2D profile `[(radius, y), ...]` around the Y axis.
@@ -1474,4 +1704,59 @@ mod tests {
         assert!(p.is_watertight());
         assert!((p.volume() - 1.5).abs() < 1e-3);
     }
+
+    #[test]
+    fn terrain_is_watertight_and_autosmooth_preserves_box_edges() {
+        let t = GeomMesh::make_terrain(24.0, 24.0, 42, 2.5, 0.12, 16);
+        assert!(t.is_watertight(), "terrain slab must be strictly watertight");
+        assert!(t.volume() > 100.0, "expected positive terrain slab volume, got {}", t.volume());
+
+        // Auto-smooth on a cube (90 deg edges > 42 deg) keeps exact axis-aligned face normals
+        let b = GeomMesh::make_box(2.0, 2.0, 2.0);
+        let bn = b.compute_vertex_normals();
+        assert_eq!(bn.len(), b.triangles.len() * 3);
+        for n in &bn {
+            let max_axis = n[0].abs().max(n[1].abs()).max(n[2].abs());
+            assert!(max_axis > 0.999, "box edge should stay sharp, got {:?}", n);
+        }
+
+        // Auto-smooth on a sphere smoothly averages adjacent faces so vertex normals align radially
+        let s = GeomMesh::make_sphere(1.0, 16);
+        let sn = s.compute_vertex_normals();
+        assert_eq!(sn.len(), s.triangles.len() * 3);
+        let mut radial_dot_sum = 0.0f32;
+        for (ti, &[i0, i1, i2]) in s.triangles.iter().enumerate() {
+            for (ci, idx) in [i0, i1, i2].into_iter().enumerate() {
+                let p = s.positions[idx as usize];
+                let n = sn[ti * 3 + ci];
+                radial_dot_sum += p[0] * n[0] + p[1] * n[1] + p[2] * n[2];
+            }
+        }
+        let avg_dot = radial_dot_sum / (sn.len() as f32);
+        assert!(avg_dot > 0.98, "sphere smooth normals should align radially, got {}", avg_dot);
+    }
+}
+
+fn terrain_hash2(x: i32, y: i32) -> f32 {
+    let mut n = (x.wrapping_mul(374761393))
+        .wrapping_add(y.wrapping_mul(668265263)) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    n ^= n >> 16;
+    (n as f32) / (u32::MAX as f32)
+}
+
+fn terrain_noise_2d(x: f32, y: f32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = terrain_hash2(ix, iy);
+    let b = terrain_hash2(ix + 1, iy);
+    let c = terrain_hash2(ix, iy + 1);
+    let d = terrain_hash2(ix + 1, iy + 1);
+    let top = a + (b - a) * ux;
+    let bot = c + (d - c) * ux;
+    top + (bot - top) * uy
 }

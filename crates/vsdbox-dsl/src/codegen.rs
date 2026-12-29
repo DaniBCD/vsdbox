@@ -33,7 +33,9 @@ const IMP_UNLOAD_GROUP: u32 = 20;
 const IMP_EXPLODE: u32 = 21;
 const IMP_COUNT_IN_RADIUS: u32 = 22;
 const IMP_FIND_IN_RADIUS: u32 = 23;
-const NUM_IMPORTS: u32 = 24;
+const IMP_VFX: u32 = 24;
+const IMP_CAMERA_SHAKE: u32 = 25;
+const NUM_IMPORTS: u32 = 26;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -961,6 +963,32 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_FIND_IN_RADIUS));
                         Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity)))
                     }
+                    "vfx" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        if args.len() >= 3 {
+                            self.emit_expr(&args[2].value)?;
+                        } else {
+                            self.insns.push(Instruction::I32Const(0));
+                        }
+                        if args.len() >= 4 {
+                            self.emit_as_f32(&args[3].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(1.0.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_VFX));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "camera_shake" => {
+                        self.emit_as_f32(&args[0].value)?;
+                        if args.len() >= 2 {
+                            self.emit_as_f32(&args[1].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(0.25.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_CAMERA_SHAKE));
+                        Ok(TypeExpr::Unit)
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1722,6 +1750,8 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_explode", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[ValType::I32]),
         ("host_count_in_radius", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[ValType::I32]),
         ("host_find_in_radius", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[ValType::I32]),
+        ("host_vfx", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::I32, ValType::F32], &[]),
+        ("host_camera_shake", &[ValType::F32, ValType::F32], &[]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);
