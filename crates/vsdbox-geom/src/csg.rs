@@ -404,6 +404,8 @@ fn polygons_to_mesh(polys: &[Polygon], materials: Vec<Material>) -> GeomMesh {
     GeomMesh {
         positions,
         triangles,
+        normals: Vec::new(),
+        uvs: Vec::new(),
         material: primary,
         materials,
         tri_materials,

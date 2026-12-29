@@ -1683,5 +1683,166 @@ scenario smoke {
     assert_eq!(got_music.as_ref().map(|m| m.track.as_str()), Some("synthwave"));
 }
 
+#[test]
+fn glb_import_preserves_normals_uvs_and_embedded_png_in_vsdpkg() {
+    let tmp = std::env::temp_dir().join(format!(
+        "vsdbox_glb_tex_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let tex = vsdbox_geom::texture::TextureAsset {
+        width: 4,
+        height: 4,
+        rgba: (0..16)
+            .flat_map(|i| {
+                if (i / 4 + i % 4) % 2 == 0 {
+                    [20u8, 200, 255, 255]
+                } else {
+                    [255u8, 120, 30, 255]
+                }
+            })
+            .collect(),
+    };
+    let png_bytes = tex.to_png_bytes().expect("encode png");
+
+    // Build a watertight closed textured cube GLB with authored NORMAL + TEXCOORD_0 + embedded PNG
+    let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
+        // +Z front
+        ([[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]], [0.0, 0.0, 1.0]),
+        // -Z back
+        ([[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]], [0.0, 0.0, -1.0]),
+        // +X right
+        ([[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]], [1.0, 0.0, 0.0]),
+        // -X left
+        ([[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]], [-1.0, 0.0, 0.0]),
+        // +Y top
+        ([[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]], [0.0, 1.0, 0.0]),
+        // -Y bottom
+        ([[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]], [0.0, -1.0, 0.0]),
+    ];
+    let mut bin = Vec::new();
+    for (quad, _) in faces {
+        for p in quad {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let pos_len = bin.len();
+    let norm_off = bin.len();
+    for (_, n) in faces {
+        for _ in 0..4 {
+            for c in n {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let norm_len = bin.len() - norm_off;
+    let uv_off = bin.len();
+    for _ in 0..6 {
+        for uv in [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]] {
+            for c in uv {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let uv_len = bin.len() - uv_off;
+    let idx_off = bin.len();
+    for f in 0u16..6 {
+        let b = f * 4;
+        for i in [b, b + 1, b + 2, b, b + 2, b + 3] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+    }
+    let idx_len = bin.len() - idx_off;
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_bytes);
+    let img_len = png_bytes.len();
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":24,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":36,"type":"SCALAR"}}],"images":[{{"bufferView":4,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,1.0,1.0,1.0],"baseColorTexture":{{"index":0}},"metallicFactor":0.0,"roughnessFactor":0.6}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len(),
+        pos_len,
+        norm_off,
+        norm_len,
+        uv_off,
+        uv_len,
+        idx_off,
+        idx_len,
+        img_off,
+        img_len,
+    );
+    let mut json_bytes = json_str.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    std::fs::write(tmp.join("panel.glb"), &glb).expect("write glb");
+
+    let vsd_src = r##"
+world {
+    title: "GLB Textured Prop"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "studio"
+    seed: 19
+    fuel_per_tick: 50000
+}
+
+part panel = import_glb("panel.glb")
+prefab panel_p { mesh: panel, body: decorative }
+entity prop: panel_p at (0.0, 1.0, 0.0)
+
+camera main { at: (0.0, 1.0, 5.0), look: (0.0, 1.0, 0.0), fov: 50 }
+
+state { @hud ok: bool = true }
+scenario smoke { seed: 19, ticks: 5, expect: [ within 5 => state.ok ] }
+"##;
+    let vsd_path = tmp.join("main.vsd");
+    std::fs::write(&vsd_path, vsd_src).expect("write vsd");
+
+    let (game, deps) = vsdbox_dsl::compile_file_with_deps(&vsd_path).expect("compile");
+    assert!(deps.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("panel.glb")));
+    assert_eq!(game.textures.len(), 1);
+    let mesh = game.parts.get("panel").expect("panel part");
+    assert_eq!(mesh.normals.len(), 24);
+    assert_eq!(mesh.uvs.len(), 24);
+    assert_eq!(mesh.materials[0].texture_id, Some(0));
+
+    let rep = verify_game(&game, 0);
+    assert_eq!(rep.verdict, "PASS");
+
+    let (_m, pkg_bytes) =
+        vsdbox_dsl::pkg::pack_vsdpkg(&game, true, std::collections::BTreeMap::new()).expect("pack");
+    let (_manifest, unpacked, _glb) = vsdbox_dsl::pkg::unpack_vsdpkg(&pkg_bytes).expect("unpack");
+    assert_eq!(unpacked.textures.len(), 1);
+    let up_mesh = unpacked.parts.get("panel").expect("unpacked panel");
+    assert_eq!(up_mesh.normals.len(), 24);
+    assert_eq!(up_mesh.uvs.len(), 24);
+    assert_eq!(up_mesh.materials[0].texture_id, Some(0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
 
 

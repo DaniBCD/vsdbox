@@ -968,33 +968,42 @@ fn rasterize_mesh(
             continue;
         }
 
-        // Compute clean local box-projected UV coordinates for PNG textures / 2D sprites
+        // Use authored UVs (e.g. from `.glb`) when present; otherwise fall back to local box-projected UVs
+        let has_authored_uvs = !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.positions.len();
         let (uv0, uv1, uv2) = if tex.is_some() {
-            let le1 = arr_to_v3(lp1).sub(arr_to_v3(lp0));
-            let le2 = arr_to_v3(lp2).sub(arr_to_v3(lp0));
-            let ln = le1.cross(le2);
-            let ax = ln.0.abs();
-            let ay = ln.1.abs();
-            let az = ln.2.abs();
-            let proj_uv = |lp: [f32; 3]| -> [f32; 2] {
-                if az >= ax && az >= ay {
-                    [
-                        (lp[0] - bb.min[0]) / bb_size[0],
-                        1.0 - (lp[1] - bb.min[1]) / bb_size[1],
-                    ]
-                } else if ax >= ay {
-                    [
-                        (lp[2] - bb.min[2]) / bb_size[2],
-                        1.0 - (lp[1] - bb.min[1]) / bb_size[1],
-                    ]
-                } else {
-                    [
-                        (lp[0] - bb.min[0]) / bb_size[0],
-                        (lp[2] - bb.min[2]) / bb_size[2],
-                    ]
-                }
-            };
-            (proj_uv(lp0), proj_uv(lp1), proj_uv(lp2))
+            if has_authored_uvs {
+                (
+                    mesh.uvs[i0 as usize],
+                    mesh.uvs[i1 as usize],
+                    mesh.uvs[i2 as usize],
+                )
+            } else {
+                let le1 = arr_to_v3(lp1).sub(arr_to_v3(lp0));
+                let le2 = arr_to_v3(lp2).sub(arr_to_v3(lp0));
+                let ln = le1.cross(le2);
+                let ax = ln.0.abs();
+                let ay = ln.1.abs();
+                let az = ln.2.abs();
+                let proj_uv = |lp: [f32; 3]| -> [f32; 2] {
+                    if az >= ax && az >= ay {
+                        [
+                            (lp[0] - bb.min[0]) / bb_size[0],
+                            1.0 - (lp[1] - bb.min[1]) / bb_size[1],
+                        ]
+                    } else if ax >= ay {
+                        [
+                            (lp[2] - bb.min[2]) / bb_size[2],
+                            1.0 - (lp[1] - bb.min[1]) / bb_size[1],
+                        ]
+                    } else {
+                        [
+                            (lp[0] - bb.min[0]) / bb_size[0],
+                            (lp[2] - bb.min[2]) / bb_size[2],
+                        ]
+                    }
+                };
+                (proj_uv(lp0), proj_uv(lp1), proj_uv(lp2))
+            }
         } else {
             ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
         };

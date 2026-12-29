@@ -26,10 +26,12 @@ wasm-encoder = "0.264"
 wasmtime = { version = "52.0", default-features = false, features = ["cranelift", "runtime", "std"] }
 rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
 bevy = { version = "0.20", default-features = false, features = [
+    "bevy_anti_alias",
     "bevy_asset",
     "bevy_core_pipeline",
     "bevy_pbr",
     "bevy_picking",
+    "bevy_post_process",
     "bevy_render",
     "bevy_state",
     "bevy_text",
