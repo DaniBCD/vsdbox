@@ -848,7 +848,19 @@ impl RapierHostWorld {
         for (_, age) in self.active_anims.values_mut() {
             *age += dt;
         }
-        self.active_anims.retain(|_, (_, age)| *age < 0.90);
+        let (game, entities, decorative) = (&self.game, &self.entities, &self.decorative_entities);
+        self.active_anims.retain(|eid, (name, age)| {
+            // Skeletal clips last as long as authored; procedural rig actions 0.9 s.
+            let part = entities
+                .get(eid)
+                .and_then(|m| m.part_name.as_ref())
+                .or_else(|| decorative.get(eid).map(|d| &d.part_name));
+            let clip_secs = part
+                .and_then(|p| game.parts.get(p))
+                .and_then(|m| m.skin.as_ref())
+                .and_then(|s| s.find_clip(name).map(|i| s.clips[i].duration));
+            *age < clip_secs.map_or(0.90, |d| d.max(0.90))
+        });
 
         // Deterministic moving kinematic platform carry: carry dynamic riders standing on moved platforms
         let mut moved_platforms: Vec<(ColliderHandle, Vector)> = Vec::new();
@@ -913,7 +925,12 @@ impl RapierHostWorld {
 
         // Update purely visual facing yaw for rigged characters moving horizontally
         for (&eid, meta) in &self.entities {
-            if meta.rig_name.is_some() {
+            let skinned = meta
+                .part_name
+                .as_ref()
+                .and_then(|p| self.game.parts.get(p))
+                .is_some_and(|m| m.skin.is_some());
+            if meta.rig_name.is_some() || skinned {
                 if let Some(rb) = self.rigid_body_set.get(meta.body_handle) {
                     let v = rb.linvel();
                     let speed_sq = v.x * v.x + v.z * v.z;

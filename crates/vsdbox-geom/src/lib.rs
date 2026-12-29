@@ -1,6 +1,7 @@
 pub mod csg;
 pub mod glb;
 pub mod rig;
+pub mod skin;
 pub mod texture;
 
 use serde::{Deserialize, Serialize};
@@ -213,6 +214,9 @@ pub struct GeomMesh {
     pub smooth_angle_deg: f32,
     pub is_plane: bool,
     pub warnings: Vec<String>,
+    /// Skeleton and clips from an animated `.glb`; `positions` hold the rest pose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<Box<skin::SkinData>>,
 }
 
 impl GeomMesh {
@@ -228,6 +232,7 @@ impl GeomMesh {
             materials: vec![mat],
             tri_materials,
             has_explicit_mat: false,
+            skin: None,
             smooth_angle_deg: default_smooth_angle(),
             is_plane: false,
             warnings: Vec::new(),
@@ -1221,6 +1226,9 @@ impl GeomMesh {
             p[1] += dy;
             p[2] += dz;
         }
+        if let Some(skin) = self.skin.as_mut() {
+            skin.apply_affine(|p| [p[0] + dx, p[1] + dy, p[2] + dz]);
+        }
     }
 
     /// Euler XYZ rotation in degrees.
@@ -1248,10 +1256,16 @@ impl GeomMesh {
         for n in &mut self.normals {
             *n = rot_vec(*n);
         }
+        if let Some(skin) = self.skin.as_mut() {
+            skin.apply_affine(rot_vec);
+        }
     }
 
     pub fn scale(&mut self, sx: f32, sy: f32, sz: f32) {
         let flip = (sx * sy * sz) < 0.0;
+        if let Some(skin) = self.skin.as_mut() {
+            skin.apply_affine(|p| [p[0] * sx, p[1] * sy, p[2] * sz]);
+        }
         for p in &mut self.positions {
             p[0] *= sx;
             p[1] *= sy;
@@ -1287,6 +1301,7 @@ impl GeomMesh {
         let c = bb.center();
         let he = bb.half_extents();
         let clamped_r = r.min(he[0].min(he[1]).min(he[2]) * 0.45);
+        self.drop_skin("bevel");
         for p in &mut self.positions {
             match mode {
                 "vertical" => {
@@ -1328,7 +1343,17 @@ impl GeomMesh {
     }
 
     /// Append another mesh (`add` / `join`), preserving per-triangle materials and checking gaps.
+    fn drop_skin(&mut self, op_name: &str) {
+        if self.skin.take().is_some() {
+            self.warnings.push(format!("{}() drops the skeletal animation of its operands", op_name));
+        }
+    }
+
     pub fn merge_with(&mut self, other: &GeomMesh, op_name: &str) {
+        if other.skin.is_some() && self.skin.is_none() {
+            self.warnings.push(format!("{}() drops the skeletal animation of its operands", op_name));
+        }
+        self.drop_skin(op_name);
         let a = self.aabb();
         let b = other.aabb();
         let gap = a.gap_to(&b);

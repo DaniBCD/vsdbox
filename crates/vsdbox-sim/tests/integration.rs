@@ -1924,3 +1924,72 @@ fn inp_look_is_rejected_with_a_hint() {
     let err = vsdbox_dsl::compile_source(&src, Some("look.vsd")).err().expect("must fail");
     assert!(format!("{err:?}").contains("look_yaw"), "{err:?}");
 }
+
+fn skeletal_source(on_tick: &str) -> String {
+    format!(
+        r#"
+world {{ tick_hz: 60 }}
+state {{ t: i32 = 0 }}
+part body = import_glb("bender.glb") | scale(2.0) | at(1.0, 0.0, 0.0)
+part floor_mesh = box(20.0, 1.0, 20.0)
+prefab hero {{ mesh: body, body: static, collider: box }}
+prefab floor {{ mesh: floor_mesh, body: static, collider: box }}
+entity ground: floor at (0.0, -0.5, 0.0)
+entity me: hero at (0.0, 0.0, 0.0)
+on_tick(dt) {{ state.t = state.t + 1
+{on_tick}
+}}
+scenario s {{ ticks: 120 expect: [ always => state.t >= 0 ] }}
+"#
+    )
+}
+
+fn compile_skeletal(on_tick: &str) -> vsdbox_dsl::ir::CompiledGame {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tag = if on_tick.is_empty() { "plain" } else { "anim" };
+    let file = dir.join(format!("fixtures/.skel_{}_{:?}.vsd", tag, std::thread::current().id()));
+    std::fs::write(&file, skeletal_source(on_tick)).expect("write source");
+    let game = vsdbox_dsl::compile_file(&file);
+    std::fs::remove_file(&file).ok();
+    game.expect("compile")
+}
+
+#[test]
+fn skeletal_glb_is_imported_and_posed_by_clips() {
+    let game = compile_skeletal("");
+    let mesh = &game.parts["body"];
+    let skin = mesh.skin.as_ref().expect("skin survives scale/translate");
+    assert_eq!((skin.joints.len(), skin.clips.len()), (2, 3));
+
+    // Rest pose matches the static mesh, including the pipe transform (x = 1 ± 0.5, height 4).
+    let bb = mesh.aabb();
+    assert!((bb.min[0] - 0.5).abs() < 1e-4 && (bb.max[1] - 4.0).abs() < 1e-4, "{bb:?}");
+    assert_eq!(skin.skin(None).0, mesh.positions);
+
+    // "wave" at its midpoint bends the top box 90 degrees around the joint at y = 2.
+    let wave = skin.find_clip("WAVE").expect("case-insensitive");
+    let (posed, _) = skin.skin(Some((wave, 0.5)));
+    let min_x = posed.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
+    assert!(min_x < -0.9, "{min_x}");
+
+    // Locomotion by speed (`Armature|idle` matches `idle`; `run` falls back to `walk`).
+    let name = |s: f32| skin.clips[skin.select_clip(None, s, 0.0).unwrap().0].name.clone();
+    assert_eq!((name(0.0), name(2.0), name(9.0)), ("Armature|idle".into(), "walk".into(), "walk".into()));
+    assert_eq!(skin.select_clip(Some(("wave", 0.2)), 9.0, 0.0), Some((wave, 0.2)));
+}
+
+#[test]
+fn skeletal_play_anim_is_purely_visual() {
+    let plain = compile_skeletal("");
+    let animated = compile_skeletal(r#"if state.t == 1 { play_anim(me, "wave") }"#);
+    let (a, b) = (verify_game(&plain, 0), verify_game(&animated, 0));
+    assert_eq!((a.verdict.as_str(), b.verdict.as_str()), ("PASS", "PASS"), "{a:?} {b:?}");
+    assert_eq!(a.scenarios[0].state_hash, b.scenarios[0].state_hash);
+
+    // The action outlives the 0.9 s rig window: it lasts as long as its 1 s clip.
+    let mut sess = vsdbox_sim::LiveSession::new(&animated, 1).expect("live session");
+    for _ in 0..58 {
+        sess.step(&vsdbox_abi::InputFrame::default()).expect("step");
+    }
+    assert!(sess.snapshot().entities.iter().any(|e| e.active_anim.as_ref().is_some_and(|(n, _)| n == "wave")));
+}

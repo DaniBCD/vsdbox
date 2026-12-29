@@ -3,6 +3,7 @@
 //! non-indexed `TRIANGLES` primitives, authored `NORMAL` & `TEXCOORD_0` attributes, embedded PNG
 //! `baseColorTexture` decoding, and PBR base color / metallic / roughness / emissive / opacity.
 
+use crate::skin::{Channel, ChannelPath, Clip, SkinData, SkinNode};
 use crate::texture::TextureAsset;
 use crate::{GeomMesh, Material, SurfacePattern};
 use serde_json::Value;
@@ -166,8 +167,23 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
     let mut out_triangles: Vec<[u32; 3]> = Vec::new();
     let mut out_tri_mats: Vec<u16> = Vec::new();
 
+    let clips = parse_clips(&root, accessors, buffer_views, bin, &mut warnings);
+    // Skeleton data is only kept for animated files.
+    let mut skel = (!clips.is_empty()).then(|| SkinData {
+        nodes: parse_skin_nodes(nodes),
+        joints: Vec::new(),
+        inverse_bind: Vec::new(),
+        clips,
+        bind_positions: Vec::new(),
+        bind_normals: Vec::new(),
+        vertex_joints: Vec::new(),
+        vertex_weights: Vec::new(),
+        transform: mat4_identity(),
+    });
+    let skins = root.get("skins").and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+
     // Determine world matrices for every node (or fall back to importing all meshes directly)
-    let mut mesh_instances: Vec<(usize, [f32; 16])> = Vec::new();
+    let mut mesh_instances: Vec<(usize, [f32; 16], Option<usize>)> = Vec::new();
     if !nodes.is_empty() {
         let mut has_parent = vec![false; nodes.len()];
         for n in nodes {
@@ -215,7 +231,7 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
             let local_m = node_local_matrix(&nodes[ni]);
             let world_m = mat4_mul(parent_m, local_m);
             if let Some(mi) = nodes[ni].get("mesh").and_then(|m| m.as_u64()) {
-                mesh_instances.push((mi as usize, world_m));
+                mesh_instances.push((mi as usize, world_m, Some(ni)));
             }
             if let Some(children) = nodes[ni].get("children").and_then(|c| c.as_array()) {
                 for ch in children {
@@ -230,19 +246,51 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
     }
     if mesh_instances.is_empty() {
         for mi in 0..meshes.len() {
-            mesh_instances.push((mi, mat4_identity()));
+            mesh_instances.push((mi, mat4_identity(), None));
         }
     }
 
-    for (mesh_idx, world_m) in mesh_instances {
+    for (mesh_idx, world_m, node_idx) in mesh_instances {
         let Some(mesh_val) = meshes.get(mesh_idx) else {
             continue;
         };
         let Some(prims) = mesh_val.get("primitives").and_then(|p| p.as_array()) else {
             continue;
         };
-        let flip_winding = mat4_det3(world_m) < 0.0;
-        let normal_m = mat3_normal_matrix(world_m);
+        // Joints of this instance: its skin, or the node itself for rigidly attached meshes.
+        let mut skin_joints: Option<(usize, usize)> = None; // (first joint, joint count)
+        let mut rigid_joint: Option<u16> = None;
+        if let (Some(sk), Some(ni)) = (skel.as_mut(), node_idx) {
+            let skin_def = nodes[ni].get("skin").and_then(|v| v.as_u64()).and_then(|i| skins.get(i as usize));
+            let first = sk.joints.len();
+            if let Some(def) = skin_def {
+                let ibm = def
+                    .get("inverseBindMatrices")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|i| read_accessor_f32(accessors, buffer_views, bin, i as usize))
+                    .map(|(_, d)| d)
+                    .unwrap_or_default();
+                for (j, node) in def.get("joints").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
+                    let node = node.as_u64().unwrap_or(u64::MAX) as usize;
+                    if node >= nodes.len() {
+                        return Err("GLB skin references a missing joint node".to_string());
+                    }
+                    sk.joints.push(node);
+                    sk.inverse_bind.push(
+                        ibm.get(j * 16..j * 16 + 16).and_then(|m| m.try_into().ok()).unwrap_or_else(mat4_identity),
+                    );
+                }
+                skin_joints = Some((first, sk.joints.len() - first));
+            } else {
+                sk.joints.push(ni);
+                sk.inverse_bind.push(mat4_identity());
+                rigid_joint = Some(first as u16);
+            }
+        }
+        // Skinned vertices ignore their node transform (glTF 2.0); rigid ones bake it.
+        let bake_m = if skin_joints.is_some() { mat4_identity() } else { world_m };
+        let flip_winding = mat4_det3(bake_m) < 0.0;
+        let normal_m = mat3_normal_matrix(bake_m);
 
         for prim in prims {
             // Mode defaults to 4 (TRIANGLES)
@@ -264,7 +312,52 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
 
             let base_v = out_positions.len() as u32;
             for p in &positions {
-                out_positions.push(mat4_transform_point(world_m, *p));
+                out_positions.push(mat4_transform_point(bake_m, *p));
+            }
+
+            if let Some(sk) = skel.as_mut() {
+                let attr = |k: &str| {
+                    attrs
+                        .and_then(|a| a.get(k))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|i| read_accessor_f32(accessors, buffer_views, bin, i as usize))
+                        .filter(|(n, d)| *n == 4 && d.len() == positions.len() * 4)
+                        .map(|(_, d)| d)
+                };
+                let (jd, wd) = (attr("JOINTS_0"), attr("WEIGHTS_0"));
+                for (v, p) in positions.iter().enumerate() {
+                    let mut joints = [0u16; 4];
+                    let mut weights = [1.0f32, 0.0, 0.0, 0.0];
+                    if let Some((first, count)) = skin_joints {
+                        let (Some(jd), Some(wd)) = (jd.as_ref(), wd.as_ref()) else {
+                            return Err("GLB skinned primitive is missing JOINTS_0 / WEIGHTS_0".to_string());
+                        };
+                        let sum: f32 = wd[v * 4..v * 4 + 4].iter().sum();
+                        for k in 0..4 {
+                            let j = jd[v * 4 + k] as usize;
+                            if j >= count {
+                                return Err("GLB JOINTS_0 index out of range".to_string());
+                            }
+                            joints[k] = (first + j) as u16;
+                            weights[k] = if sum > 1e-6 { wd[v * 4 + k] / sum } else { weights[k] };
+                        }
+                    } else if let Some(j) = rigid_joint {
+                        joints = [j, 0, 0, 0];
+                    }
+                    // Bind space: raw for skinned, node-local for rigid attachments.
+                    sk.bind_positions.push(*p);
+                    sk.vertex_joints.push(joints);
+                    sk.vertex_weights.push(weights);
+                }
+                let raw_normals = attrs
+                    .and_then(|a| a.get("NORMAL"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|i| read_vec3_accessor(accessors, buffer_views, bin, i as usize).ok())
+                    .filter(|n| n.len() == positions.len());
+                match raw_normals {
+                    Some(n) => sk.bind_normals.extend(n),
+                    None => sk.bind_normals.resize(sk.bind_positions.len(), [0.0, 1.0, 0.0]),
+                }
             }
 
             // Read optional authored NORMAL attribute
@@ -336,6 +429,18 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
         return Err("GLB contains no triangle primitives".to_string());
     }
 
+    // The static mesh is the rest pose, so collision and checks match what is drawn.
+    if let Some(sk) = skel.as_mut() {
+        if !all_have_normals {
+            sk.bind_normals.clear();
+        }
+        let (p, n) = sk.skin(None);
+        out_positions = p;
+        if all_have_normals {
+            out_normals = n;
+        }
+    }
+
     let first_mat = palette[0];
     let mesh = GeomMesh {
         positions: out_positions,
@@ -353,6 +458,7 @@ pub fn import_glb_bytes_with_textures(bytes: &[u8]) -> Result<ImportedGlb, Strin
         smooth_angle_deg: 42.0,
         is_plane: false,
         warnings,
+        skin: skel.map(Box::new),
     };
     Ok(ImportedGlb {
         mesh,
@@ -586,7 +692,7 @@ fn read_index_accessor(
 }
 
 // Column-major 4x4 matrix helpers (matching glTF 2.0 specification)
-fn mat4_identity() -> [f32; 16] {
+pub(crate) fn mat4_identity() -> [f32; 16] {
     [
         1.0, 0.0, 0.0, 0.0,
         0.0, 1.0, 0.0, 0.0,
@@ -595,7 +701,7 @@ fn mat4_identity() -> [f32; 16] {
     ]
 }
 
-fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+pub(crate) fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for col in 0..4 {
         for row in 0..4 {
@@ -609,7 +715,7 @@ fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     out
 }
 
-fn mat4_transform_point(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat4_transform_point(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
     [
         m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
         m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
@@ -625,7 +731,7 @@ fn mat4_det3(m: [f32; 16]) -> f32 {
 
 /// Cofactor matrix (inverse-transpose up to positive determinant scale) of the upper-left 3x3,
 /// column-major, for transforming surface normals cleanly under non-uniform scale.
-fn mat3_normal_matrix(m: [f32; 16]) -> [f32; 9] {
+pub(crate) fn mat3_normal_matrix(m: [f32; 16]) -> [f32; 9] {
     let a = m[0];
     let b = m[4];
     let c = m[8];
@@ -649,7 +755,7 @@ fn mat3_normal_matrix(m: [f32; 16]) -> [f32; 9] {
     ]
 }
 
-fn mat3_transform_normal(m: [f32; 9], n: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat3_transform_normal(m: [f32; 9], n: [f32; 3]) -> [f32; 3] {
     let x = m[0] * n[0] + m[3] * n[1] + m[6] * n[2];
     let y = m[1] * n[0] + m[4] * n[1] + m[7] * n[2];
     let z = m[2] * n[0] + m[5] * n[1] + m[8] * n[2];
@@ -709,6 +815,10 @@ fn node_local_matrix(node: &Value) -> [f32; 16] {
         })
         .unwrap_or([1.0, 1.0, 1.0]);
 
+    trs_matrix(t, r, s)
+}
+
+pub(crate) fn trs_matrix(t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> [f32; 16] {
     let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
     let xx = x * x;
     let yy = y * y;
@@ -738,6 +848,141 @@ fn node_local_matrix(node: &Value) -> [f32; 16] {
         t[2],
         1.0,
     ]
+}
+
+/// Read any accessor as `(components per element, flat f32 data)`, applying integer normalization.
+fn read_accessor_f32(accessors: &[Value], views: &[Value], bin: &[u8], idx: usize) -> Option<(usize, Vec<f32>)> {
+    let acc = accessors.get(idx)?;
+    let ncomp = match acc.get("type")?.as_str()? {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        "MAT4" => 16,
+        _ => return None,
+    };
+    let comp = acc.get("componentType")?.as_u64()?;
+    let size = match comp {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        _ => return None,
+    };
+    let normalized = acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let count = acc.get("count")?.as_u64()? as usize;
+    let bv = views.get(acc.get("bufferView")?.as_u64()? as usize)?;
+    let num = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
+    let stride = num(bv, "byteStride").unwrap_or(ncomp * size);
+    let start = num(bv, "byteOffset").unwrap_or(0).checked_add(num(acc, "byteOffset").unwrap_or(0))?;
+    if count > bin.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count * ncomp);
+    for i in 0..count {
+        let at = start.checked_add(i.checked_mul(stride)?)?;
+        let el = bin.get(at..at.checked_add(ncomp * size)?)?;
+        for c in el.chunks_exact(size) {
+            out.push(match comp {
+                5126 => f32::from_le_bytes(c.try_into().ok()?),
+                5125 => u32::from_le_bytes(c.try_into().ok()?) as f32,
+                5123 => u16::from_le_bytes(c.try_into().ok()?) as f32 / if normalized { 65535.0 } else { 1.0 },
+                5121 => c[0] as f32 / if normalized { 255.0 } else { 1.0 },
+                5122 => i16::from_le_bytes(c.try_into().ok()?) as f32 / if normalized { 32767.0 } else { 1.0 },
+                _ => c[0] as i8 as f32 / if normalized { 127.0 } else { 1.0 },
+            });
+        }
+    }
+    Some((ncomp, out))
+}
+
+fn parse_skin_nodes(nodes: &[Value]) -> Vec<SkinNode> {
+    let arr = |n: &Value, k: &str, d: &[f32]| -> Vec<f32> {
+        let mut out = d.to_vec();
+        if let Some(a) = n.get(k).and_then(|v| v.as_array()) {
+            for (o, v) in out.iter_mut().zip(a) {
+                *o = v.as_f64().unwrap_or(*o as f64) as f32;
+            }
+        }
+        out
+    };
+    let mut out: Vec<SkinNode> = nodes
+        .iter()
+        .map(|n| SkinNode {
+            parent: None,
+            translation: arr(n, "translation", &[0.0; 3]).try_into().unwrap(),
+            rotation: arr(n, "rotation", &[0.0, 0.0, 0.0, 1.0]).try_into().unwrap(),
+            scale: arr(n, "scale", &[1.0; 3]).try_into().unwrap(),
+            matrix: n.get("matrix").map(|_| node_local_matrix(n)),
+        })
+        .collect();
+    for (i, n) in nodes.iter().enumerate() {
+        for c in n.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
+            if let Some(child) = c.as_u64().and_then(|c| out.get_mut(c as usize)) {
+                child.parent = Some(i);
+            }
+        }
+    }
+    out
+}
+
+fn parse_clips(root: &Value, accessors: &[Value], views: &[Value], bin: &[u8], warnings: &mut Vec<String>) -> Vec<Clip> {
+    let mut clips = Vec::new();
+    let list = root.get("animations").and_then(|a| a.as_array()).into_iter().flatten();
+    for (ai, anim) in list.enumerate() {
+        let name = anim.get("name").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| format!("clip{}", ai));
+        let samplers = anim.get("samplers").and_then(|v| v.as_array());
+        let mut channels = Vec::new();
+        let mut duration = 0.0f32;
+        for ch in anim.get("channels").and_then(|v| v.as_array()).into_iter().flatten() {
+            let target = ch.get("target");
+            let path = match target.and_then(|t| t.get("path")).and_then(|v| v.as_str()) {
+                Some("translation") => ChannelPath::Translation,
+                Some("rotation") => ChannelPath::Rotation,
+                Some("scale") => ChannelPath::Scale,
+                _ => continue, // morph target weights are not supported
+            };
+            let (Some(node), Some(sampler)) = (
+                target.and_then(|t| t.get("node")).and_then(|v| v.as_u64()),
+                ch.get("sampler").and_then(|v| v.as_u64()).and_then(|i| samplers?.get(i as usize)),
+            ) else {
+                continue;
+            };
+            let read = |k: &str| {
+                sampler
+                    .get(k)
+                    .and_then(|v| v.as_u64())
+                    .and_then(|i| read_accessor_f32(accessors, views, bin, i as usize))
+            };
+            let (Some((_, times)), Some((ncomp, data))) = (read("input"), read("output")) else {
+                warnings.push(format!("GLB animation '{}' has an unreadable channel", name));
+                continue;
+            };
+            let interp = sampler.get("interpolation").and_then(|v| v.as_str()).unwrap_or("LINEAR");
+            let mut values: Vec<[f32; 4]> = data
+                .chunks_exact(ncomp)
+                .map(|c| {
+                    let mut v = [0.0; 4];
+                    v[..ncomp.min(4)].copy_from_slice(&c[..ncomp.min(4)]);
+                    v
+                })
+                .collect();
+            if interp == "CUBICSPLINE" {
+                // Keep only the keyframe values (drop tangents) and interpolate linearly.
+                values = values.chunks_exact(3).map(|c| c[1]).collect();
+                warnings.push(format!("GLB animation '{}': CUBICSPLINE is approximated as LINEAR", name));
+            }
+            if times.is_empty() || values.len() != times.len() {
+                warnings.push(format!("GLB animation '{}' has mismatched keyframes", name));
+                continue;
+            }
+            duration = duration.max(times[times.len() - 1]);
+            channels.push(Channel { node: node as usize, path, step: interp == "STEP", times, values });
+        }
+        if !channels.is_empty() {
+            clips.push(Clip { name, duration, channels });
+        }
+    }
+    clips
 }
 
 #[cfg(test)]

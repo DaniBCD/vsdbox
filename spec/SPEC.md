@@ -129,6 +129,8 @@ on_trigger(zone, other) { ... }
 Loops must be statically bounded: `for i in 0..16 { ... }` or `for e in state.enemies { ... }`.  
 List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if full), `.get(i) -> T`, `.set(i, v)`, `.remove_swap(i)`, `.clear()` (out-of-bounds traps with `E_BOUNDS_EXCEEDED`).
 
+Animated GLB: `import_glb` keeps skins + TRS clips (LINEAR/STEP), visual only. Clips `idle`/`walk`/`run` auto-play by speed; `play_anim(e, "clip")` plays any clip once. Model faces +Z. Only `at`/`rot`/`scale` keep the skeleton; collider = rest pose.
+
 ## 5. Host Stdlib
 - Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)` (moving kinematic platforms automatically carry riders deterministically), `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
 - World, Destruction & NPC AI (deterministic): `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `has_los(from, to) -> bool` (unobstructed line-of-sight query), `move_towards(e, target, speed)`, `steer_avoid(e, target, speed[, avoid_dist=2.2])` (multi-feeler obstacle avoidance in 3D XZ or 2D XY), `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + SFX + hitstop + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.

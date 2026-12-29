@@ -32,6 +32,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vsdbox_abi::InputFrame;
 use vsdbox_dsl::ir::{CompiledGame, HudWidgetConfig, HudWidgetKind, PlayerMode, VisualAnim};
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy::mesh::VertexAttributeValues;
+use vsdbox_geom::skin::SkinData;
 use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
 use vsdbox_render::hud as shared_hud;
 use vsdbox_sim::LiveSession;
@@ -121,6 +125,8 @@ struct AssetRegistry {
         )>,
     >,
     rig_has_weapon: HashMap<String, bool>,
+    skinned_parts: HashMap<String, SkinnedPart>,
+    skinned_joints: HashMap<u32, Vec<Entity>>,
     player_mesh: Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>,
     prefab_anims: HashMap<u32, VisualAnim>,
     prefab_trails: HashMap<u32, [f32; 3]>,
@@ -259,6 +265,21 @@ struct HudBannerContainer {
 
 #[derive(Component)]
 struct SimVisualEntity;
+
+/// Joint of a GPU-skinned `.glb` instance, posed every frame from the snapshot.
+#[derive(Component)]
+struct SkinJoint;
+
+/// Bevy's per-mesh joint limit for GPU skinning.
+const MAX_SKIN_JOINTS: usize = 256;
+
+#[derive(Clone)]
+struct SkinnedPart {
+    skin: std::sync::Arc<SkinData>,
+    /// Filled by `register_skin_bindposes`.
+    inverse_bindposes: Option<Handle<SkinnedMeshInverseBindposes>>,
+    subs: Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+}
 
 #[derive(Component)]
 struct MainCamera;
@@ -411,7 +432,7 @@ fn main() {
                 update_hud,
             ),
         )
-        .add_systems(FixedUpdate, step_simulation_and_sync)
+        .add_systems(FixedUpdate, (register_skin_bindposes, step_simulation_and_sync).chain())
         .run();
 }
 
@@ -949,6 +970,8 @@ fn clear_active_scene(
     registry.part_meshes.clear();
     registry.rig_limbs.clear();
     registry.rig_has_weapon.clear();
+    registry.skinned_parts.clear();
+    registry.skinned_joints.clear();
     registry.prefab_anims.clear();
     registry.prefab_trails.clear();
     registry.last_trail_pos.clear();
@@ -1081,6 +1104,31 @@ fn load_game_into_scene(
         if let Some(col) = pf.trail_color {
             registry.prefab_trails.insert(pf.id, col);
         }
+    }
+
+    for (name, gm) in &game.parts {
+        let Some(skin) = gm.skin.as_ref() else { continue };
+        if skin.joints.len() > MAX_SKIN_JOINTS {
+            eprintln!("warning: part '{name}' has {} joints (max {MAX_SKIN_JOINTS}); drawn in rest pose", skin.joints.len());
+            continue;
+        }
+        let subs = build_skinned_submeshes(
+            gm,
+            skin,
+            meshes,
+            materials,
+            images,
+            &game_textures,
+            &mut registry.living_materials,
+        );
+        registry.skinned_parts.insert(
+            name.clone(),
+            SkinnedPart {
+                skin: std::sync::Arc::new((**skin).clone()),
+                inverse_bindposes: None,
+                subs,
+            },
+        );
     }
 
     for (name, gm) in &game.parts {
@@ -3805,6 +3853,18 @@ struct SkySyncParams<'w, 's> {
     sun_q: Query<'w, 's, &'static mut DirectionalLight, With<SunLight>>,
 }
 
+fn register_skin_bindposes(
+    mut registry: ResMut<AssetRegistry>,
+    mut assets: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+) {
+    for part in registry.skinned_parts.values_mut() {
+        if part.inverse_bindposes.is_none() {
+            let ibms: Vec<Mat4> = part.skin.inverse_bind.iter().map(Mat4::from_cols_array).collect();
+            part.inverse_bindposes = Some(assets.add(SkinnedMeshInverseBindposes::from(ibms)));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_simulation_and_sync(
     mut launcher: ResMut<LauncherState>,
@@ -3819,7 +3879,8 @@ fn step_simulation_and_sync(
     mut hitstop: ResMut<HitstopState>,
     mut audio: ResMut<AudioResource>,
     mut visuals: Query<(&mut Transform, &mut Visibility), (With<SimVisualEntity>, Without<PointLight>)>,
-    mut dyn_lights: Query<(&mut Transform, &mut PointLight), Without<SimVisualEntity>>,
+    mut dyn_lights: Query<(&mut Transform, &mut PointLight), (Without<SimVisualEntity>, Without<SkinJoint>)>,
+    mut joint_tfs: Query<&mut Transform, (With<SkinJoint>, Without<SimVisualEntity>, Without<PointLight>)>,
 ) {
     if launcher.screen != AppScreen::Playing || launcher.paused {
         return;
@@ -4261,6 +4322,60 @@ fn step_simulation_and_sync(
             Visibility::Inherited
         };
 
+        let skinned = match (&ent.rig_name, &ent.part_name) {
+            (None, Some(p)) => registry.skinned_parts.get(p).cloned(),
+            _ => None,
+        };
+        if let Some(part) = skinned {
+            let Some(inverse_bindposes) = part.inverse_bindposes.clone() else { continue };
+            let (pose, rot) = skin_pose(&part.skin, ent, rot, t_secs);
+            if let Some(&root) = registry.spawned.get(&ent.entity_id) {
+                if let Ok((mut tf, mut vis)) = visuals.get_mut(root) {
+                    tf.translation = pos;
+                    tf.rotation = rot;
+                    tf.scale = vis_scale;
+                    *vis = target_vis;
+                }
+                if let Some(ids) = registry.skinned_joints.get(&ent.entity_id) {
+                    for (&id, local) in ids.iter().zip(pose) {
+                        if let Ok(mut tf) = joint_tfs.get_mut(id) {
+                            *tf = local;
+                        }
+                    }
+                }
+            } else {
+                let joints: Vec<Entity> = pose
+                    .into_iter()
+                    .map(|tf| commands.spawn((tf, SkinJoint)).id())
+                    .collect();
+                let root = commands
+                    .spawn((
+                        Transform::from_translation(pos).with_rotation(rot).with_scale(vis_scale),
+                        target_vis,
+                        SimVisualEntity,
+                    ))
+                    .add_children(&joints)
+                    .with_children(|cb| {
+                        for (mesh_h, mat_h) in part.subs {
+                            cb.spawn((
+                                Mesh3d(mesh_h),
+                                MeshMaterial3d(mat_h),
+                                SkinnedMesh {
+                                    inverse_bindposes: inverse_bindposes.clone(),
+                                    joints: joints.clone(),
+                                },
+                                // Bind-pose bounds do not cover animated poses.
+                                NoFrustumCulling,
+                            ));
+                        }
+                    })
+                    .id();
+                registry.spawned.insert(ent.entity_id, root);
+                registry.skinned_joints.insert(ent.entity_id, joints);
+            }
+            continue;
+        }
+
         if let Some(ref rname) = ent.rig_name {
             if let Some(rig_def) = registry.rig_limbs.get(rname).cloned() {
                 let has_weapon = registry.rig_has_weapon.get(rname).copied().unwrap_or(false);
@@ -4478,6 +4593,7 @@ fn step_simulation_and_sync(
         .collect();
     for id in stale {
         registry.spawned_rig_limbs.remove(&id);
+        registry.skinned_joints.remove(&id);
         if let Some(bevy_ent) = registry.spawned.remove(&id) {
             commands.entity(bevy_ent).despawn();
         }
@@ -5089,6 +5205,63 @@ fn update_hud(
 // ============================================================================
 // MULTI-MATERIAL MESH & PROCEDURAL PBR TEXTURE BAKING (NORMAL + MR + CLEARCOAT)
 // ============================================================================
+
+/// Same per-material split as `build_part_submeshes`, with vertices in bind space plus joint data.
+fn build_skinned_submeshes(
+    gm: &GeomMesh,
+    skin: &SkinData,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    game_textures: &[Handle<Image>],
+    living_materials: &mut Vec<(Handle<StandardMaterial>, LivingMatKind, LinearRgba)>,
+) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
+    let mut bind = gm.clone();
+    bind.skin = None;
+    bind.positions = skin.bind_positions.clone();
+    bind.normals = skin.bind_normals.clone();
+    let subs = build_part_submeshes(&bind, meshes, materials, images, game_textures, living_materials);
+    // `build_part_submeshes` emits one submesh per non-empty material, three vertices per triangle.
+    let last = gm.material_palette().len() - 1;
+    let mut buckets: Vec<Vec<[u32; 3]>> = vec![Vec::new(); last + 1];
+    for (ti, &tri) in gm.triangles.iter().enumerate() {
+        buckets[(gm.tri_materials.get(ti).copied().unwrap_or(0) as usize).min(last)].push(tri);
+    }
+    for ((mesh_h, _), tris) in subs.iter().zip(buckets.into_iter().filter(|b| !b.is_empty())) {
+        let Some(mut mesh) = meshes.get_mut(mesh_h) else { continue };
+        let corners: Vec<usize> = tris.iter().flatten().map(|&v| v as usize).collect();
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(corners.iter().map(|&v| skin.vertex_joints[v]).collect()),
+        );
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+            corners.iter().map(|&v| skin.vertex_weights[v]).collect::<Vec<[f32; 4]>>(),
+        );
+    }
+    subs
+}
+
+/// Joint transforms and root rotation for a skinned entity.
+fn skin_pose(
+    skin: &SkinData,
+    ent: &vsdbox_sim::EntitySnapshot,
+    fallback: Quat,
+    t_secs: f32,
+) -> (Vec<Transform>, Quat) {
+    let action = ent.active_anim.as_ref().map(|(k, a)| (k.as_str(), *a));
+    let speed = ent.velocity[0].hypot(ent.velocity[2]);
+    let pose = skin
+        .joint_globals(skin.select_clip(action, speed, t_secs))
+        .iter()
+        .map(|m| Transform::from_matrix(Mat4::from_cols_array(m)))
+        .collect();
+    // glTF characters face +Z, hence the half turn over the movement yaw.
+    let rot = ent
+        .facing_yaw
+        .map_or(fallback, |yaw| Quat::from_rotation_y(yaw + std::f32::consts::PI));
+    (pose, rot)
+}
 
 fn build_part_submeshes(
     gm: &GeomMesh,

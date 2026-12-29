@@ -402,6 +402,7 @@ fn polygons_to_mesh(polys: &[Polygon], materials: Vec<Material>) -> GeomMesh {
 
     let primary = materials.first().cloned().unwrap_or_default();
     GeomMesh {
+        skin: None,
         positions,
         triangles,
         normals: Vec::new(),
