@@ -555,7 +555,7 @@ fn check_pure_expr(expr: &Expr, span: Span) -> Result<(), Diagnostic> {
         Expr::Call { name, args, .. } => {
             let impure = matches!(
                 name.as_str(),
-                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "rand_f32" | "rand_range"
+                "set_pos" | "set_rot" | "set_vel" | "apply_force" | "apply_impulse" | "set_gravity" | "set_wheel_drive" | "spawn" | "despawn" | "load_group" | "unload_group" | "unload_groups" | "explode" | "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" | "rand_f32" | "rand_range"
             );
             if impure {
                 return Err(Diagnostic::error(
@@ -1801,6 +1801,8 @@ fn eval_prefab_with_env(
     let mut collider = ColliderKind::Auto;
     let mut trigger = false;
     let mut destructible = false;
+    let mut anim = VisualAnim::None;
+    let mut trail_color: Option<[f32; 3]> = None;
     let mut friction = 0.7;
     let mut restitution = 0.1;
     let mut linear_damping = 0.05;
@@ -1896,6 +1898,87 @@ fn eval_prefab_with_env(
                     destructible = eval_const_val(e, env)?.as_bool().unwrap_or(false);
                 }
             }
+            "anim" => match v {
+                PropValue::Expr(Expr::Str(s, _)) | PropValue::Expr(Expr::Ident(s, _)) => {
+                    anim = match s.to_ascii_lowercase().as_str() {
+                        "none" => VisualAnim::None,
+                        "spin" => VisualAnim::Spin { deg_per_sec: 90.0 },
+                        "bob" => VisualAnim::Bob { amp: 0.22, hz: 2.2 },
+                        "spin_bob" | "float" => VisualAnim::SpinBob {
+                            deg_per_sec: 90.0,
+                            amp: 0.22,
+                            hz: 2.2,
+                        },
+                        "pulse" => VisualAnim::Pulse { amp: 0.12, hz: 3.0 },
+                        other => {
+                            return Err(Diagnostic::error(
+                                "E_BAD_ANIM",
+                                format!("unknown prefab anim '{}'", other),
+                                Some(span.line),
+                                Some(span.col),
+                                Some("Valid anims: spin, bob, spin_bob, pulse, none (or spin(deg), bob(amp, hz), spin_bob(deg, amp, hz), pulse(amp, hz))".to_string()),
+                            ));
+                        }
+                    };
+                }
+                PropValue::Call { name, args } => {
+                    anim = match name.to_ascii_lowercase().as_str() {
+                        "spin" => VisualAnim::Spin {
+                            deg_per_sec: opt_arg_f32_env(args, 0, Some("speed"), env).unwrap_or(90.0),
+                        },
+                        "bob" => VisualAnim::Bob {
+                            amp: opt_arg_f32_env(args, 0, Some("amp"), env).unwrap_or(0.22),
+                            hz: opt_arg_f32_env(args, 1, Some("hz"), env).unwrap_or(2.2),
+                        },
+                        "spin_bob" | "float" => VisualAnim::SpinBob {
+                            deg_per_sec: opt_arg_f32_env(args, 0, Some("speed"), env).unwrap_or(90.0),
+                            amp: opt_arg_f32_env(args, 1, Some("amp"), env).unwrap_or(0.22),
+                            hz: opt_arg_f32_env(args, 2, Some("hz"), env).unwrap_or(2.2),
+                        },
+                        "pulse" => VisualAnim::Pulse {
+                            amp: opt_arg_f32_env(args, 0, Some("amp"), env).unwrap_or(0.12),
+                            hz: opt_arg_f32_env(args, 1, Some("hz"), env).unwrap_or(3.0),
+                        },
+                        other => {
+                            return Err(Diagnostic::error(
+                                "E_BAD_ANIM",
+                                format!("unknown prefab anim '{}'", other),
+                                Some(span.line),
+                                Some(span.col),
+                                Some("Valid anims: spin(...), bob(...), spin_bob(...), pulse(...)".to_string()),
+                            ));
+                        }
+                    };
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E_BAD_ANIM",
+                        "prefab `anim:` must be an anim name or call like `spin(90.0)` or `spin_bob`",
+                        Some(span.line),
+                        Some(span.col),
+                        None,
+                    ));
+                }
+            },
+            "trail" => {
+                if let PropValue::Expr(e) = v {
+                    let val = eval_const_val(e, env)?;
+                    if let ConstVal::Str(s) = val {
+                        match vsdbox_geom::parse_hex_color(&s) {
+                            Ok(rgb) => trail_color = Some(rgb),
+                            Err(msg) => {
+                                return Err(Diagnostic::error(
+                                    "E_BAD_COLOR",
+                                    format!("invalid prefab trail color '{}': {}", s, msg),
+                                    Some(span.line),
+                                    Some(span.col),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             "friction" => {
                 if let PropValue::Expr(e) = v {
                     friction = eval_const_f32_env(e, env)?;
@@ -1962,6 +2045,8 @@ fn eval_prefab_with_env(
         collider,
         trigger,
         destructible,
+        anim,
+        trail_color,
         friction,
         restitution,
         linear_damping,
@@ -2896,7 +2981,7 @@ fn check_expr(
                 "explode" => Ok(TypeExpr::I32),
                 "count_in_radius" => Ok(TypeExpr::I32),
                 "find_in_radius" => Ok(TypeExpr::Opt(Box::new(TypeExpr::Entity))),
-                "vfx" | "camera_shake" => Ok(TypeExpr::Unit),
+                "vfx" | "camera_shake" | "floating_text" | "hitstop" | "sfx" => Ok(TypeExpr::Unit),
                 "has_tag" => Ok(TypeExpr::Bool),
                 "f32" => {
                     if !matches!(arg_tys.first(), Some(TypeExpr::I32 | TypeExpr::F32)) {

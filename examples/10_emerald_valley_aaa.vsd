@@ -102,9 +102,9 @@ prefab pillar_p { mesh: marble_pillar(5.4), body: static, collider: box }
 prefab wall_p(w: f32) { mesh: brick_ruin_wall(w, 3.2), body: static, collider: box }
 prefab lintel_p { mesh: temple_arch_lintel, body: static, collider: box }
 prefab tree_p { mesh: pine_tree, body: decorative }
-prefab brazier_p { mesh: brazier_flame, body: decorative }
-prefab relic_p { mesh: relic_orb, body: static, collider: sphere, trigger: true, tags: ["relic"] }
-prefab barrel_p { mesh: volatile_barrel, body: dynamic(mass=4.0), collider: box, destructible: true, tags: ["barrel"] }
+prefab brazier_p { mesh: brazier_flame, body: decorative, anim: pulse(0.08, 3.2) }
+prefab relic_p { mesh: relic_orb, body: static, collider: sphere, trigger: true, anim: spin_bob(95.0, 0.22, 1.8), tags: ["relic"] }
+prefab barrel_p { mesh: volatile_barrel, body: dynamic(mass=4.0), collider: box, destructible: true, trail: "#ff7733", tags: ["barrel"] }
 
 entity ground: terrain_p at (0.0, -1.8, 0.0)
 entity water: water_p at (0.0, -0.30, 2.0)
@@ -200,7 +200,7 @@ hud {
 }
 
 // ============================================================================
-// 6. RULES: PLASMA BLASTS WITH AUTO VFX + CAMERA SHAKE + RELIC COLLECTION
+// 6. RULES: PLASMA BLASTS WITH AUTO VFX + CAMERA SHAKE + SFX + FLOATING TEXT
 // ============================================================================
 
 on_input(inp) {
@@ -219,20 +219,24 @@ on_tick(dt) {
   if state.want_fire && state.blast_cooldown == 0 && state.energy >= 25 {
     state.blast_cooldown = 18
     state.energy = state.energy - 25
+    sfx("laser", 1.05, 0.72)
     let origin = (p.x, p.y + 0.35, p.z - 0.6)
     let target = (p.x, 1.1, p.z - 6.0)
     if let hit = raycast(origin, (0.0, -0.05, -1.0), 16.0) {
       let broken = explode(hit.point, 5.0, 24.0)
       if broken > 0 {
         state.score = state.score + broken * 150
+        floating_text("BOOM!", hit.point, "#ffd166")
       } else {
         vfx("sparks", hit.point, "#38e8ff", 0.9)
+        sfx("hit", 1.1, 0.65)
         camera_shake(0.22, 0.16)
       }
     } else {
       let broken = explode(target, 5.0, 24.0)
       if broken > 0 {
         state.score = state.score + broken * 150
+        floating_text("BOOM!", target, "#ffd166")
       } else {
         vfx("sparks", target, "#38e8ff", 0.8)
       }
@@ -247,6 +251,9 @@ on_tick(dt) {
     state.score = state.score + 500
     vfx("ring", (0.0, 1.4, -7.2), "#22f0ff", 1.8)
     vfx("sparks", (0.0, 1.6, -7.2), "#ffd166", 1.4)
+    floating_text("+500 RELIC!", (0.0, 2.2, -7.2), "#22f0ff")
+    sfx("win", 1.0, 0.9)
+    hitstop(55.0)
     camera_shake(0.32, 0.24)
     despawn(relic_core)
   }

@@ -52,6 +52,8 @@ prefab crate(col: color, h: f32) {
   collider: box                   // auto | box | sphere | capsule | convex | trimesh
   trigger: false                  // true => sensor only, fires on_trigger
   destructible: false             // true => destroyed by explode() with real collider removal + "destructible" tag
+  anim: spin_bob(90, 0.2, 2.0)    // optional visual-only anim: spin | bob | spin_bob | pulse | none
+  trail: "#38e8ff"                // optional visual-only glowing motion trail hex color
   friction: 0.7
   restitution: 0.1
   tags: ["movable"]
@@ -115,8 +117,8 @@ List methods on `state.<list>`: `.len() -> i32`, `.push(v) -> bool` (false if fu
 
 ## 5. Host Stdlib
 - Physics: `pos(e)`, `vel(e)`, `rot(e)` (Euler deg), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, v)`, `apply_impulse(e, v)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
-- World & Destruction: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
-- Visual VFX & Game Feel (purely visual, never affects physics or `state_hash`): `vfx(kind, at[, color[, scale]])` (`kind`: `"explosion"|"sparks"|"smoke"|"ring"|"hit"|"dust"`), `camera_shake(intensity[, duration])`.
+- World & Destruction: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, tag)`, `raycast(orig, dir, max_dist) -> opt<Hit>`, `explode(center, radius, force) -> i32` (despawns `destructible: true` colliders in radius, pushes dynamic bodies, and auto-emits explosion VFX + SFX + hitstop + camera shake), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
+- Visual VFX, Game Feel & Procedural Audio (purely cosmetic, never affects physics or `state_hash`): `vfx(kind, at[, color[, scale]])` (`"explosion"|"sparks"|"smoke"|"ring"|"hit"|"dust"`), `camera_shake(intensity[, duration])`, `floating_text(msg, at[, color])`, `hitstop(ms)`, `sfx(kind[, pitch[, volume]])` (`"explosion"|"laser"|"jump"|"pickup"|"hit"|"win"|"click"`).
 - Math/RNG (deterministic `libm`): `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp`, `abs`, `min`, `max`, `len`, `norm`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32()`, `rand_range(a, b)`.
 
 ## 6. Contracts, Scenarios & Fuzzing
@@ -149,5 +151,5 @@ Implicit invariants always checked: `no_nan_transforms`, `within_fuel_budget`, `
 1. Write/edit `.vsd`.
 2. Run `vsdbox check game.vsd --json` to fix syntax, types, and geometry warnings (`wt`, `gap`, `overlap`).
 3. Run `vsdbox verify game.vsd --json` to run scenarios, contracts, and fuzzing.
-4. Optionally inspect PNGs from `capture:` or `vsdbox render`. Repeat until `verdict == "PASS"`.
+4. Optionally inspect PNGs (`vsdbox render`) or animated GIF clips (`vsdbox clip game.vsd --out demo.gif`, zero GPU / zero ffmpeg). Repeat until `verdict == "PASS"`.
 

@@ -112,6 +112,8 @@ cargo run --bin vsdbox -- play out/car.vsdpkg
 | `Q` | Acción alternativa / Cambiar de arma |
 | `C` | Cambiar entre cámaras definidas en el `.vsd` |
 | `R` | Reiniciar la partida |
+| `M` | Silenciar / activar audio procedural (`sfx`) |
+| `F12` | Guardar captura 1280×720 PNG en `~/.vsdbox/screenshots/` |
 | `ESC` | Menú de pausa (`Resume`, `Restart`, `Switch Camera`, `Back to Library`, `Quit`) |
 
 ---
@@ -142,21 +144,24 @@ python3 bench/eval_agent.py path/to/agent_submission.vsd
 ## Uso CLI desde código fuente
 
 ```bash
-# 1. Leer la especificación compacta (~1.5k tokens)
+# 1. Leer la especificación compacta (~1.8k tokens)
 cargo run --bin vsdbox -- spec
 
-# 2. Verificar un modo y capturar PNGs headless (sombras + PBR + bloom sin GPU)
-cargo run --bin vsdbox -- verify examples/07_cs_dust_tactical.vsd --capture-dir out/
+# 2. Verificar un modo y capturar PNGs headless (sombras + SSAO + PBR + bloom sin GPU)
+cargo run --bin vsdbox -- verify examples/10_emerald_valley_aaa.vsd --capture-dir out/
 
-# 3. Empaquetar como cartucho verificado .vsdpkg e inspeccionarlo
+# 3. Grabar un clip animado GIF determinista (cero GPU, cero ffmpeg)
+cargo run --release --bin vsdbox -- clip examples/10_emerald_valley_aaa.vsd --cam vista --from 0 --to 180 --fps 15 --out out/valley.gif
+
+# 4. Empaquetar como cartucho verificado .vsdpkg e inspeccionarlo
 cargo run --bin vsdbox -- pack examples/01_physics_car.vsd --out out/car.vsdpkg
 cargo run --bin vsdbox -- inspect out/car.vsdpkg
 
-# 4. Ejecutar toda la suite de tests
+# 5. Ejecutar toda la suite de tests
 cargo test --workspace --exclude vsdbox-client
 cargo test -p vsdbox-client
 
-# 5. Arrancar el servidor MCP por stdio
+# 6. Arrancar el servidor MCP por stdio
 cargo run --quiet --bin vsdbox -- mcp
 ```
 

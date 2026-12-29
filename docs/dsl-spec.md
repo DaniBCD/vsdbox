@@ -115,9 +115,12 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 - Detalle y normales: `bevel(all|vertical|top|bottom, r, segs=4)`, `smooth(angle=60.0)` / `flat()` (suavizado automático de normales por ángulo de arista, `42°` por defecto).
 - Material PBR + mapas procedurales (Normal Map + Roughness/Metallic Map + Clearcoat): `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, clearcoat=0.0, pattern="solid", scale=1.0)` con 15 patrones: `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`, `"brick"`, `"wood"`, `"grass"`, `"water"`, `"sand"`, `"marble"`.
 
-**VFX y Game Feel (puramente visuales, no alteran física ni `state_hash`):**
+**VFX, Game Feel y Audio Procedural (puramente cosméticos, no alteran física ni `state_hash`):**
 - `vfx(kind, at[, color[, scale]])` — emite ráfagas visuales (`"explosion"`, `"sparks"`, `"smoke"`, `"ring"`, `"hit"`, `"dust"`) renderizadas como partículas 3D/2D + ondas expansivas + flashes en Bevy y *billboards* volumétricos con luz transitoria en CPU.
-- `camera_shake(intensity[, duration])` — sacudida de cámara amortiguada en el cliente Bevy (también disparada automáticamente por `explode()`).
+- `camera_shake(intensity[, duration])` y `hitstop(ms)` — sacudida de cámara amortiguada y micro-pausa de impacto en Bevy (disparadas también automáticamente por `explode()`).
+- `floating_text(msg, at[, color])` — texto flotante de combate/puntuación proyectado en mundo (`"+500 RELIC!"`, `"BOOM!"`) tanto en Bevy como en renders/GIFs CPU.
+- `sfx(kind[, pitch[, volume]])` — sintetizador de audio procedural cero-assets en WAV PCM (`"explosion"`, `"laser"`, `"jump"`, `"pickup"`, `"hit"`, `"win"`, `"click"`), disparado automáticamente por `explode()` y silenciable con `M` en el cliente.
+- Propiedades visuales en `prefab`: `anim: spin|bob|spin_bob|pulse` (o parametrizadas como `spin_bob(95.0, 0.22, 1.8)`) y `trail: "#rrggbb"` (estela luminosa automática tras entidades en movimiento).
 
 **Checks geométricos automáticos (Capa 1):**
 Cada `part` evaluado reporta automáticamente en JSON:

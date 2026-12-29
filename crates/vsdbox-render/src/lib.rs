@@ -1,9 +1,10 @@
+pub mod gif;
 pub mod hud;
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use vsdbox_dsl::ir::{CameraConfig, CompiledGame, WorldSpace};
+use vsdbox_dsl::ir::{CameraConfig, CompiledGame, VisualAnim, WorldSpace};
 use vsdbox_geom::{GeomMesh, Material, SurfacePattern};
 use vsdbox_sim::SceneSnapshot;
 
@@ -273,15 +274,15 @@ impl ShadowMap {
         (sx, sy, lz)
     }
 
-    fn rasterize_mesh(&mut self, mesh: &GeomMesh, pos: V3, rot: [f32; 4]) {
+    fn rasterize_mesh(&mut self, mesh: &GeomMesh, pos: V3, rot: [f32; 4], scale: f32) {
         for (ti, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
             let m = mesh.tri_material(ti);
             if m.opacity < 0.85 {
                 continue;
             }
-            let p0 = quat_rotate(rot, arr_to_v3(mesh.positions[i0 as usize])).add(pos);
-            let p1 = quat_rotate(rot, arr_to_v3(mesh.positions[i1 as usize])).add(pos);
-            let p2 = quat_rotate(rot, arr_to_v3(mesh.positions[i2 as usize])).add(pos);
+            let p0 = quat_rotate(rot, arr_to_v3(mesh.positions[i0 as usize]).mul(scale)).add(pos);
+            let p1 = quat_rotate(rot, arr_to_v3(mesh.positions[i1 as usize]).mul(scale)).add(pos);
+            let p2 = quat_rotate(rot, arr_to_v3(mesh.positions[i2 as usize]).mul(scale)).add(pos);
             let s0 = self.project(p0);
             let s1 = self.project(p1);
             let s2 = self.project(p2);
@@ -566,6 +567,15 @@ pub fn render_snapshot_rgba(
         }
     }
 
+    // Precompute prefab visual animations (`spin`, `bob`, `spin_bob`, `pulse`)
+    let prefab_anims: std::collections::HashMap<u32, VisualAnim> = game
+        .prefabs
+        .iter()
+        .filter(|p| p.anim != VisualAnim::None)
+        .map(|p| (p.id, p.anim))
+        .collect();
+    let t_secs = snapshot.tick as f32 / (game.world.tick_hz.max(1) as f32);
+
     // 3. Build directional shadow map centered near camera focus
     let focus = cam.eye.add(cam.forward.mul(22.0));
     let mut shadow_map = ShadowMap::new(focus, sky.sun_dir, 48.0);
@@ -579,8 +589,17 @@ pub fn render_snapshot_rgba(
             None => None,
         };
         let Some(mesh) = mesh_opt else { continue };
-        let pos = V3(ent.position[0], ent.position[1], ent.position[2]);
-        shadow_map.rasterize_mesh(mesh, pos, ent.rotation);
+        let anim = ent
+            .prefab_id
+            .and_then(|pid| prefab_anims.get(&pid).copied())
+            .unwrap_or(VisualAnim::None);
+        let (pos, rot, scale) = apply_visual_anim(
+            V3(ent.position[0], ent.position[1], ent.position[2]),
+            ent.rotation,
+            anim,
+            t_secs,
+        );
+        shadow_map.rasterize_mesh(mesh, pos, rot, scale);
     }
 
     // 4. Render opaque pass first, then transparent/trigger pass (per-triangle material support!)
@@ -613,14 +632,23 @@ pub fn render_snapshot_rgba(
                 continue;
             }
 
-            let pos = V3(ent.position[0], ent.position[1], ent.position[2]);
-            let rot = ent.rotation;
+            let anim = ent
+                .prefab_id
+                .and_then(|pid| prefab_anims.get(&pid).copied())
+                .unwrap_or(VisualAnim::None);
+            let (pos, rot, scale) = apply_visual_anim(
+                V3(ent.position[0], ent.position[1], ent.position[2]),
+                ent.rotation,
+                anim,
+                t_secs,
+            );
 
             rasterize_mesh(
                 mesh,
                 vnorms,
                 pos,
                 rot,
+                scale,
                 ent.is_trigger,
                 transparent_pass,
                 &cam,
@@ -640,7 +668,10 @@ pub fn render_snapshot_rgba(
         apply_ssao(&mut color_buf, &depth_buf, w, h);
     }
 
-    // 4c. Volumetric VFX bursts (explosions, shockwave rings, sparks, smoke)
+    // 4c. Glowing motion trails & volumetric VFX bursts (picked up by HDR bloom!)
+    if !snapshot.trails.is_empty() {
+        draw_entity_trails(&snapshot.trails, &cam, w, h, &mut color_buf, &depth_buf);
+    }
     if !snapshot.vfx.is_empty() {
         draw_vfx_billboards(&snapshot.vfx, &cam, w, h, &mut color_buf, &depth_buf);
     }
@@ -664,6 +695,9 @@ pub fn render_snapshot_rgba(
             rgba.push(aces_to_u8(c[2] * vig));
             rgba.push(255);
         }
+    }
+    if !snapshot.floating_texts.is_empty() {
+        draw_floating_texts(&snapshot.floating_texts, &cam, w, h, &mut rgba);
     }
     if opts.show_hud {
         hud::draw_hud_overlay(&mut rgba, w, h, game, snapshot);
@@ -724,6 +758,47 @@ pub fn render_snapshot_to_png(
     render_snapshot_to_png_timed(game, snapshot, cam_cfg, opts, out_path).map(|_| ())
 }
 
+/// Multiply two unit quaternions `a * b` in `[x, y, z, w]` format.
+#[inline]
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+fn apply_visual_anim(pos: V3, rot: [f32; 4], anim: VisualAnim, t_secs: f32) -> (V3, [f32; 4], f32) {
+    match anim {
+        VisualAnim::None => (pos, rot, 1.0),
+        VisualAnim::Spin { deg_per_sec } => {
+            let half = (deg_per_sec * t_secs).to_radians() * 0.5;
+            let qy = [0.0, half.sin(), 0.0, half.cos()];
+            (pos, quat_mul(rot, qy), 1.0)
+        }
+        VisualAnim::Bob { amp, hz } => {
+            let dy = (t_secs * hz * std::f32::consts::TAU).sin() * amp;
+            (V3(pos.0, pos.1 + dy, pos.2), rot, 1.0)
+        }
+        VisualAnim::SpinBob {
+            deg_per_sec,
+            amp,
+            hz,
+        } => {
+            let half = (deg_per_sec * t_secs).to_radians() * 0.5;
+            let qy = [0.0, half.sin(), 0.0, half.cos()];
+            let dy = (t_secs * hz * std::f32::consts::TAU).sin() * amp;
+            (V3(pos.0, pos.1 + dy, pos.2), quat_mul(rot, qy), 1.0)
+        }
+        VisualAnim::Pulse { amp, hz } => {
+            let sc = (1.0 + (t_secs * hz * std::f32::consts::TAU).sin() * amp).max(0.25);
+            (pos, rot, sc)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ClipVert {
     cam: V3,
@@ -737,6 +812,7 @@ fn rasterize_mesh(
     vnorms: &[[f32; 3]],
     pos: V3,
     rot: [f32; 4],
+    scale: f32,
     is_trigger: bool,
     transparent_pass: bool,
     cam: &CameraBasis,
@@ -759,9 +835,9 @@ fn rasterize_mesh(
             continue;
         }
 
-        let p0 = quat_rotate(rot, arr_to_v3(mesh.positions[i0 as usize])).add(pos);
-        let p1 = quat_rotate(rot, arr_to_v3(mesh.positions[i1 as usize])).add(pos);
-        let p2 = quat_rotate(rot, arr_to_v3(mesh.positions[i2 as usize])).add(pos);
+        let p0 = quat_rotate(rot, arr_to_v3(mesh.positions[i0 as usize]).mul(scale)).add(pos);
+        let p1 = quat_rotate(rot, arr_to_v3(mesh.positions[i1 as usize]).mul(scale)).add(pos);
+        let p2 = quat_rotate(rot, arr_to_v3(mesh.positions[i2 as usize]).mul(scale)).add(pos);
 
         let e1 = p1.sub(p0);
         let e2 = p2.sub(p0);
@@ -1656,6 +1732,121 @@ fn draw_vfx_billboards(
                 }
             }
         }
+    }
+}
+
+/// Draw glowing tapered motion trails for entities whose prefab declares `trail: "#rrggbb"`.
+fn draw_entity_trails(
+    trails: &[vsdbox_sim::EntityTrail],
+    cam: &CameraBasis,
+    w: usize,
+    h: usize,
+    color_buf: &mut [[f32; 3]],
+    depth_buf: &[f32],
+) {
+    let wf = w as f32;
+    let hf = h as f32;
+
+    for tr in trails {
+        let n = tr.points.len();
+        if n < 2 {
+            continue;
+        }
+        let col = [
+            tr.color[0].clamp(0.0, 1.0).powf(2.2),
+            tr.color[1].clamp(0.0, 1.0).powf(2.2),
+            tr.color[2].clamp(0.0, 1.0).powf(2.2),
+        ];
+        for seg in 0..(n - 1) {
+            let a = V3(tr.points[seg][0], tr.points[seg][1], tr.points[seg][2]);
+            let b = V3(
+                tr.points[seg + 1][0],
+                tr.points[seg + 1][1],
+                tr.points[seg + 1][2],
+            );
+            for sub in 0..3 {
+                let st = sub as f32 / 3.0;
+                let wp = V3(
+                    a.0 + (b.0 - a.0) * st,
+                    a.1 + (b.1 - a.1) * st,
+                    a.2 + (b.2 - a.2) * st,
+                );
+                let cp = cam.world_to_cam(wp);
+                if cp.2 < 0.2 {
+                    continue;
+                }
+                let (sx, sy, z) = cam.project(cp, wf, hf);
+                let frac = (seg as f32 + st) / ((n - 1) as f32);
+                let world_r = 0.08 + 0.16 * frac;
+                let px_r = if let Some(half_h) = cam.ortho_half_h {
+                    (world_r / half_h) * (hf * 0.5)
+                } else {
+                    (world_r / (z * cam.tan_half_fov)) * (hf * 0.5)
+                }
+                .clamp(1.5, 18.0);
+                let min_x = (sx - px_r).floor().max(0.0) as usize;
+                let max_x = (sx + px_r).ceil().min((w - 1) as f32) as usize;
+                let min_y = (sy - px_r).floor().max(0.0) as usize;
+                let max_y = (sy + px_r).ceil().min((h - 1) as f32) as usize;
+                let inv_r = 1.0 / px_r;
+                let intensity = (0.35 + 1.45 * frac * frac) * 0.65;
+                for y in min_y..=max_y {
+                    let dy = (y as f32 + 0.5 - sy) * inv_r;
+                    let row = y * w;
+                    for x in min_x..=max_x {
+                        let dx = (x as f32 + 0.5 - sx) * inv_r;
+                        let r2 = dx * dx + dy * dy;
+                        if r2 > 1.0 {
+                            continue;
+                        }
+                        let idx = row + x;
+                        if z > depth_buf[idx] + 0.35 {
+                            continue;
+                        }
+                        let fall = (1.0 - r2).powi(2) * intensity;
+                        let dst = &mut color_buf[idx];
+                        dst[0] += col[0] * fall;
+                        dst[1] += col[1] * fall;
+                        dst[2] += col[2] * fall;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw world-projected rising floating combat/score labels onto the tone-mapped RGBA framebuffer.
+fn draw_floating_texts(
+    texts: &[vsdbox_sim::FloatingTextEvent],
+    cam: &CameraBasis,
+    w: usize,
+    h: usize,
+    rgba: &mut [u8],
+) {
+    let wf = w as f32;
+    let hf = h as f32;
+    let scale = if w >= 640 { 2 } else { 1 };
+
+    for ft in texts {
+        let rise = ft.age_secs * 1.45;
+        let wp = V3(ft.position[0], ft.position[1] + rise, ft.position[2]);
+        let cp = cam.world_to_cam(wp);
+        if cp.2 < 0.25 {
+            continue;
+        }
+        let (sx, sy, _) = cam.project(cp, wf, hf);
+        let alpha = (1.0 - (ft.age_secs / 1.15).powi(2)).clamp(0.0, 1.0);
+        hud::draw_centered_floating_label(
+            rgba,
+            w,
+            h,
+            sx.round() as i32,
+            sy.round() as i32,
+            &ft.text,
+            scale,
+            ft.color,
+            alpha,
+        );
     }
 }
 

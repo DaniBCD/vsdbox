@@ -1142,3 +1142,89 @@ scenario drop_test {
     assert!(got_shake, "expected camera_shake event from tick 10");
     assert_eq!(sess.snapshot().vfx.len(), 2, "snapshot should expose active VFX for CPU renderer");
 }
+
+#[test]
+fn game_feel_and_sfx_preserve_determinism_and_clip_snapshots() {
+    let base_src = r##"
+world {
+    title: "Game Feel & SFX Determinism"
+    gravity: (0, -9.81, 0)
+    tick_hz: 60
+    bounds: [-20..20, -10..20, -20..20]
+    sky: "day"
+    seed: 12
+    fuel_per_tick: 50000
+}
+
+part floor_m = box(20.0, 1.0, 20.0) | mat("#446688")
+part gem_m = sphere(0.45, segs=12) | mat("#38e8ff", emissive=1.1)
+
+prefab floor_p { mesh: floor_m, body: static, collider: box }
+prefab gem_p { mesh: gem_m, body: dynamic(mass=1.0), collider: sphere __PREFAB_FX__ }
+
+entity ground: floor_p at (0.0, -0.5, 0.0)
+entity gem: gem_p at (0.0, 4.0, 0.0)
+
+state {
+    @hud ticks: i32 = 0
+}
+
+on_tick(dt) {
+    state.ticks = state.ticks + 1
+    __FX_HOOK__
+}
+
+scenario drop_gem {
+    seed: 12
+    ticks: 30
+    inputs: []
+    expect: [ within 30 => state.ticks == 30 ]
+}
+"##;
+
+    let src_plain = base_src
+        .replace("__PREFAB_FX__", "")
+        .replace("__FX_HOOK__", "");
+    let src_fx = base_src
+        .replace("__PREFAB_FX__", ", anim: spin_bob(120.0, 0.2, 2.0), trail: \"#38e8ff\"")
+        .replace(
+            "__FX_HOOK__",
+            "if state.ticks == 10 { floating_text(\"+100\", pos(gem), \"#ffd166\")\n hitstop(40.0)\n sfx(\"pickup\", 1.2, 0.8) }",
+        );
+
+    let g_plain = vsdbox_dsl::compile_source(&src_plain, Some("plain_gf.vsd")).expect("compile plain");
+    let g_fx = vsdbox_dsl::compile_source(&src_fx, Some("fx_gf.vsd")).expect("compile fx");
+
+    let r_plain = verify_game(&g_plain, 0);
+    let r_fx = verify_game(&g_fx, 0);
+    assert_eq!(r_plain.verdict, "PASS");
+    assert_eq!(r_fx.verdict, "PASS");
+    // Declarative anim, trails, floating_text, hitstop, and sfx must NEVER affect physics or state_hash!
+    assert_eq!(r_plain.scenarios[0].state_hash, r_fx.scenarios[0].state_hash);
+
+    // Verify LiveSession drains all presentation events cleanly
+    let mut sess = vsdbox_sim::LiveSession::new(&g_fx, 12).expect("live session");
+    let mut texts = 0usize;
+    let mut max_hs = 0.0f32;
+    let mut sfxs = 0usize;
+    for _ in 0..14 {
+        sess.step(&vsdbox_abi::InputFrame::default()).expect("step");
+        let (_v, _sh, fts, hs, ss) = sess.drain_fx_events();
+        texts += fts.len();
+        max_hs = max_hs.max(hs);
+        sfxs += ss.len();
+    }
+    assert_eq!(texts, 1, "expected 1 floating_text event");
+    assert!((max_hs - 40.0).abs() < 1e-3, "expected 40ms hitstop");
+    assert_eq!(sfxs, 1, "expected 1 sfx event");
+
+    let snap = sess.snapshot();
+    assert_eq!(snap.floating_texts.len(), 1);
+    assert!(!snap.trails.is_empty(), "moving entity with trail should record trail breadcrumbs");
+
+    // Verify single-pass clip snapshot helper produces expected frame count
+    let clip_snaps =
+        vsdbox_sim::simulate_clip_snapshots(&g_fx, Some("drop_gem"), 0, 30, 6).expect("clip snaps");
+    assert_eq!(clip_snaps.len(), 6); // ticks 0, 6, 12, 18, 24, 30
+}
+
