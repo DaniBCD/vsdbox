@@ -1,0 +1,579 @@
+// ============================================================================
+//  ACERO — duelo nocturno
+//  main.vsd : mundo, jugador, HUD, oleadas, combate y verificacion
+// ============================================================================
+import "arena.vsd"
+import "personajes.vsd"
+import "combate.vsd"
+
+world {
+  title: "ACERO — duelo nocturno"
+  space: "3d"
+  gravity: (0, -20.0, 0)
+  tick_hz: 60
+  bounds: [-30..30, -4..30, -30..30]
+  sky: "night"
+  weather: "rain"
+  seed: 11
+  fuel_per_tick: 400000
+}
+
+player duelista {
+  mode: tps
+  rig: character("knight", primary="#3a5a80", secondary="#0d1521", accent="#ffb020", weapon="sword", pack="none", scale=1.05)
+  spawn: (0, 1.2, 4.0)
+  speed: 6.6
+  jump: 6.2
+  height: 1.8
+  radius: 0.42
+}
+
+hud {
+  bar hp label="VIDA" max=200 color="#ef4444"
+  bar guard label="GUARDIA" max=100 color="#38bdf8"
+  text duelo label="DUELO" color="#e2e8f0"
+  text combo label="CADENA" color="#22c55e"
+  text score label="PUNTOS" color="#f59e0b"
+  banner status label="DUELO GANADO" when="won" color="#f59e0b"
+}
+
+// ============================================================================
+//  Oleadas: cada llamada mete a los enemigos de la oleada n
+// ============================================================================
+on_init {
+  if state.modo == 0 {
+    music("ambient", 0.35)
+    state.wave = 1
+    state.alive = 0
+      state.duelo = "I - EL BRUTO"
+      dialogue("SENSEI", "Uno solo. Es lento: no lo pares, esquivalo.", 4.0)
+    if let e = spawn(bruto, (0.0, 1.3, -8.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(0)
+      state.e_hp.push(120)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(50)
+      state.alive = state.alive + 1
+      set_healthbar(e, 120, 120, "#ef4444")
+    }
+  } else {
+    if state.modo == 4 {
+      state.wave = 4
+      state.duelo = "IV - EL AMO DE LA CENIZA"
+      state.alive = 0
+      if let e = spawn(jefe, (0.0, 1.3, -6.0), (0, 0.0, 0)) {
+        state.enemies.push(e)
+        state.e_kind.push(3)
+        state.e_hp.push(900)
+        state.e_wind.push(-1)
+        state.e_stun.push(0)
+        state.e_cd.push(60)
+        state.alive = state.alive + 1
+        set_healthbar(e, 900, 900, "#ff2d55")
+      }
+      set_weather("ash")
+      music("action", 0.6)
+      dialogue("EL AMO DE LA CENIZA", "Otro que sube a la azotea. Ven.", 4.0)
+    } else {
+    if state.modo == 1 {
+    if let e = spawn(duelista_npc, (0.0, 1.3, -3.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(1)
+      state.e_hp.push(80)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(40)
+      state.alive = state.alive + 1
+      set_healthbar(e, 80, 120, "#ef4444")
+    }
+    } else {
+    if let e = spawn(duelista_npc, (0.0, 1.3, -3.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(1)
+      state.e_hp.push(80)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(40)
+      state.alive = state.alive + 1
+      set_healthbar(e, 80, 120, "#ef4444")
+    }
+    }
+    }
+  }
+  state.status = "playing"
+  if state.enemies.len() > 0 {
+    state.ex = pos(state.enemies.get(0)).x
+    state.ez = pos(state.enemies.get(0)).z
+  }
+}
+
+on_tick(dt) {
+  state.tick = state.tick + 1
+  state.aim = state.aim_yaw
+  state.px = pos(duelista).x
+  state.pz = pos(duelista).z
+  state.vx = vel(duelista).x
+  state.vz = vel(duelista).z
+  if state.slash_cd > 0 { state.slash_cd = state.slash_cd - 1 }
+  if state.hurt_cd > 0 { state.hurt_cd = state.hurt_cd - 1 }
+  if state.parry_cd > 0 { state.parry_cd = state.parry_cd - 1 }
+  if state.guard < 100 { state.guard = min(100, state.guard + 1) }
+
+  // --- IA por enemigo -----------------------------------------------------
+  for i in 0..6 {
+    if i < state.enemies.len() {
+      let e = state.enemies.get(i)
+      let k = state.e_kind.get(i)
+      let hp = state.e_hp.get(i)
+      if hp > 0 {
+        let stun = state.e_stun.get(i)
+        if stun > 0 {
+          state.e_stun.set(i, stun - 1)
+          set_healthbar(e, hp, 120, "#7dd3fc")
+        } else {
+          let p = pos(duelista)
+          let q = pos(e)
+          let dx = q.x - p.x
+          let dz = q.z - p.z
+          let d = sqrt(dx * dx + dz * dz)
+          let wind = state.e_wind.get(i)
+          let cd = state.e_cd.get(i)
+          let reach = if k == 0 { 2.6 } else { if k == 1 { 2.7 } else { if k == 3 { 3.2 } else { 13.0 } } }
+          let spd = if k == 0 { 2.7 } else { if k == 1 { 4.3 } else { if k == 3 { 3.9 } else { 3.4 } } }
+          let dm = if k == 0 { 10 } else { if k == 1 { 8 } else { if k == 3 { 12 } else { 6 } } }
+          if wind >= 0 {
+            if wind > 0 {
+              state.e_wind.set(i, wind - 1)
+            } else {
+              // golpe
+              let cerca = d < reach + 0.9
+              let a_tiro = d < 14.0 && has_los(q, p)
+              if (k == 2 && a_tiro) || (k != 2 && cerca) {
+                if state.tick <= state.parry_until {
+                  state.e_stun.set(i, 78)
+                  state.perfect = state.perfect + 1
+                  state.combo = state.combo + 1
+                  state.score = state.score + 150 * state.combo
+                  state.guard = min(100, state.guard + 18)
+                  vfx("sparks", p, "#ffe9a8", 1.8)
+                  vfx("ring", p, "#ffe9a8", 0.5)
+                  sfx("pickup", 1.35, 0.85)
+                  floating_text("PARADA", p, "#ffe9a8")
+                  camera_shake(0.35, 0.16)
+                  hitstop(70)
+                  play_anim(duelista, "slash")
+                } else {
+                  if state.tick <= state.dodge_until {
+                    sfx("jump", 1.4, 0.3)
+                  } else {
+                    if state.hurt_cd == 0 {
+                      if state.hp - dm <= 0 { state.hp = 0 } else { state.hp = state.hp - dm }
+                      state.combo = 0
+                      state.hurt_cd = 34
+                      state.ultimo = state.tick
+                      camera_shake(0.55, 0.28)
+                      sfx("hit", 0.9, 0.9)
+                      vfx("hit", p, "#ff3b30", 1.3)
+                      play_anim(duelista, "hurt")
+                      floating_text("-12", p, "#ff3b30")
+                      if state.hp == 0 { state.status = "down" }
+                    }
+                  }
+                }
+              }
+              state.e_wind.set(i, -1)
+              state.e_cd.set(i, 26)
+            }
+          } else {
+            if cd > 0 { state.e_cd.set(i, cd - 1) }
+            if k == 2 {
+              if d < 6.0 {
+                let m = max(d, 0.01)
+                move_towards(e, (p.x + dx / m * 9.0, p.y, p.z + dz / m * 9.0), 3.4)
+              } else {
+                if cd == 0 && d < 13.0 && has_los(q, p) {
+                  state.e_wind.set(i, 34)
+                  vfx("ring", q, "#a855f7", 0.5)
+                  sfx("laser", 1.6, 0.35)
+                  floating_text("DISPARO", q, "#a855f7")
+                  play_anim(e, "slash")
+                }
+              }
+            } else {
+              if d > reach {
+                move_towards(e, p, spd)
+              } else {
+                if cd == 0 {
+                  if k == 0 {
+                    state.e_wind.set(i, 52)
+                    vfx("ring", q, "#ef4444", 0.6)
+                    sfx("click", 0.7, 0.6)
+                    floating_text("CARGA", q, "#ef4444")
+                  } else {
+                    if k == 3 {
+                      state.e_wind.set(i, 26)
+                      vfx("ring", q, "#ff2d55", 0.7)
+                      sfx("click", 0.6, 0.8)
+                      floating_text("TAJO OSCURO", q, "#ff2d55")
+                    } else {
+                      state.e_wind.set(i, 30)
+                      vfx("sparks", q, "#f59e0b", 0.8)
+                      sfx("click", 1.5, 0.4)
+                      floating_text("TAJO", q, "#f59e0b")
+                    }
+                  }
+                  play_anim(e, "slash")
+                }
+              }
+            }
+            set_healthbar(e, hp, 120, "#ef4444")
+          }
+        }
+      }
+    }
+  }
+
+  // --- fase 2 del jefe ----------------------------------------------------
+  for i in 0..6 {
+    if i < state.enemies.len() {
+      if state.e_kind.get(i) == 3 && state.e_hp.get(i) > 0 && state.e_hp.get(i) < 450 && state.phase == 1 {
+        state.phase = 2
+        dialogue("EL AMO DE LA CENIZA", "Bien. Ahora en serio.", 3.5)
+        set_weather("rain")
+        set_sky("sunset")
+        music("action", 0.7)
+        camera_shake(0.8, 1.2)
+        vfx("explosion", pos(duelista), "#ff2d55", 1.1)
+      }
+    }
+  }
+
+  // --- progresion de oleadas ---------------------------------------------
+  if state.modo == 4 {
+    if state.alive <= 0 && state.status == "playing" {
+      state.status = "won"
+      music("sanctuary", 0.55)
+      set_sky("sunset")
+      dialogue("SENSEI", "El amo de la ceniza ha caido. El santuario es tuyo.", 6.0)
+      camera_shake(0.9, 1.0)
+    }
+  }
+  if state.modo == 0 {
+    if state.alive <= 0 && state.status == "playing" {
+      if state.wave == 1 {
+        state.wave = 2
+        state.alive = 0
+      state.duelo = "II - LOS GEMELOS"
+      dialogue("SENSEI", "Dos espadas. No se rueda: se para.", 4.0)
+    if let e = spawn(duelista_npc, (-4.0, 1.3, -9.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(1)
+      state.e_hp.push(80)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(40)
+      state.alive = state.alive + 1
+      set_healthbar(e, 80, 120, "#ef4444")
+    }
+    if let e = spawn(duelista_npc, (4.0, 1.3, -9.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(1)
+      state.e_hp.push(80)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(40)
+      state.alive = state.alive + 1
+      set_healthbar(e, 80, 120, "#ef4444")
+    }
+      } else {
+        if state.wave == 2 {
+          state.wave = 3
+          state.alive = 0
+      state.duelo = "III - FUEGO LEJANO"
+      dialogue("SENSEI", "El bruto otra vez. Los de atras disparan: cierra o muere.", 4.0)
+    if let e = spawn(bruto, (0.0, 1.3, -10.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(0)
+      state.e_hp.push(120)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(50)
+      state.alive = state.alive + 1
+      set_healthbar(e, 120, 120, "#ef4444")
+    }
+    if let e = spawn(tirador, (-7.0, 1.3, -6.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(2)
+      state.e_hp.push(50)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(70)
+      state.alive = state.alive + 1
+      set_healthbar(e, 50, 120, "#ef4444")
+    }
+    if let e = spawn(tirador, (7.0, 1.3, -6.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(2)
+      state.e_hp.push(50)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(70)
+      state.alive = state.alive + 1
+      set_healthbar(e, 50, 120, "#ef4444")
+    }
+      set_weather("rain")
+        } else {
+          if state.wave == 3 {
+            state.wave = 4
+            state.alive = 0
+      state.duelo = "IV - EL AMO DE LA CENIZA"
+      dialogue("SENSEI", "Este no avisa dos veces. Aprende o cae.", 4.5)
+    if let e = spawn(jefe, (0.0, 1.3, -10.0), (0, 0.0, 0)) {
+      state.enemies.push(e)
+      state.e_kind.push(3)
+      state.e_hp.push(900)
+      state.e_wind.push(-1)
+      state.e_stun.push(0)
+      state.e_cd.push(60)
+      state.alive = state.alive + 1
+      set_healthbar(e, 900, 900, "#ff2d55")
+    }
+      set_weather("ash")
+      set_sky("night")
+      music("action", 0.55)
+      camera_shake(0.6, 0.9)
+          } else {
+            if state.wave == 4 {
+              state.status = "won"
+              music("sanctuary", 0.5)
+              dialogue("SENSEI", "El santuario sigue en pie. Bien hecho.", 5.0)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+on_input(inp) {
+  // --- tajo (cono delante de la mirada) ----------------------------------
+  if inp.fire {
+    if state.slash_cd <= 0 {
+      state.slash_cd = 20
+      play_anim(duelista, "slash")
+      sfx("laser", 0.65, 0.45)
+      let yaw = state.aim_yaw * 0.0174533
+      let fx = sin(yaw)
+      let fz = cos(yaw)
+      let p = pos(duelista)
+      for i in 0..6 {
+        if i < state.enemies.len() {
+          if state.e_hp.get(i) > 0 {
+            let e = state.enemies.get(i)
+            let q = pos(e)
+            let dx = q.x - p.x
+            let dz = q.z - p.z
+            let d = sqrt(dx * dx + dz * dz)
+            let facing = (dx * fx + dz * fz) / max(d, 0.01)
+            if d < 3.2 && facing > 0.2 {
+              let nd = state.e_hp.get(i) - 34
+              state.e_hp.set(i, nd)
+              set_healthbar(e, max(nd, 0), 120, "#ef4444")
+              vfx("sparks", q, "#ffd166", 1.0)
+              sfx("hit", 1.3, 0.5)
+              state.guard = min(100, state.guard + 6)
+              if nd <= 0 {
+                vfx("explosion", q, "#ffd166", 1.1)
+                sfx("explosion", 1.1, 0.7)
+                state.score = state.score + 250 + state.combo * 25
+                state.kills = state.kills + 1
+                state.alive = state.alive - 1
+                despawn(e)
+                state.e_hp.set(i, 0)
+                state.e_wind.set(i, -1)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- parada ------------------------------------------------------------
+  if inp.use && !state.prev_use {
+    if state.parry_cd == 0 && state.guard >= 12 {
+      state.parry_until = state.tick + 11
+      state.parry_cd = 30
+      state.guard = state.guard - 12
+      sfx("click", 1.2, 0.35)
+      vfx("ring", pos(duelista), "#7dd3fc", 0.35)
+    }
+  }
+
+  // --- rodada ------------------------------------------------------------
+  if inp.alt && !state.prev_alt && state.guard >= 18 {
+    state.dodge_until = state.tick + 16
+    state.guard = state.guard - 18
+    let yaw2 = state.aim_yaw * 0.0174533
+    let dx2 = inp.move.x + sin(yaw2) * 0.35
+    let dz2 = inp.move.z + cos(yaw2) * 0.35
+    let n2 = max(sqrt(dx2 * dx2 + dz2 * dz2), 0.01)
+    apply_impulse(duelista, (dx2 / n2 * 24.0, 2.2, dz2 / n2 * 24.0))
+    vfx("dust", pos(duelista), "#94a3b8", 0.8)
+    sfx("jump", 0.8, 0.4)
+  }
+
+  // apuntado: el tajo va hacia donde te mueves; al pararte conservas la ultima mira
+  if len(inp.move) > 0.15 {
+    state.aim_yaw = atan2(0.0 - inp.move.x, 0.0 - inp.move.z) * 57.29578
+    set_rot(duelista, (0.0, state.aim_yaw, 0.0))
+  }
+
+  state.prev_fire = inp.fire
+  state.prev_use = inp.use
+  state.prev_alt = inp.alt
+}
+
+// ============================================================================
+//  Verificacion
+// ============================================================================
+scenario parada_perfecta {
+  seed: 3
+  init: { modo: 1 }
+  ticks: 420
+  inputs: [
+    at 0..40 => { move: (0, 0, 1) },
+    at 66..68 => { use: true },
+    at 124..126 => { use: true },
+    at 182..184 => { use: true },
+    at 240..242 => { use: true },
+    at 298..300 => { use: true },
+    at 356..358 => { use: true },
+    at 60..120 => { move: (0, 0, 1) }
+  ]
+  expect: [
+    within 420 => state.perfect >= 1,
+    always => state.hp > 0
+  ]
+  capture: [ at 200 cam cam_duel -> "parada.png" ]
+}
+
+scenario tajo_mata {
+  seed: 5
+  init: { modo: 3 }
+  ticks: 420
+  inputs: [
+    at 0..120 => { move: (0, 0, 1) },
+    at 40..400 => { fire: true },
+    at 120..200 => { move: (0, 0, 1) }
+  ]
+  expect: [ within 420 => state.kills >= 1 ]
+  capture: [ at 200 cam cam_duel -> "tajo.png" ]
+}
+
+scenario campana {
+  seed: 11
+  ticks: 1400
+  inputs: [
+    at 0..70 => { move: (0, 0, 1) },
+    at 20..22 => { use: true },
+    at 40..42 => { use: true },
+    at 60..62 => { use: true },
+    at 80..82 => { use: true },
+    at 100..102 => { use: true },
+    at 120..122 => { use: true },
+    at 140..142 => { use: true },
+    at 160..162 => { use: true },
+    at 180..182 => { use: true },
+    at 200..202 => { use: true },
+    at 220..222 => { use: true },
+    at 240..242 => { use: true },
+    at 260..262 => { use: true },
+    at 280..282 => { use: true },
+    at 300..302 => { use: true },
+    at 320..322 => { use: true },
+    at 340..342 => { use: true },
+    at 360..362 => { use: true },
+    at 380..382 => { use: true },
+    at 400..402 => { use: true },
+    at 420..422 => { use: true },
+    at 440..442 => { use: true },
+    at 460..462 => { use: true },
+    at 480..482 => { use: true },
+    at 500..502 => { use: true },
+    at 520..522 => { use: true },
+    at 540..542 => { use: true },
+    at 560..562 => { use: true },
+    at 580..582 => { use: true },
+    at 600..602 => { use: true },
+    at 620..622 => { use: true },
+    at 640..642 => { use: true },
+    at 660..662 => { use: true },
+    at 680..682 => { use: true },
+    at 700..702 => { use: true },
+    at 720..722 => { use: true },
+    at 740..742 => { use: true },
+    at 760..762 => { use: true },
+    at 780..782 => { use: true },
+    at 800..802 => { use: true },
+    at 820..822 => { use: true },
+    at 840..842 => { use: true },
+    at 860..862 => { use: true },
+    at 880..882 => { use: true },
+    at 900..902 => { use: true },
+    at 920..922 => { use: true },
+    at 940..942 => { use: true },
+    at 960..962 => { use: true },
+    at 980..982 => { use: true },
+    at 1000..1002 => { use: true },
+    at 1020..1022 => { use: true },
+    at 1040..1042 => { use: true },
+    at 1060..1062 => { use: true },
+    at 1080..1082 => { use: true },
+    at 1100..1102 => { use: true },
+    at 1120..1122 => { use: true },
+    at 1140..1142 => { use: true },
+    at 1160..1162 => { use: true },
+    at 1180..1182 => { use: true },
+    at 1200..1202 => { use: true },
+    at 1220..1222 => { use: true },
+    at 1240..1242 => { use: true },
+    at 1260..1262 => { use: true },
+    at 1280..1282 => { use: true },
+    at 1300..1302 => { use: true },
+    at 1320..1322 => { use: true },
+    at 1340..1342 => { use: true },
+    at 1360..1362 => { use: true },
+    at 1380..1382 => { use: true },
+    at 100..1300 => { fire: true },
+    at 300..1300 => { alt: true }
+  ]
+  expect: [
+    always => state.hp >= 0,
+    always => pos(duelista).y > -3.0
+  ]
+}
+
+scenario jefe_duelo {
+  seed: 21
+  init: { modo: 4 }
+  ticks: 2400
+  inputs: [
+    at 0..120 => { move: (0, 0, 1) },
+    at 60..2300 => { fire: true },
+        at 400..2200 => { alt: true }
+  ]
+  expect: [
+    always => state.hp >= 0,
+    always => pos(duelista).y > -3.0
+  ]
+  capture: [ at 900 cam cam_duel -> "jefe.png" ]
+}
+
+fuzz caos {
+  runs: 8
+  ticks: 600
+  actions: ["move", "jump", "fire", "use", "alt"]
+  expect: [ always => all_invariants_hold ]
+}

@@ -1,0 +1,136 @@
+// ============================================================================
+//  ARENA — santuario en la azotea, de noche y bajo la lluvia
+// ============================================================================
+
+// --- materiales -------------------------------------------------------------
+part suelo      = box(34.0, 0.6, 34.0) | mat("#4a5265", roughness=0.3, metallic=0.1, emissive=0.10, texture="assets/suelo.png")
+part losa       = box(13.0, 0.08, 13.0) | mat("#39415a", roughness=0.45, metallic=0.1, texture="assets/suelo.png")
+part escalon    = box(15.0, 0.10, 15.0) | mat("#2f3546", roughness=0.4, texture="assets/suelo.png")
+part muro       = box(24.0, 2.4, 0.7) | mat("#20242f", roughness=0.7, texture="assets/suelo.png")
+part pilar      = box(0.9, 7.0, 0.9) | mat("#5b3226", roughness=0.55, texture="assets/madera.png")
+part viga       = box(14.0, 0.55, 0.8) | mat("#6b3a2a", roughness=0.5, texture="assets/madera.png")
+part tejado     = box(15.0, 0.35, 3.4) | mat("#14171f", roughness=0.8, texture="assets/madera.png")
+part panel      = box(0.35, 4.4, 2.4) | mat("#8f1730", emissive=0.35, roughness=0.5, texture="assets/panel.png")
+part brasero    = cyl(0.7, 0.9, segs=20) | mat("#2a2a30", metallic=0.7, roughness=0.35)
+part llama      = cone(0.45, 1.1, segs=16) | at(0, 1.0, 0) | mat("#ff9a3c", emissive=2.2, opacity=0.85)
+part farol      = sprite("assets/farol.png", 1.2, 1.2, 0.06)
+part estandarte = sprite("assets/estandarte.png", 1.3, 2.6, 0.05)
+part roca       = rounded_box(1.6, 1.2, 1.4, 0.25, 3) | mat("#3c4250", roughness=0.85, texture="assets/suelo.png")
+
+// --- prefabs de la arena ----------------------------------------------------
+prefab estandarte_p { mesh: estandarte, body: decorative }
+
+prefab suelo_p { mesh: suelo, body: static, collider: box }
+prefab losa_p { mesh: losa, body: static, collider: box }
+prefab escalon_p { mesh: escalon, body: static, collider: box }
+prefab muro_p { mesh: muro, body: static, collider: box }
+prefab pilar_p { mesh: pilar, body: static, collider: box }
+prefab viga_p { mesh: viga, body: static, collider: box }
+prefab tejado_p { mesh: tejado, body: static, collider: box }
+prefab panel_p { mesh: panel, body: static, collider: box }
+prefab brasero_p { mesh: brasero, body: static, collider: box }
+prefab llama_p { mesh: llama, body: decorative }
+prefab farol_p { mesh: farol, body: decorative }
+prefab roca_p { mesh: roca, body: static, collider: box }
+
+
+// --- torii de entrada -------------------------------------------------------
+part torii_post = cyl(0.42, 6.4, segs=18) | mat("#b3272d", roughness=0.45, metallic=0.15)
+part torii_beam = box(9.6, 0.55, 0.7) | mat("#c1272d", roughness=0.4, metallic=0.2)
+part torii_top  = box(10.6, 0.4, 0.9) | mat("#1b1f27", roughness=0.6, metallic=0.3)
+part camino     = box(4.4, 0.07, 13.0) | mat("#5a6378", roughness=0.2, metallic=0.4, texture="assets/suelo.png")
+part poste      = box(0.22, 2.4, 0.22) | mat("#2a2f3a", roughness=0.6, metallic=0.4)
+prefab torii_post_p { mesh: torii_post, body: static, collider: convex }
+prefab torii_beam_p { mesh: torii_beam, body: static, collider: box }
+prefab torii_top_p  { mesh: torii_top,  body: static, collider: box }
+prefab camino_p     { mesh: camino,     body: static, collider: box }
+prefab poste_p      { mesh: poste,      body: static, collider: box }
+
+entity torii_l: torii_post_p at (-4.4, 3.2, -7.4)
+entity torii_r: torii_post_p at (4.4, 3.2, -7.4)
+entity torii_b: torii_beam_p at (0, 6.3, -7.4)
+entity torii_t: torii_top_p at (0, 6.85, -7.4)
+entity pasillo: camino_p at (0, 0.035, 2.0)
+
+repeat i in 0..3 {
+  entity : poste_p at (-3.2, 1.2, 5.5 - i * 3.2)
+}
+repeat i in 0..3 {
+  entity : poste_p at (3.2, 1.2, 5.5 - i * 3.2)
+}
+
+// --- suelo, muros y escalones ----------------------------------------------
+entity piso: suelo_p at (0, -0.3, 0)
+entity escalon_bajo: escalon_p at (0, -0.12, 0)
+entity plataforma: losa_p at (0, 0.02, 0)
+
+entity muro_n: muro_p at (0, 1.2, -11.2)
+entity muro_s: muro_p at (0, 1.2, 11.2)
+entity muro_e: muro_p at (11.2, 1.2, 0) rot (0, 90, 0)
+entity muro_o: muro_p at (-11.2, 1.2, 0) rot (0, 90, 0)
+
+// --- santuario: cuatro pilares y su tejado ----------------------------------
+repeat i in 0..4 {
+  entity : pilar_p at (-6.0 + i * 4.0, 3.5, -8.5)
+}
+repeat i in 0..4 {
+  entity : pilar_p at (-6.0 + i * 4.0, 3.5, 8.5)
+}
+entity viga_n: viga_p at (0, 7.1, -8.5)
+entity viga_s: viga_p at (0, 7.1, 8.5)
+entity techo: tejado_p at (0, 7.5, 0)
+entity techo_n: tejado_p at (0, 7.5, -8.5)
+entity techo_s: tejado_p at (0, 7.5, 8.5)
+
+// --- neones y braseros ------------------------------------------------------
+entity neon_o: panel_p at (-10.6, 2.2, -5.0) rot (0, 90, 0)
+entity neon_o2: panel_p at (-10.6, 2.2, 5.0) rot (0, 90, 0)
+entity neon_e: panel_p at (10.6, 2.2, -5.0) rot (0, 90, 0)
+entity neon_e2: panel_p at (10.6, 2.2, 5.0) rot (0, 90, 0)
+
+entity brasero_a: brasero_p at (-4.5, 0.95, -3.0)
+entity llama_a: llama_p at (-4.5, 1.85, -3.0)
+entity brasero_b: brasero_p at (4.5, 0.95, -3.0)
+entity llama_b: llama_p at (4.5, 1.85, -3.0)
+
+// --- faroles colgados y estandartes ----------------------------------------
+repeat i in 0..3 {
+  entity : farol_p at (-3.2, 2.7, 5.5 - i * 3.2)
+}
+repeat i in 0..3 {
+  entity : farol_p at (3.2, 2.7, 5.5 - i * 3.2)
+}
+entity estandarte_a: estandarte_p at (0, 5.2, -9.4)
+entity estandarte_b: estandarte_p at (-7.0, 5.2, 9.4) rot (0, 180, 0)
+
+
+// --- rocas de cobertura -----------------------------------------------------
+entity roca_a: roca_p at (-7.5, 1.2, 2.0) rot (0, 25, 0)
+entity roca_b: roca_p at (7.5, 1.2, -2.0) rot (0, -15, 0)
+entity roca_c: roca_p at (2.0, 1.2, -11.0) rot (0, 40, 0)
+
+// --- luces ------------------------------------------------------------------
+light luna      { at: (0, 14, 6),  color: "#9ec1ff", intensity: 34.0, radius: 44.0 }
+light relleno   { at: (0, 9, 2),   color: "#bcd2ff", intensity: 18.0, radius: 26.0 }
+light contraluz { at: (0, 5, -9),  color: "#ff4d6d", intensity: 20.0, radius: 20.0 }
+light sur       { at: (0, 7, 9),   color: "#a8c4ff", intensity: 30.0, radius: 26.0 }
+light sur_izq   { at: (-7, 5, 7),  color: "#8fa8e0", intensity: 18.0, radius: 18.0 }
+light fill_1    { at: (-5, 4, 5),  color: "#9fb4d8", intensity: 14.0, radius: 14.0 }
+light fill_2    { at: (5, 4, 5),   color: "#9fb4d8", intensity: 14.0, radius: 14.0 }
+light fill_3    { at: (-5, 4, -1), color: "#9fb4d8", intensity: 14.0, radius: 14.0 }
+light fill_4    { at: (5, 4, -1),  color: "#9fb4d8", intensity: 14.0, radius: 14.0 }
+light farol_a   { at: (-4.5, 3.0, -3.0), color: "#ffb454", intensity: 26.0, radius: 14.0 }
+light farol_b   { at: (4.5, 3.0, -3.0),  color: "#ffb454", intensity: 26.0, radius: 14.0 }
+light neon_rojo { at: (-9.5, 3.0, 0), color: "#ff2d55", intensity: 26.0, radius: 18.0 }
+light neon_cian { at: (9.5, 3.0, 0),  color: "#38bdf8", intensity: 22.0, radius: 18.0 }
+
+// --- camaras ----------------------------------------------------------------
+camera cam_hero  { at: (0.5, 2.5, 2.6), look: (0, 1.15, -4.6), fov: 54 }
+camera cam_duel  { at: (2.6, 1.9, 1.6), look: (0, 1.05, -3.4), fov: 42 }
+camera cam_alta  { at: (12, 11, 14),   look: (0, 1.2, 0), fov: 50 }
+
+camera cam_test { at: (0, 3.2, 9.0), look: (0, 1.2, -1.0), fov: 55 }
+
+camera cam_wide { at: (0.0, 3.6, 8.6), look: (0, 1.1, -3.2), fov: 62 }
+camera cam_side { at: (4.1, 2.4, -2.0), look: (0, 1.25, -5.2), fov: 46 }
+camera cam_end  { at: (0.6, 3.1, 4.2), look: (0, 0.9, -6.0), fov: 50 }
