@@ -607,6 +607,36 @@ pub fn render_snapshot_rgba(
         .collect();
     let t_secs = snapshot.tick as f32 / (game.world.tick_hz.max(1) as f32);
 
+    // Posed meshes and base rotation for skeletal `.glb` entities.
+    let skinned: std::collections::HashMap<u32, (vsdbox_geom::GeomMesh, Vec<[f32; 3]>, [f32; 4])> = snapshot
+        .entities
+        .iter()
+        .filter(|e| e.rig_name.is_none())
+        .filter_map(|e| {
+            let mesh = game.parts.get(e.part_name.as_ref()?)?;
+            let skin = mesh.skin.as_ref()?;
+            let action = e.active_anim.as_ref().map(|(k, a)| (k.as_str(), *a));
+            let speed = e.velocity[0].hypot(e.velocity[2]);
+            let (positions, normals) = skin.skin(skin.select_clip(action, speed, t_secs));
+            let mut posed = mesh.clone();
+            posed.skin = None;
+            posed.positions = positions;
+            if !posed.normals.is_empty() {
+                posed.normals = normals;
+            }
+            let vnorms = posed.compute_vertex_normals();
+            // glTF characters face +Z, hence the half turn over the movement yaw.
+            let rot = match e.facing_yaw {
+                Some(yaw) => {
+                    let half = (yaw + std::f32::consts::PI) * 0.5;
+                    [0.0, half.sin(), 0.0, half.cos()]
+                }
+                None => e.rotation,
+            };
+            Some((e.entity_id, (posed, vnorms, rot)))
+        })
+        .collect();
+
     // 3. Build directional shadow map centered near camera focus
     let focus = cam.eye.add(cam.forward.mul(22.0));
     let mut shadow_map = ShadowMap::new(focus, sky.sun_dir, 48.0);
@@ -634,9 +664,11 @@ pub fn render_snapshot_rgba(
             .prefab_id
             .and_then(|pid| prefab_anims.get(&pid).copied())
             .unwrap_or(VisualAnim::None);
+        let posed = skinned.get(&ent.entity_id);
+        let mesh = posed.map_or(mesh, |p| &p.0);
         let (pos, rot, scale) = apply_visual_anim(
             V3(ent.position[0], ent.position[1], ent.position[2]),
-            ent.rotation,
+            posed.map_or(ent.rotation, |p| p.2),
             anim,
             t_secs,
         );
@@ -703,6 +735,12 @@ pub fn render_snapshot_rgba(
                 continue;
             };
 
+            let posed = skinned.get(&ent.entity_id);
+            let (mesh, vnorms) = match posed {
+                Some(p) => (&p.0, p.1.as_slice()),
+                None => (mesh, vnorms),
+            };
+
             // Quick coarse skip if entire mesh only belongs to the other pass
             let any_matching = if ent.is_trigger {
                 transparent_pass
@@ -721,7 +759,7 @@ pub fn render_snapshot_rgba(
                 .unwrap_or(VisualAnim::None);
             let (pos, rot, scale) = apply_visual_anim(
                 V3(ent.position[0], ent.position[1], ent.position[2]),
-                ent.rotation,
+                posed.map_or(ent.rotation, |p| p.2),
                 anim,
                 t_secs,
             );
