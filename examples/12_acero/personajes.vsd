@@ -1,0 +1,46 @@
+// ============================================================================
+//  PERSONAJES — rigs articulados y prefabs de combate
+// ============================================================================
+
+// El bruto: lento, pesado, telegrafia mucho. Se castiga rodando.
+prefab bruto {
+  rig: character("mech", primary="#6d4a36", secondary="#140e0a", accent="#ff3b30", weapon="none", pack="none", scale=1.55)
+  body: dynamic(mass=45.0)
+  collider: capsule
+  friction: 0.9
+  tags: ["enemy", "brute"]
+}
+
+// El duelista: rapido, encadena. Se castiga parando.
+prefab duelista_npc {
+  rig: character("knight", primary="#3c4a5e", secondary="#0e1420", accent="#ffc247", weapon="sword", pack="none", scale=1.1)
+  body: dynamic(mass=28.0)
+  collider: capsule
+  friction: 0.8
+  tags: ["enemy", "duelist"]
+}
+
+// El tirador: se queda a distancia y dispara. Obliga a cerrar y apuntar.
+prefab tirador {
+  rig: character("cyber", primary="#1f5f78", secondary="#08131c", accent="#7dd3fc", weapon="blaster", pack="jetpack", scale=1.0)
+  body: dynamic(mass=22.0)
+  collider: capsule
+  friction: 0.7
+  tags: ["enemy", "shooter"]
+}
+
+// El jefe: caballero negro en dos fases.
+prefab jefe {
+  rig: character("knight", primary="#2a2230", secondary="#08060c", accent="#ff2d55", weapon="sword", pack="cape", scale=1.85)
+  body: dynamic(mass=70.0)
+  collider: capsule
+  friction: 0.95
+  tags: ["enemy", "boss"]
+}
+
+// Estela del tajo (visual)
+part filo = box(2.6, 0.06, 0.10) | mat("#eaf6ff", emissive=2.4, opacity=0.9)
+prefab filo_vfx {
+  mesh: filo
+  body: decorative
+}

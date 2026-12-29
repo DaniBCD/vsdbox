@@ -1,0 +1,132 @@
+// ============================================================================
+//  COMBATE — estado del duelo, tajo, parada, rodada y muerte
+// ============================================================================
+
+state {
+  @hud hp: i32 = 200
+  @hud guard: i32 = 100
+  @hud score: i32 = 0
+  @hud combo: i32 = 0
+  @hud duelo: str = "I · EL BRUTO"
+  @hud status: str = "playing"
+  @hud pista: str = "WASD mover · CLIC tajo · E parar · ESPACIO rodar"
+
+  tick: i32 = 0
+  parry_until: i32 = -1
+  parry_cd: i32 = 0
+  dodge_until: i32 = -1
+  slash_cd: i32 = 0
+  hurt_cd: i32 = 0
+  prev_fire: bool = false
+  prev_use: bool = false
+  prev_alt: bool = false
+  prev_jump: bool = false
+  wave: i32 = 0
+  kills: i32 = 0
+  alive: i32 = 0
+  perfect: i32 = 0
+  phase: i32 = 1
+  modo: i32 = 0
+  @hud aim: f32 = 0.0
+  @hud ultimo: i32 = 0
+  @hud px: f32 = 0.0
+  @hud pz: f32 = 0.0
+  @hud ex: f32 = 0.0
+  @hud ez: f32 = 0.0
+  aim_yaw: f32 = 180.0
+  @hud vx: f32 = 0.0
+  @hud vz: f32 = 0.0
+
+  enemies: list<entity, 6> = []
+  e_kind: list<i32, 6> = []
+  e_hp: list<i32, 6> = []
+  e_wind: list<i32, 6> = []
+  e_stun: list<i32, 6> = []
+  e_cd: list<i32, 6> = []
+  e_reach: list<f32, 6> = []
+  e_speed: list<f32, 6> = []
+  e_dmg: list<i32, 6> = []
+}
+
+// --- daño al jugador --------------------------------------------------------
+fn herir_jugador(d: i32) {
+  if state.hurt_cd > 0 {
+  } else {
+    if state.hp - d <= 0 { state.hp = 0 } else { state.hp = state.hp - d }
+    state.combo = 0
+    state.hurt_cd = 34
+    camera_shake(0.55, 0.28)
+    sfx("hit", 0.9, 0.9)
+    vfx("hit", pos(duelista), "#ff3b30", 1.3)
+    play_anim(duelista, "hurt")
+    if state.hp == 0 { state.status = "down" }
+  }
+}
+
+// --- muerte de un enemigo ---------------------------------------------------
+fn matar(i: i32) {
+  let e = state.enemies.get(i)
+  vfx("explosion", pos(e), "#ffd166", 1.1)
+  sfx("explosion", 1.1, 0.7)
+  floating_text("+250", pos(e), "#ffd166")
+  state.score = state.score + 250 + state.combo * 25
+  state.kills = state.kills + 1
+  state.alive = state.alive - 1
+  despawn(e)
+  state.e_hp.set(i, 0)
+  state.e_wind.set(i, -1)
+}
+
+// --- tajo del jugador (cono delante de la mirada) ---------------------------
+fn tajo() {
+  if state.slash_cd <= 0 {
+    state.slash_cd = 20
+    play_anim(duelista, "slash")
+    sfx("laser", 0.65, 0.45)
+    let yaw = rot(duelista).y * 0.0174533
+    let fx = sin(yaw)
+    let fz = cos(yaw)
+    let p = pos(duelista)
+    for i in 0..6 {
+      if i < state.enemies.len() {
+        if state.e_hp.get(i) > 0 {
+          let e = state.enemies.get(i)
+          let q = pos(e)
+          let dx = q.x - p.x
+          let dz = q.z - p.z
+          let d = sqrt(dx * dx + dz * dz)
+          let facing = (dx * fx + dz * fz) / max(d, 0.01)
+          if d < 3.2 && facing > 0.2 {
+            let nd = state.e_hp.get(i) - 34
+            state.e_hp.set(i, nd)
+            set_healthbar(e, max(nd, 0), 120, "#ef4444")
+            vfx("sparks", q, "#ffd166", 1.0)
+            floating_text("-34", q, "#ffe9a8")
+            sfx("hit", 1.3, 0.5)
+            state.guard = min(100, state.guard + 6)
+            if nd <= 0 { matar(i) }
+          }
+        }
+      }
+    }
+  }
+}
+
+// --- parada -----------------------------------------------------------------
+fn parar() {
+  state.parry_until = state.tick + 11
+  sfx("click", 1.2, 0.35)
+  vfx("ring", pos(duelista), "#7dd3fc", 0.9)
+}
+
+// --- rodada -----------------------------------------------------------------
+fn rodar(mx: f32, mz: f32) {
+  state.dodge_until = state.tick + 16
+  let yaw = rot(duelista).y * 0.0174533
+  let dx = mx + sin(yaw) * 0.35
+  let dz = mz + cos(yaw) * 0.35
+  let n = max(sqrt(dx * dx + dz * dz), 0.01)
+  apply_impulse(duelista, (dx / n * 24.0, 2.2, dz / n * 24.0))
+  vfx("dust", pos(duelista), "#94a3b8", 0.8)
+  sfx("jump", 0.8, 0.4)
+}
