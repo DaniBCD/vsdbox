@@ -1,9 +1,11 @@
 mod audio;
 mod library;
 
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Hdr, ScalingMode};
+use bevy::core_pipeline::prepass::{DepthPrepass, NormalPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -14,9 +16,10 @@ use bevy::light::{
     GlobalAmbientLight, Skybox,
 };
 use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::picking::events::{PointerClick, PointerEnter, PointerLeave};
 use bevy::picking::Pickable;
+use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
@@ -468,13 +471,19 @@ fn setup_scene(
     let vm_rail_mesh = meshes.add(Cuboid::new(0.022, 0.016, 0.30));
     let vm_grip_mesh = meshes.add(Cuboid::new(0.055, 0.14, 0.075));
 
-    // HDR + AcesFitted tonemapping (no LUT asset required; works across Windows/Linux/macOS).
+    // HDR + AcesFitted tonemapping + Bloom + SSAO + FXAA (no LUT assets required; cross-platform).
     let mut vm_ent = Entity::PLACEHOLDER;
     let cam_ent = commands
         .spawn((
             Camera3d::default(),
             Hdr,
             Tonemapping::AcesFitted,
+            Bloom::NATURAL,
+            Msaa::Off,
+            DepthPrepass,
+            NormalPrepass,
+            ScreenSpaceAmbientOcclusion::default(),
+            Fxaa::default(),
             DistanceFog {
                 color: Color::srgba(0.45, 0.68, 0.90, 1.0),
                 falloff: FogFalloff::from_visibility(180.0),
@@ -1051,8 +1060,8 @@ fn load_game_into_scene(
                 RenderAssetUsages::default(),
             );
             img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::ClampToEdge,
-                address_mode_v: ImageAddressMode::ClampToEdge,
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
                 ..default()
             });
             images.add(img)
@@ -5077,6 +5086,7 @@ fn build_part_submeshes(
         let norm_uv_bounds = m.texture_id.map(|_| (bb.min, bb.max));
         let bevy_mesh = tris_to_bevy_mesh(
             &gm.positions,
+            &gm.uvs,
             &vnorms,
             &tris,
             m.pattern_scale,
@@ -5167,6 +5177,7 @@ fn build_standard_material(
 
 fn tris_to_bevy_mesh(
     positions_src: &[[f32; 3]],
+    uvs_src: &[[f32; 2]],
     vnorms: &[[f32; 3]],
     tris: &[(usize, [u32; 3])],
     uv_scale: f32,
@@ -5177,6 +5188,7 @@ fn tris_to_bevy_mesh(
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(tris.len() * 3);
     let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
     let sc = uv_scale.max(0.05) * 0.25;
+    let has_authored_uvs = !uvs_src.is_empty() && uvs_src.len() == positions_src.len();
 
     for &(ti, [i0, i1, i2]) in tris {
         let p0 = Vec3::from_array(positions_src[i0 as usize]);
@@ -5216,10 +5228,16 @@ fn tris_to_bevy_mesh(
             }
         };
 
-        for (p, n_arr) in [p0, p1, p2].into_iter().zip(corner_norms) {
+        let corner_uvs = if has_authored_uvs {
+            [uvs_src[i0 as usize], uvs_src[i1 as usize], uvs_src[i2 as usize]]
+        } else {
+            [proj(p0), proj(p1), proj(p2)]
+        };
+
+        for ((p, n_arr), uv) in [p0, p1, p2].into_iter().zip(corner_norms).zip(corner_uvs) {
             positions.push(p.to_array());
             normals.push(n_arr);
-            uvs.push(proj(p));
+            uvs.push(uv);
         }
         indices.push(base);
         indices.push(base + 1);

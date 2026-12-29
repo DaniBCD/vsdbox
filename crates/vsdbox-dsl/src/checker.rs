@@ -1673,7 +1673,7 @@ fn eval_primitive_env(
             } else {
                 candidate.to_path_buf()
             };
-            let mesh = vsdbox_geom::glb::import_glb_file(&resolved).map_err(|msg| {
+            let mut imported = vsdbox_geom::glb::import_glb_file_with_textures(&resolved).map_err(|msg| {
                 Diagnostic::error(
                     "E_GLB_IMPORT",
                     format!("import_glb(\"{}\"): {}", raw_path, msg),
@@ -1682,11 +1682,27 @@ fn eval_primitive_env(
                     Some("Ensure the `.glb` path exists relative to this `.vsd` file and contains glTF 2.0 triangle meshes".to_string()),
                 )
             })?;
+            if !imported.textures.is_empty() {
+                let base_tid = checked.textures.len() as u16;
+                for tex in imported.textures {
+                    if checked.textures.len() < u16::MAX as usize {
+                        checked.textures.push(tex);
+                    }
+                }
+                if let Some(tid) = imported.mesh.material.texture_id.as_mut() {
+                    *tid = tid.saturating_add(base_tid);
+                }
+                for m in &mut imported.mesh.materials {
+                    if let Some(tid) = m.texture_id.as_mut() {
+                        *tid = tid.saturating_add(base_tid);
+                    }
+                }
+            }
             let tracked = std::fs::canonicalize(&resolved).unwrap_or(resolved);
             if !checked.asset_deps.contains(&tracked) {
                 checked.asset_deps.push(tracked);
             }
-            Ok(mesh)
+            Ok(imported.mesh)
         }
         "sprite" => {
             let path_arg = call.args.first().ok_or_else(|| {

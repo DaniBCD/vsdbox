@@ -190,6 +190,12 @@ impl Aabb {
 pub struct GeomMesh {
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
+    /// Optional authored per-vertex normals (`len == positions.len()`, e.g. from `.glb`).
+    #[serde(default)]
+    pub normals: Vec<[f32; 3]>,
+    /// Optional authored per-vertex UVs (`len == positions.len()`, e.g. from `.glb`).
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
     /// Primary material (kept in sync with `materials[0]` for backwards compatibility).
     pub material: Material,
     /// Per-part material palette (each triangle indexes into this via `tri_materials`).
@@ -216,6 +222,8 @@ impl GeomMesh {
         Self {
             positions,
             triangles,
+            normals: Vec::new(),
+            uvs: Vec::new(),
             material: mat.clone(),
             materials: vec![mat],
             tri_materials,
@@ -227,9 +235,25 @@ impl GeomMesh {
     }
 
     /// Compute auto-smoothed per-triangle-corner normals (`len == triangles.len() * 3`).
-    /// Adjacent faces sharing a quantized vertex position are averaged only when their angle is
+    /// When authored per-vertex normals exist (e.g. imported from `.glb`), they are returned directly.
+    /// Otherwise adjacent faces sharing a quantized vertex position are averaged when their angle is
     /// `<= smooth_angle_deg`, keeping hard 90° edges crisp while making curved surfaces silky smooth.
     pub fn compute_vertex_normals(&self) -> Vec<[f32; 3]> {
+        if !self.normals.is_empty() && self.normals.len() == self.positions.len() {
+            let mut out = Vec::with_capacity(self.triangles.len() * 3);
+            for &[i0, i1, i2] in &self.triangles {
+                for idx in [i0, i1, i2] {
+                    let n = self.normals[idx as usize];
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    if len > 1e-8 {
+                        out.push([n[0] / len, n[1] / len, n[2] / len]);
+                    } else {
+                        out.push([0.0, 1.0, 0.0]);
+                    }
+                }
+            }
+            return out;
+        }
         let n_tris = self.triangles.len();
         let mut face_normals = Vec::with_capacity(n_tris);
         let mut face_areas = Vec::with_capacity(n_tris);
@@ -1205,17 +1229,24 @@ impl GeomMesh {
         let (sy, cy) = ry_deg.to_radians().sin_cos();
         let (sz, cz) = rz_deg.to_radians().sin_cos();
 
-        for p in &mut self.positions {
-            let y1 = p[1] * cx - p[2] * sx;
-            let z1 = p[1] * sx + p[2] * cx;
-            let x1 = p[0];
+        let rot_vec = |v: [f32; 3]| -> [f32; 3] {
+            let y1 = v[1] * cx - v[2] * sx;
+            let z1 = v[1] * sx + v[2] * cx;
+            let x1 = v[0];
             let x2 = x1 * cy + z1 * sy;
             let z2 = -x1 * sy + z1 * cy;
             let y2 = y1;
             let x3 = x2 * cz - y2 * sz;
             let y3 = x2 * sz + y2 * cz;
             let z3 = z2;
-            *p = [x3, y3, z3];
+            [x3, y3, z3]
+        };
+
+        for p in &mut self.positions {
+            *p = rot_vec(*p);
+        }
+        for n in &mut self.normals {
+            *n = rot_vec(*n);
         }
     }
 
@@ -1225,6 +1256,20 @@ impl GeomMesh {
             p[0] *= sx;
             p[1] *= sy;
             p[2] *= sz;
+        }
+        if !self.normals.is_empty() {
+            let isx = if sx.abs() > 1e-6 { 1.0 / sx } else { 0.0 };
+            let isy = if sy.abs() > 1e-6 { 1.0 / sy } else { 0.0 };
+            let isz = if sz.abs() > 1e-6 { 1.0 / sz } else { 0.0 };
+            for n in &mut self.normals {
+                let nx = n[0] * isx;
+                let ny = n[1] * isy;
+                let nz = n[2] * isz;
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                if len > 1e-8 {
+                    *n = [nx / len, ny / len, nz / len];
+                }
+            }
         }
         if flip {
             for t in &mut self.triangles {
@@ -1332,6 +1377,30 @@ impl GeomMesh {
         }
 
         let base = self.positions.len() as u32;
+        let has_uv_any = (!self.uvs.is_empty() && self.uvs.len() == self.positions.len())
+            || (!other.uvs.is_empty() && other.uvs.len() == other.positions.len());
+        if has_uv_any {
+            if self.uvs.len() != self.positions.len() {
+                self.uvs.resize(self.positions.len(), [0.0, 0.0]);
+            }
+            if other.uvs.len() == other.positions.len() {
+                self.uvs.extend_from_slice(&other.uvs);
+            } else {
+                self.uvs
+                    .resize(self.positions.len() + other.positions.len(), [0.0, 0.0]);
+            }
+        }
+
+        let has_norm_both = !self.normals.is_empty()
+            && self.normals.len() == self.positions.len()
+            && !other.normals.is_empty()
+            && other.normals.len() == other.positions.len();
+        if has_norm_both {
+            self.normals.extend_from_slice(&other.normals);
+        } else {
+            self.normals.clear();
+        }
+
         self.positions.extend_from_slice(&other.positions);
         for (ti, t) in other.triangles.iter().enumerate() {
             self.triangles.push([t[0] + base, t[1] + base, t[2] + base]);
