@@ -64,14 +64,8 @@ part pine_tree = cyl(0.28, 2.2, segs=10)
   | add(cone(1.25, 2.2, segs=14) | smooth(55.0) | at(0.0, 4.3, 0.0) | mat("#2d6f40", roughness=0.82, pattern="grass", scale=1.5))
 
 // ============================================================================
-// 3. GLOSSY CLEARCOAT EXPLORER, RELIC OBELISK & VOLATILE BARRELS
+// 3. ARTICULATED CHARACTERS, RELIC OBELISK & VOLATILE BARRELS
 // ============================================================================
-
-part explorer_mesh = cyl(0.42, 1.0, segs=16)
-  | smooth(70.0)
-  | mat("#0f8f7b", metallic=0.65, roughness=0.18, clearcoat=1.0)
-  | add(sphere(0.38, segs=16) | smooth(70.0) | at(0.0, 0.62, 0.0) | mat("#e8eef4", metallic=0.35, roughness=0.14, clearcoat=1.0))
-  | add(box(0.46, 0.16, 0.24) | at(0.0, 0.64, -0.28) | mat("#38e8ff", emissive=1.35, roughness=0.12))
 
 part relic_orb = sphere(0.48, segs=18)
   | smooth(70.0)
@@ -105,6 +99,12 @@ prefab tree_p { mesh: pine_tree, body: decorative }
 prefab brazier_p { mesh: brazier_flame, body: decorative, anim: pulse(0.08, 3.2) }
 prefab relic_p { mesh: relic_orb, body: static, collider: sphere, trigger: true, anim: spin_bob(95.0, 0.22, 1.8), tags: ["relic"] }
 prefab barrel_p { mesh: volatile_barrel, body: dynamic(mass=4.0), collider: box, destructible: true, trail: "#ff7733", tags: ["barrel"] }
+prefab guardian_p {
+  rig: character("knight", primary="#c8d0dc", secondary="#2b303a", accent="#ff6b35", weapon="sword", pack="cape")
+  body: dynamic(mass=70.0)
+  collider: capsule
+  tags: ["guardian"]
+}
 
 entity ground: terrain_p at (0.0, -1.8, 0.0)
 entity water: water_p at (0.0, -0.30, 2.0)
@@ -135,10 +135,11 @@ entity tree_4: tree_p at (12.8, 0.1, 3.5)
 entity tree_5: tree_p at (-8.5, 0.5, -13.5)
 entity tree_6: tree_p at (9.0, 0.3, -14.0)
 
-// Destructible Volatile Barrels & Sanctuary Relic
+// Destructible Volatile Barrels, Patrolling Temple Guardian & Sanctuary Relic
 entity barrel_1: barrel_p at (0.0, 1.05, -3.8)
 entity barrel_2: barrel_p at (-1.5, 1.05, -4.6)
 entity barrel_3: barrel_p at (1.5, 1.05, -4.6)
+entity guardian: guardian_p at (2.8, 1.15, -6.6)
 entity relic_core: relic_p at (0.0, 1.55, -7.2)
 
 // Warm Sanctuary Lights
@@ -157,12 +158,12 @@ light lagoon_shimmer {
 }
 
 // ============================================================================
-// 5. PLAYER, CAMERAS & UNIFIED HUD
+// 5. ARTICULATED PLAYER, CAMERAS & UNIFIED HUD
 // ============================================================================
 
 player explorer {
   mode: tps
-  mesh: explorer_mesh
+  rig: character("adventurer", primary="#0f8f7b", secondary="#1e293b", accent="#38e8ff", weapon="blaster", pack="jetpack")
   spawn: (0.0, 1.25, 10.0)
   speed: 7.5
   jump: 6.5
@@ -182,12 +183,21 @@ camera action {
   fov: 54.0
 }
 
+camera hero_closeup {
+  at: (3.2, 2.3, 6.2)
+  look: (0.0, 1.35, 10.0)
+  fov: 44.0
+}
+
 state {
   @hud barrels_left: i32 = 3
   @hud score: i32 = 0
   @hud energy: i32 = 100
   @hud cleared: bool = false
   blast_cooldown: i32 = 0
+  guardian_hp: i32 = 100
+  patrol_side: i32 = 1
+  slash_cd: i32 = 0
   relic_taken: bool = false
   want_fire: bool = false
 }
@@ -200,8 +210,12 @@ hud {
 }
 
 // ============================================================================
-// 6. RULES: PLASMA BLASTS WITH AUTO VFX + CAMERA SHAKE + SFX + FLOATING TEXT
+// 6. RULES: PLASMA BLASTS, ARTICULATED ACTIONS & GUARDIAN NPC AI
 // ============================================================================
+
+on_init {
+  set_healthbar(guardian, 100.0, 100.0, "#ff5c5c")
+}
 
 on_input(inp) {
   state.want_fire = inp.fire
@@ -211,19 +225,47 @@ on_tick(dt) {
   if state.blast_cooldown > 0 {
     state.blast_cooldown = state.blast_cooldown - 1
   }
+  if state.slash_cd > 0 {
+    state.slash_cd = state.slash_cd - 1
+  }
   if state.energy < 100 {
     state.energy = state.energy + 1
   }
 
   let p = pos(explorer)
+  let gp = pos(guardian)
+
+  // Patrolling Temple Guardian AI: guards the east sanctuary wing, spots explorer with LOS
+  if state.guardian_hp > 0 {
+    let wp = if state.patrol_side > 0 { (2.8, gp.y, -7.8) } else { (2.8, gp.y, -5.6) }
+    if dist(gp, wp) < 0.65 {
+      state.patrol_side = -state.patrol_side
+    }
+    let alert = dist(gp, p) < 4.5 && has_los((gp.x, gp.y + 0.6, gp.z), (p.x, p.y + 0.6, p.z))
+    if alert && state.slash_cd == 0 {
+      state.slash_cd = 45
+      play_anim(guardian, "slash")
+      sfx("hit", 0.78, 0.5)
+    }
+    steer_avoid(guardian, wp, 2.2, 1.8)
+  }
+
   if state.want_fire && state.blast_cooldown == 0 && state.energy >= 25 {
     state.blast_cooldown = 18
     state.energy = state.energy - 25
+    play_anim(explorer, "shoot")
     sfx("laser", 1.05, 0.72)
     let origin = (p.x, p.y + 0.35, p.z - 0.6)
     let target = (p.x, 1.1, p.z - 6.0)
     if let hit = raycast(origin, (0.0, -0.05, -1.0), 16.0) {
       let broken = explode(hit.point, 5.0, 24.0)
+      if state.guardian_hp > 0 && dist(hit.point, gp) < 5.5 {
+        state.guardian_hp = state.guardian_hp - 40
+        if state.guardian_hp < 0 { state.guardian_hp = 0 }
+        set_healthbar(guardian, f32(state.guardian_hp), 100.0, "#ff5c5c")
+        play_anim(guardian, "hurt")
+        floating_text("-40", (gp.x, gp.y + 1.4, gp.z), "#ff6b6b")
+      }
       if broken > 0 {
         state.score = state.score + broken * 150
         floating_text("BOOM!", hit.point, "#ffd166")
@@ -249,6 +291,7 @@ on_tick(dt) {
   if !state.relic_taken && dist(p, (0.0, 1.2, -7.2)) < 2.2 {
     state.relic_taken = true
     state.score = state.score + 500
+    play_anim(explorer, "celebrate")
     vfx("ring", (0.0, 1.4, -7.2), "#22f0ff", 1.8)
     vfx("sparks", (0.0, 1.6, -7.2), "#ffd166", 1.4)
     floating_text("+500 RELIC!", (0.0, 2.2, -7.2), "#22f0ff")

@@ -38,7 +38,12 @@ const IMP_CAMERA_SHAKE: u32 = 25;
 const IMP_FLOATING_TEXT: u32 = 26;
 const IMP_HITSTOP: u32 = 27;
 const IMP_SFX: u32 = 28;
-const NUM_IMPORTS: u32 = 29;
+const IMP_PLAY_ANIM: u32 = 29;
+const IMP_SET_HEALTHBAR: u32 = 30;
+const IMP_HAS_LOS: u32 = 31;
+const IMP_MOVE_TOWARDS: u32 = 32;
+const IMP_STEER_AVOID: u32 = 33;
+const NUM_IMPORTS: u32 = 34;
 
 #[derive(Debug, Clone)]
 enum LocalBinding {
@@ -1023,6 +1028,49 @@ impl<'a> FnBuilder<'a> {
                         self.insns.push(Instruction::Call(IMP_SFX));
                         Ok(TypeExpr::Unit)
                     }
+                    "play_anim" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.insns.push(Instruction::Call(IMP_PLAY_ANIM));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "set_healthbar" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_as_f32(&args[1].value)?;
+                        self.emit_as_f32(&args[2].value)?;
+                        if args.len() >= 4 {
+                            self.emit_expr(&args[3].value)?;
+                        } else {
+                            self.insns.push(Instruction::I32Const(0));
+                        }
+                        self.insns.push(Instruction::Call(IMP_SET_HEALTHBAR));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "has_los" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.insns.push(Instruction::Call(IMP_HAS_LOS));
+                        Ok(TypeExpr::Bool)
+                    }
+                    "move_towards" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_as_f32(&args[2].value)?;
+                        self.insns.push(Instruction::Call(IMP_MOVE_TOWARDS));
+                        Ok(TypeExpr::Unit)
+                    }
+                    "steer_avoid" => {
+                        self.emit_expr(&args[0].value)?;
+                        self.emit_expr(&args[1].value)?;
+                        self.emit_as_f32(&args[2].value)?;
+                        if args.len() >= 4 {
+                            self.emit_as_f32(&args[3].value)?;
+                        } else {
+                            self.insns.push(Instruction::F32Const(2.2.into()));
+                        }
+                        self.insns.push(Instruction::Call(IMP_STEER_AVOID));
+                        Ok(TypeExpr::Unit)
+                    }
                     "has_tag" => {
                         self.emit_expr(&args[0].value)?;
                         self.emit_expr(&args[1].value)?;
@@ -1243,22 +1291,44 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             Expr::IfExpr { cond, then_expr, else_expr, .. } => {
-                // Determine result type by emitting into a temp probe or inspecting expr
+                // Determine result type by inspecting branch expression
                 let res_ty = infer_simple_type(then_expr, &self.bindings, self.checked);
-                self.emit_expr(cond)?;
-                let bt = match res_ty {
-                    TypeExpr::F32 => BlockType::Result(ValType::F32),
-                    TypeExpr::Unit => BlockType::Empty,
-                    _ => BlockType::Result(ValType::I32),
-                };
-                self.insns.push(Instruction::If(bt));
-                self.cur_depth += 1;
-                let tt = self.emit_expr(then_expr)?;
-                self.insns.push(Instruction::Else);
-                self.emit_expr(else_expr)?;
-                self.cur_depth -= 1;
-                self.insns.push(Instruction::End);
-                Ok(tt)
+                if res_ty == TypeExpr::Vec3 {
+                    let (lx, ly, lz) = self.alloc_vec3_locals();
+                    self.emit_expr(cond)?;
+                    self.insns.push(Instruction::If(BlockType::Empty));
+                    self.cur_depth += 1;
+                    self.emit_expr(then_expr)?;
+                    self.insns.push(Instruction::LocalSet(lz));
+                    self.insns.push(Instruction::LocalSet(ly));
+                    self.insns.push(Instruction::LocalSet(lx));
+                    self.insns.push(Instruction::Else);
+                    self.emit_expr(else_expr)?;
+                    self.insns.push(Instruction::LocalSet(lz));
+                    self.insns.push(Instruction::LocalSet(ly));
+                    self.insns.push(Instruction::LocalSet(lx));
+                    self.cur_depth -= 1;
+                    self.insns.push(Instruction::End);
+                    self.insns.push(Instruction::LocalGet(lx));
+                    self.insns.push(Instruction::LocalGet(ly));
+                    self.insns.push(Instruction::LocalGet(lz));
+                    Ok(TypeExpr::Vec3)
+                } else {
+                    self.emit_expr(cond)?;
+                    let bt = match res_ty {
+                        TypeExpr::F32 => BlockType::Result(ValType::F32),
+                        TypeExpr::Unit => BlockType::Empty,
+                        _ => BlockType::Result(ValType::I32),
+                    };
+                    self.insns.push(Instruction::If(bt));
+                    self.cur_depth += 1;
+                    let tt = self.emit_expr(then_expr)?;
+                    self.insns.push(Instruction::Else);
+                    self.emit_expr(else_expr)?;
+                    self.cur_depth -= 1;
+                    self.insns.push(Instruction::End);
+                    Ok(tt)
+                }
             }
             Expr::Pipe { span, .. } => Err(Diagnostic::error("E_CODEGEN_PIPE", "pipe expr not allowed in WASM code", Some(span.line), Some(span.col), None)),
             Expr::List(_, span) | Expr::Vec2(_, _, span) => Err(Diagnostic::error("E_CODEGEN_GEOM_LIT", "geometry literal not allowed in WASM code", Some(span.line), Some(span.col), None)),
@@ -1712,6 +1782,7 @@ fn infer_simple_type(
         Expr::Int(_, _) => TypeExpr::I32,
         Expr::Bool(_, _) => TypeExpr::Bool,
         Expr::Str(_, _) => TypeExpr::Str,
+        Expr::Vec3(_, _, _, _) => TypeExpr::Vec3,
         Expr::Unary { expr, .. } => infer_simple_type(expr, bindings, checked),
         Expr::Binary { op, left, .. } => match op {
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::And | BinOp::Or => TypeExpr::Bool,
@@ -1719,6 +1790,7 @@ fn infer_simple_type(
         },
         Expr::Ident(n, _) => match bindings.get(n) {
             Some(LocalBinding::Scalar(_, t)) => t.clone(),
+            Some(LocalBinding::Vec3(_, _, _)) => TypeExpr::Vec3,
             _ => TypeExpr::I32,
         },
         Expr::Field { object, field, .. } => {
@@ -1789,6 +1861,11 @@ pub fn compile_to_wasm(checked: &mut CheckedProgram) -> Result<Vec<u8>, Diagnost
         ("host_floating_text", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::I32], &[]),
         ("host_hitstop", &[ValType::F32], &[]),
         ("host_sfx", &[ValType::I32, ValType::F32, ValType::F32], &[]),
+        ("host_play_anim", &[ValType::I32, ValType::I32], &[]),
+        ("host_set_healthbar", &[ValType::I32, ValType::F32, ValType::F32, ValType::I32], &[]),
+        ("host_has_los", &[ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[ValType::I32]),
+        ("host_move_towards", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[]),
+        ("host_steer_avoid", &[ValType::I32, ValType::F32, ValType::F32, ValType::F32, ValType::F32, ValType::F32], &[]),
     ];
     for &(name, params, results) in host_sigs {
         let tid = add_sig(params, results);

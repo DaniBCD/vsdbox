@@ -96,8 +96,9 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 ```
 
 **Primitivas v0.2:**
-- 3D básicas: `box(w, h, d)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
-- 3D avanzadas (sólidos *watertight*):
+- 3D básicas: `box(w, h, d)`, `rounded_box(w, h, d, r=0.12, segs=2)`, `capsule(r, h, segs=16)`, `cyl(r, h, segs=24)`, `sphere(r, segs=24)`, `cone(r, h, segs=24)`, `plane(w, d)`.
+- 3D avanzadas (sólidos *watertight*) e importación de modelos externos:
+  - `import_glb("ruta/modelo.glb")` — importador puro en Rust de modelos glTF 2.0 binarios (`.glb`, con jerarquía de nodos, múltiples materiales PBR y triangulación). Se resuelve respecto al archivo `.vsd` que lo importa, se monitoriza automáticamente en `--watch` y se empaqueta dentro del `.vsdpkg`.
   - `terrain(w, d, seed=42, amp=2.5, freq=0.08, segs=24)` — terreno procedural orgánico cerrado (*watertight* con base y paredes laterales); con `collider: auto` usa automáticamente `trimesh` exacto en Rapier3D.
   - `torus(major_r, minor_r, segs=24, tube_segs=14)` — toroide en plano XZ.
   - `extrude([(x0, z0), ...], height)` — extrusión de polígono 2D arbitrario (cóncavo o convexo) con triangulación *ear-clipping*.
@@ -115,7 +116,10 @@ part hero_2d = capsule2d(0.35, 1.4) | mat("#38bdf8") | layer(0.0)
 - Detalle y normales: `bevel(all|vertical|top|bottom, r, segs=4)`, `smooth(angle=60.0)` / `flat()` (suavizado automático de normales por ángulo de arista, `42°` por defecto).
 - Material PBR + mapas procedurales (Normal Map + Roughness/Metallic Map + Clearcoat): `mat(color, metallic=0.0, roughness=0.5, emissive=0.0, opacity=1.0, clearcoat=0.0, pattern="solid", scale=1.0)` con 15 patrones: `"solid"`, `"asphalt"`, `"grid"`, `"windows"`, `"metal"`, `"carbon"`, `"checker"`, `"concrete"`, `"hex"`, `"brick"`, `"wood"`, `"grass"`, `"water"`, `"sand"`, `"marble"`.
 
-**VFX, Game Feel y Audio Procedural (puramente cosméticos, no alteran física ni `state_hash`):**
+**Personajes articulados (`rig:`), VFX, Game Feel y Audio Procedural (puramente cosméticos, no alteran física ni `state_hash`):**
+- `rig: character(style, primary=..., secondary=..., accent=..., weapon=..., pack=..., scale=...)` en `player` o `prefab` — genera un personaje articulado de 6 miembros (*Torso*, *Head*, *LeftArm*, *RightArm*, *LeftLeg*, *RightLeg*) con estilos `"adventurer"`, `"tactical"`, `"cyber"`, `"knight"`, `"mech"` o `"stylized_2d"`, armas (`"none"`, `"rifle"`, `"blaster"`, `"sword"`, `"staff"`) y mochila/capa (`"none"`, `"backpack"`, `"cape"`, `"jetpack"`). Se anima automáticamente al respirar, caminar, correr y saltar tanto en CPU (`vsdbox render` / `vsdbox clip`) como en Bevy (`vsdbox play`).
+- `play_anim(entity, kind)` — dispara animaciones de acción sobre personajes articulados (`"shoot"`, `"slash"`, `"hurt"`, `"celebrate"`, `"wave"`).
+- `set_healthbar(entity, cur, max[, color])` — barra de vida 3D flotante sobre la entidad en CPU y Bevy (`max <= 0` la oculta).
 - `vfx(kind, at[, color[, scale]])` — emite ráfagas visuales (`"explosion"`, `"sparks"`, `"smoke"`, `"ring"`, `"hit"`, `"dust"`) renderizadas como partículas 3D/2D + ondas expansivas + flashes en Bevy y *billboards* volumétricos con luz transitoria en CPU.
 - `camera_shake(intensity[, duration])` y `hitstop(ms)` — sacudida de cámara amortiguada y micro-pausa de impacto en Bevy (disparadas también automáticamente por `explode()`).
 - `floating_text(msg, at[, color])` — texto flotante de combate/puntuación proyectado en mundo (`"+500 RELIC!"`, `"BOOM!"`) tanto en Bevy como en renders/GIFs CPU.
@@ -271,6 +275,7 @@ Declaradas como `hazards: list<entity, 16> = []` (con `T` en `i32|f32|bool|str|e
 **API estándar de host (`std`):**
 - Física y transformaciones: `pos(e)`, `vel(e)`, `rot(e)` (Euler XYZ en grados), `set_pos(e, v)`, `set_vel(e, v)`, `set_rot(e, deg)`, `apply_force(e, f)`, `apply_impulse(e, imp)`, `set_gravity(v)`, `set_wheel_drive(joint, torque, steer_deg)`.
 - Escena, grupos, destrucción y consultas espaciales: `spawn(prefab, at, rot) -> opt<entity>`, `despawn(e)`, `load_group(name)`, `unload_group(name)`, `unload_groups()`, `has_tag(e, "tag") -> bool`, `raycast(origin, dir, max_dist) -> opt<Hit>` (`h.entity`, `h.dist`, `h.point`, `h.normal`), `explode(center, radius, force) -> i32` (elimina bloques `destructible: true` y aplica impulso radial a cuerpos dinámicos), `count_in_radius(center, radius, tag) -> i32`, `find_in_radius(center, radius, tag) -> opt<entity>`.
+- IA determinista para NPCs: `has_los(from, to) -> bool` (comprueba línea de visión libre de obstáculos sólidos), `move_towards(e, target, speed)` (dirige a `e` hacia `target` preservando gravedad y orientando su rig) y `steer_avoid(e, target, speed[, avoid_dist=2.2])` (esquiva obstáculos determinísticamente con rayos sensores en 3D XZ o 2D XY).
 - Matemáticas deterministas (`libm`) y casts: `f32(x)`, `i32(x)`, `sin(rad)`, `cos(rad)`, `atan2(y, x)`, `sqrt(x)`, `floor(x)`, `ceil(x)`, `clamp(x, lo, hi)`, `abs(x)`, `min(a, b)`, `max(a, b)`, `dot(a, b)` / `a.dot(b)`, `cross(a, b)` / `a.cross(b)`, `dist(a, b)` / `a.dist(b)`, `rand_f32() -> f32`, `rand_range(a, b) -> f32`.
 
 ---

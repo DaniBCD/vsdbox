@@ -39,6 +39,11 @@ pub trait HostWorld: Send + 'static {
     fn floating_text(&mut self, text_str_id: i32, pos: Vec3, color_str_id: i32);
     fn hitstop(&mut self, ms: f32);
     fn sfx(&mut self, kind_str_id: i32, pitch: f32, volume: f32);
+    fn play_anim(&mut self, entity_id: u32, anim_str_id: i32);
+    fn set_healthbar(&mut self, entity_id: u32, cur: f32, max: f32, color_str_id: i32);
+    fn has_los(&self, from: Vec3, to: Vec3) -> bool;
+    fn move_towards(&mut self, entity_id: u32, target: Vec3, speed: f32);
+    fn steer_avoid(&mut self, entity_id: u32, target: Vec3, speed: f32, avoid_dist: f32);
 }
 
 #[derive(Debug, Clone)]
@@ -418,6 +423,88 @@ impl<H: HostWorld> SandboxVm<H> {
                 "host_sfx",
                 |mut caller: Caller<'_, VmState<H>>, kind_id: i32, pitch: f32, volume: f32| {
                     caller.data_mut().host.sfx(kind_id, pitch, volume);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_play_anim",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, anim_id: i32| {
+                    caller.data_mut().host.play_anim(eid.max(0) as u32, anim_id);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_set_healthbar",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, cur: f32, max: f32, color_id: i32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .set_healthbar(eid.max(0) as u32, cur, max, color_id);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_has_los",
+                |caller: Caller<'_, VmState<H>>,
+                 fx: f32,
+                 fy: f32,
+                 fz: f32,
+                 tx: f32,
+                 ty: f32,
+                 tz: f32|
+                 -> i32 {
+                    if caller
+                        .data()
+                        .host
+                        .has_los(Vec3::new(fx, fy, fz), Vec3::new(tx, ty, tz))
+                    {
+                        1
+                    } else {
+                        0
+                    }
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_move_towards",
+                |mut caller: Caller<'_, VmState<H>>, eid: i32, tx: f32, ty: f32, tz: f32, speed: f32| {
+                    caller
+                        .data_mut()
+                        .host
+                        .move_towards(eid.max(0) as u32, Vec3::new(tx, ty, tz), speed);
+                },
+            )
+            .map_err(|e| VmError::Compile(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "host_steer_avoid",
+                |mut caller: Caller<'_, VmState<H>>,
+                 eid: i32,
+                 tx: f32,
+                 ty: f32,
+                 tz: f32,
+                 speed: f32,
+                 avoid_dist: f32| {
+                    caller.data_mut().host.steer_avoid(
+                        eid.max(0) as u32,
+                        Vec3::new(tx, ty, tz),
+                        speed,
+                        avoid_dist,
+                    );
                 },
             )
             .map_err(|e| VmError::Compile(e.to_string()))?;

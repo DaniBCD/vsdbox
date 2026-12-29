@@ -72,6 +72,8 @@ pub struct PrefabConfig {
     pub id: u32,
     pub name: String,
     pub part_name: String,
+    #[serde(default)]
+    pub rig_name: Option<String>,
     pub body: BodyKind,
     pub collider: ColliderKind,
     pub trigger: bool,
@@ -133,6 +135,8 @@ pub struct PlayerConfig {
     pub radius: f32,
     #[serde(default)]
     pub mesh_part: Option<String>,
+    #[serde(default)]
+    pub rig_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +312,8 @@ pub struct HudWidgetConfig {
 pub struct CompiledGame {
     pub world: WorldConfig,
     pub parts: HashMap<String, GeomMesh>,
+    #[serde(default)]
+    pub rigs: HashMap<String, vsdbox_geom::rig::CharacterRig>,
     pub part_aabbs: HashMap<String, Aabb>,
     pub part_order: Vec<String>,
     pub geometry_reports: Vec<GeomPartReport>,
