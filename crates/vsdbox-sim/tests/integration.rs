@@ -1846,3 +1846,81 @@ scenario smoke { seed: 19, ticks: 5, expect: [ within 5 => state.ok ] }
 
 
 
+
+const AXES_WORLD: &str = r#"
+world { tick_hz: 60 }
+state { x: f32 = 0.0, z: f32 = 0.0, yaw: f32 = 0.0, pitch: f32 = 0.0 }
+part hero_mesh = capsule(0.35, 1.2)
+part floor_mesh = box(60.0, 1.0, 60.0)
+prefab hero { mesh: hero_mesh, body: dynamic(mass=1.0), collider: capsule }
+prefab floor { mesh: floor_mesh, body: static, collider: box }
+entity ground: floor at (0.0, -0.5, 0.0)
+entity me: hero at (0.0, 1.0, 0.0)
+player me { mode: fps entity: me speed: 5.0 jump: 6.0 }
+"#;
+
+#[test]
+fn user_functions_take_and_return_vec3() {
+    let src = format!(
+        r#"{AXES_WORLD}
+fn height(v: vec3) -> f32 {{ v.y }}
+fn add(a: vec3, b: vec3) -> vec3
+  ensures result.x == a.x + b.x
+{{ a + b }}
+fn mixed(k: f32, v: vec3, n: i32) -> vec3 {{ v * k }}
+fn pick(first: bool, a: vec3) -> vec3 {{ if first {{ add(a, a) }} else {{ a }} }}
+on_tick(dt) {{
+  let s = add((1.0, 2.0, 3.0), (10.0, 20.0, 30.0))
+  state.x = height(s)
+  state.z = pick(true, mixed(2.0, s, 7)).z
+}}
+scenario s {{
+  ticks: 3
+  expect: [ always => state.x == 22.0, always => state.z == 132.0 ]
+}}
+"#
+    );
+    let game = vsdbox_dsl::compile_source(&src, Some("fnvec.vsd")).expect("compile");
+    let r = verify_game(&game, 0);
+    assert_eq!(r.verdict, "PASS", "{:?}", r);
+}
+
+#[test]
+fn input_look_fields_and_move_axes_follow_the_documented_convention() {
+    let world = AXES_WORLD.replace("yaw: f32 = 0.0, pitch: f32 = 0.0", "@hud yaw: f32 = 0.0, @hud pitch: f32 = 0.0");
+    let src = format!(
+        r#"{world}
+on_input(inp) {{
+  state.yaw = inp.look_yaw
+  state.pitch = inp.look_pitch
+}}
+on_tick(dt) {{
+  state.x = pos(me).x
+  state.z = pos(me).z
+}}
+scenario forward {{
+  ticks: 60
+  inputs: [ at 0..60 => {{ move: (0, 0, 1) }} ]
+  expect: [ within 60 => state.z < -2.0 ]
+}}
+"#
+    );
+    let game = vsdbox_dsl::compile_source(&src, Some("axes.vsd")).expect("compile");
+    let r = verify_game(&game, 0);
+    assert_eq!(r.verdict, "PASS", "{:?}", r);
+
+    let mut sess = vsdbox_sim::LiveSession::new(&game, 1).expect("live session");
+    let frame = vsdbox_abi::InputFrame { look_yaw: 0.5, look_pitch: -0.25, ..Default::default() };
+    for _ in 0..2 {
+        sess.step(&frame).expect("step");
+    }
+    let hud = format!("{:?}", sess.snapshot().hud);
+    assert!(hud.contains("0.5") && hud.contains("-0.25"), "{hud}");
+}
+
+#[test]
+fn inp_look_is_rejected_with_a_hint() {
+    let src = format!("{AXES_WORLD}\non_input(inp) {{ let a = inp.look }}\n");
+    let err = vsdbox_dsl::compile_source(&src, Some("look.vsd")).err().expect("must fail");
+    assert!(format!("{err:?}").contains("look_yaw"), "{err:?}");
+}

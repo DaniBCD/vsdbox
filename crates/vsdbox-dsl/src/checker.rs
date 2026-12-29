@@ -3150,6 +3150,7 @@ fn check_expr(
                         "move" => Ok(TypeExpr::Vec3),
                         "look_yaw" | "look_pitch" => Ok(TypeExpr::F32),
                         "jump" | "fire" | "use" | "alt" => Ok(TypeExpr::Bool),
+                        "look" => Err(Diagnostic::error("E_UNKNOWN_INPUT_FIELD", "unknown input field 'look': use `inp.look_yaw` / `inp.look_pitch` (f32, radians)".to_string(), Some(span.line), Some(span.col), None)),
                         _ => Err(Diagnostic::error("E_UNKNOWN_INPUT_FIELD", format!("unknown input field '{}'", field), Some(span.line), Some(span.col), None)),
                     };
                 }
